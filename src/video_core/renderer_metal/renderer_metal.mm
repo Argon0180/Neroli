@@ -568,6 +568,10 @@ private:
     id<MTLRenderPipelineState> depth_layout_pipeline = nil;
     /// Whether the depth input of MetalFX holds the game's depth (else one value everywhere).
     bool fx_depth_real = false;
+    /// The 2D overlay of the frame being shown changed (RasterizerMetal::EndOverlayFrame).
+    bool fg_overlay_changed = false;
+    u32 fg_overlay_frames = 0;
+    u32 fg_overlay_skips = 0;
     /// Made frames with and without the game's depth since the last log line.
     u32 fx_depth_with = 0;
     u32 fx_depth_without = 0;
@@ -931,6 +935,8 @@ void RendererMetal::AcquireLayer() {
 }
 
 void RendererMetal::PrepareRendertarget() {
+    // Every draw of the frame was seen: did its 2D overlay (text boxes, menus) change?
+    fg_overlay_changed = rasterizer.EndOverlayFrame();
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
     for (u32 i = 0; i < 3; i++) {
@@ -3076,6 +3082,21 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     upscale_pass = UpscalePass::Off;
 #endif
 
+    // A text box, menu or HUD changed since the frame before: no frame is made between the two
+    // (MetalFX and VideoToolbox morph old text into new as scrambled pieces). The real frame
+    // shows twice as long instead, once.
+    if (fg_overlay_changed && fg_prev >= 0) {
+        fg_prev = -1;
+        fg_overlay_skips++;
+    }
+    if (++fg_overlay_frames >= 600) {
+        if (fg_overlay_skips > 0) {
+            LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
+                             "them (the 2D overlay changed: text box, menu)",
+                     fg_overlay_skips, fg_overlay_frames);
+        }
+        fg_overlay_frames = fg_overlay_skips = 0;
+    }
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
     const bool make_between = fg_prev >= 0;
     const u32 source = fg_cur;

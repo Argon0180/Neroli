@@ -108,6 +108,8 @@ private:
         // Filled by UploadHardwareVertices.
         Pica::Shader::Generator::MSL::VSVertexLayout layout{};
         u32 data_offset{};
+        const u8* data{};  ///< The vertex data as uploaded (for the overlay fingerprint)
+        u32 data_bytes{};
     };
 
     /// Copies the PICA vertex and index data of a hardware draw to the vertex buffer.
@@ -198,6 +200,20 @@ private:
     u32 depth_snapshot_next = 0;
 
     void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
+
+public:
+    /// Ends the frame's overlay fingerprint (called when the screens are prepared). True when
+    /// the 2D drawing over the 3D picture differs from the frame before: a text box, a menu or a
+    /// HUD changed, which frame generation must not morph between.
+    bool EndOverlayFrame();
+
+private:
+    /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
+    /// depth writes into a color buffer the 3D scene was drawn into this frame.
+    void NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware);
+    u64 overlay_hash = 0;
+    u64 overlay_hash_before = 0;
+    std::array<id<MTLTexture>, 4> scene_targets{};
 
     /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
     bool CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit);

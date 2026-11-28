@@ -6,6 +6,7 @@
 #include <bit>
 #include <cstddef>
 #include "common/alignment.h"
+#include "common/hash.h"
 #include "common/literals.h"
 #include "common/logging/log.h"
 #include "common/math_util.h"
@@ -357,6 +358,9 @@ void RasterizerMetal::UploadHardwareVertices(HardwareDraw& draw) {
         used += Common::AlignUp(data_size, 4);
     }
 
+    draw.data = buffer;
+    draw.data_bytes = used;
+
     // Attributes without a loader use their fixed value.
     for (u32 i = 0; i < 16; i++) {
         if (!vertex_attributes.IsDefaultAttribute(i)) {
@@ -458,6 +462,37 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // Sync and compile the fragment shader
     const bool has_color = framebuffer->Attachment(SurfaceType::Color) != nil && !shadow_rendering;
     const bool has_depth = framebuffer->Attachment(SurfaceType::Depth) != nil && !shadow_rendering;
+    if (GetQualityOptions().frame_generation > 0 && has_color) {
+        id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
+        if (has_depth && write_depth_fb) {
+            // The 3D scene is drawn into this color buffer.
+            bool known = false;
+            for (auto& target : scene_targets) {
+                if (target == color) {
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                for (auto& target : scene_targets) {
+                    if (target == nil) {
+                        target = color;
+                        break;
+                    }
+                }
+            }
+        } else if (!write_depth_fb &&
+                   (output_merger.depth_test_enable == 0 ||
+                    output_merger.depth_test_func.Value() ==
+                        Pica::FramebufferRegs::CompareFunc::Always)) {
+            if (hw_draw != nullptr) {
+                NoteOverlayDraw(color, hw_draw->data, hw_draw->data_bytes, true);
+            } else {
+                NoteOverlayDraw(color, reinterpret_cast<const u8*>(vertex_batch.data()),
+                                vertex_batch.size() * sizeof(HardwareVertex), false);
+            }
+        }
+    }
     if (has_color && has_depth && write_depth_fb) {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
         const CompareFunc func = output_merger.depth_test_func.Value();
@@ -1134,6 +1169,34 @@ void RasterizerMetal::FlushAndInvalidateRegion(PAddr addr, u32 size) {
 
 void RasterizerMetal::ClearAll(bool flush) {
     res_cache.ClearAll(flush);
+}
+
+void RasterizerMetal::NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes,
+                                      bool hardware) {
+    bool scene = false;
+    for (const auto& target : scene_targets) {
+        scene |= target != nil && target == color;
+    }
+    if (!scene || data == nullptr) {
+        return;
+    }
+    // Where it is (the vertices, and with the hardware vertex shader the uniforms that place
+    // them) and what it shows (the texture).
+    u64 hash = Common::ComputeHash64(data, bytes);
+    if (hardware) {
+        const auto& f = pica.vs_setup.uniforms.f;
+        hash = Common::HashCombine(hash, Common::ComputeHash64(f.data(), sizeof(f)));
+    }
+    hash = Common::HashCombine(hash, static_cast<u64>(regs.texturing.texture0.address.Value()));
+    overlay_hash = Common::HashCombine(overlay_hash, hash);
+}
+
+bool RasterizerMetal::EndOverlayFrame() {
+    const bool changed = overlay_hash != overlay_hash_before;
+    overlay_hash_before = overlay_hash;
+    overlay_hash = 0;
+    scene_targets.fill(nil);
+    return changed;
 }
 
 bool RasterizerMetal::CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit) {
