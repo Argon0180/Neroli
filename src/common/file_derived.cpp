@@ -3,7 +3,12 @@
 // Refer to the LICENSE.txt file included.
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
+#include <thread>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 #include <cryptopp/aes.h>
 #include <cryptopp/modes.h>
 #include <cryptopp/sha.h>
@@ -497,6 +502,24 @@ struct Z3DSWriteIOFile::Z3DSWriteIOFileImpl {
     Z3DSWriteIOFileImpl() {}
     Z3DSWriteIOFileImpl(size_t frame_size) {
         zstd_frame_size = frame_size;
+        write_header.magic = Z3DSFileHeader::EXPECTED_MAGIC;
+        write_header.version = Z3DSFileHeader::EXPECTED_VERSION;
+        write_header.header_size = sizeof(Z3DSFileHeader);
+        if (frame_size != 0) {
+            // Frames of a known size are compressed several at a time (see CompressFrames). The
+            // file is the same: independent zstd frames and the seek table after them.
+            parallel = true;
+            frame_log = ZSTD_seekable_createFrameLog(0);
+            // A batch is enough frames for every thread, about 16 MiB of input (game files use
+            // 256 KiB frames), and at least one frame per thread (CIAs use 32 MiB frames).
+            const std::size_t threads = Threads();
+            const std::size_t frames_in_memory =
+                std::max<std::size_t>(1, (128u << 20) / frame_size); // at most 128 MiB of input
+            batch_frames = std::max(std::min(threads, frames_in_memory),
+                                    std::max<std::size_t>(1, (16u << 20) / frame_size));
+            next_input_size_hint = frame_size;
+            return;
+        }
         cstream = ZSTD_seekable_createCStream();
         size_t init_result = ZSTD_seekable_initCStream(cstream, ZSTD_CLEVEL_DEFAULT, 0,
                                                        static_cast<unsigned int>(frame_size));
@@ -525,7 +548,89 @@ struct Z3DSWriteIOFile::Z3DSWriteIOFileImpl {
         return res_written == total_size;
     }
 
+    static std::size_t Threads() {
+        return std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1, 6);
+    }
+
+    /// Compresses `count` frames of `pending` (the last one may be shorter) on several threads and
+    /// writes them in order, each logged in the seek table.
+    bool CompressFrames(IOFileBase* file, std::size_t bytes) {
+        const std::size_t count = (bytes + zstd_frame_size - 1) / zstd_frame_size;
+        std::vector<std::vector<u8>> outputs(count);
+        std::vector<std::size_t> results(count, 0);
+        struct Job {
+            Z3DSWriteIOFileImpl* self;
+            std::size_t bytes;
+            std::vector<std::vector<u8>>* outputs;
+            std::vector<std::size_t>* results;
+        } job{this, bytes, &outputs, &results};
+        const auto compress_one = [](void* context, std::size_t index) {
+            Job& job = *static_cast<Job*>(context);
+            const std::size_t start = index * job.self->zstd_frame_size;
+            const std::size_t size = std::min(job.self->zstd_frame_size, job.bytes - start);
+            std::vector<u8>& out = (*job.outputs)[index];
+            out.resize(ZSTD_compressBound(size));
+            (*job.results)[index] = ZSTD_compress(out.data(), out.size(),
+                                                  job.self->pending.data() + start, size,
+                                                  ZSTD_CLEVEL_DEFAULT);
+        };
+#ifdef __APPLE__
+        // Grand Central Dispatch spreads the frames over the cores.
+        dispatch_apply_f(count, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), &job,
+                         compress_one);
+#else
+        {
+            const std::size_t threads = std::min(Threads(), count);
+            std::atomic<std::size_t> next{0};
+            std::vector<std::thread> workers;
+            for (std::size_t t = 0; t < threads; ++t) {
+                workers.emplace_back([&] {
+                    for (std::size_t i = next++; i < count; i = next++) {
+                        compress_one(&job, i);
+                    }
+                });
+            }
+            for (auto& worker : workers) {
+                worker.join();
+            }
+        }
+#endif
+        for (std::size_t i = 0; i < count; ++i) {
+            if (ZSTD_isError(results[i])) {
+                LOG_ERROR(Common_Filesystem, "ZSTD_compress() error : {}",
+                          ZSTD_getErrorName(results[i]));
+                return false;
+            }
+            if (file->WriteBytes(outputs[i].data(), results[i]) != results[i]) {
+                return false;
+            }
+            written_compressed += results[i];
+            const std::size_t size =
+                std::min(zstd_frame_size, bytes - i * zstd_frame_size);
+            const size_t logged = ZSTD_seekable_logFrame(frame_log, static_cast<unsigned>(results[i]),
+                                                         static_cast<unsigned>(size), 0);
+            if (ZSTD_isError(logged)) {
+                LOG_ERROR(Common_Filesystem, "ZSTD_seekable_logFrame() error : {}",
+                          ZSTD_getErrorName(logged));
+                return false;
+            }
+        }
+        pending.erase(pending.begin(), pending.begin() + static_cast<std::ptrdiff_t>(bytes));
+        return true;
+    }
+
     size_t Write(IOFileBase* file, const void* data, std::size_t length) {
+        if (parallel) {
+            const u8* bytes = static_cast<const u8*>(data);
+            pending.insert(pending.end(), bytes, bytes + length);
+            const std::size_t batch = batch_frames * zstd_frame_size;
+            while (pending.size() >= batch) {
+                if (!CompressFrames(file, batch)) {
+                    return 0;
+                }
+            }
+            return length;
+        }
         size_t ret = length;
 
         const size_t out_size = ZSTD_CStreamOutSize();
@@ -565,6 +670,32 @@ struct Z3DSWriteIOFile::Z3DSWriteIOFileImpl {
             write_buffer.resize(out_size);
         }
 
+        if (parallel) {
+            // The rest (the last frame may be shorter), then the seek table.
+            if (!pending.empty() && !CompressFrames(file, pending.size())) {
+                return false;
+            }
+            size_t remaining;
+            do {
+                ZSTD_outBuffer output = {write_buffer.data(), write_buffer.size(), 0};
+                remaining = ZSTD_seekable_writeSeekTable(frame_log, &output);
+                if (ZSTD_isError(remaining)) {
+                    LOG_ERROR(Common_Filesystem, "ZSTD_seekable_writeSeekTable() error : {}",
+                              ZSTD_getErrorName(remaining));
+                    return false;
+                }
+                if (file->WriteBytes(static_cast<u8*>(output.dst), output.pos) != output.pos) {
+                    return false;
+                }
+                written_compressed += output.pos;
+            } while (remaining);
+            ZSTD_seekable_freeFrameLog(frame_log);
+            frame_log = nullptr;
+            write_header.compressed_size = written_compressed;
+            write_header.uncompressed_size = written_uncompressed;
+            return WriteHeader(file);
+        }
+
         size_t remaining;
         do {
             ZSTD_outBuffer output = {write_buffer.data(), write_buffer.size(), 0};
@@ -596,6 +727,12 @@ struct Z3DSWriteIOFile::Z3DSWriteIOFileImpl {
 
     ZSTD_seekable_CStream* cstream{};
     Z3DSFileHeader write_header{};
+
+    // Several frames at a time (frames of a known size).
+    bool parallel = false;
+    std::size_t batch_frames = 1;
+    std::vector<u8> pending; ///< Input not compressed yet
+    ZSTD_frameLog* frame_log = nullptr;
 };
 
 Z3DSWriteIOFile::Z3DSWriteIOFile() : impl{std::make_unique<Z3DSWriteIOFileImpl>()} {
