@@ -143,6 +143,21 @@ library with `./.ci/build-idevice.sh build/idevice-out`, which needs Rust. The C
 in `.circleci/config.yml` runs all of these steps and validates every generated Metal shader with
 Apple's compiler.
 
+If configuration fails, retry with a fresh, unused build directory to avoid cached failed
+checks. Export `BUILD_DIR` once in the same shell so configuration, building and packaging
+all use that directory:
+
+```bash
+export BUILD_DIR=build/ios-clean
+./.ci/ios.sh configure
+./.ci/ios.sh build
+./.ci/ios.sh package
+```
+
+The default build directory is `build/ios`. If you receive an error that `citra.xcodeproj`
+is missing, make sure configuration completed successfully and that all three commands use
+the same `BUILD_DIR`.
+
 For signing with a free Apple account, the Metal renderer's architecture and more, see the
 [iOS port's README](src/citra_ios/README.md).
 
