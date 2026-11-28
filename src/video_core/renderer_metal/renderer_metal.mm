@@ -706,6 +706,8 @@ private:
     id<MTLTexture> fx_flow_changed = nil;       ///< Per block, the change in place
     id<MTLTexture> fx_flow_misfit_final = nil;  ///< What the fallback uses (flow_in_place)
     id<MTLComputePipelineState> fx_flow_in_place = nil;
+    id<MTLComputePipelineState> fx_flow_still_share = nil;
+    id<MTLTexture> fx_flow_still_tex = nil; ///< 1x1: the share of blocks that did not move
     bool fx_misfit_valid = false;
     /// Draws the real frame over the made one where no motion explains the change.
     id<MTLRenderPipelineState> made_fallback_pipeline = nil;
@@ -2135,17 +2137,44 @@ kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
     changed.write(float4(still_error / 64.0), gid);
 }
 
+/// How much of the picture did not move at all: the share of blocks whose best vector is zero,
+/// counted by one threadgroup of 256 threads into a 1x1 texture.
+kernel void flow_still_share(texture2d<float, access::read> blocks [[texture(0)]],
+                             texture2d<float, access::write> share [[texture(1)]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint counts[256];
+    const uint width = blocks.get_width();
+    const uint total = width * blocks.get_height();
+    uint still = 0;
+    for (uint i = tid; i < total; i += 256) {
+        const float2 v = blocks.read(uint2(i % width, i / width)).xy;
+        still += (abs(v.x) + abs(v.y)) < 0.5 ? 1u : 0u;
+    }
+    counts[tid] = still;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            counts[tid] += counts[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        share.write(float4(float(counts[0]) / float(max(total, 1u))), uint2(0, 0));
+    }
+}
+
 /// The misfit the real-frame fallback uses: the block's own (how far its best match is off), and
 /// for content that appears or changes in place, how much it changed. Text in a text box finds a
-/// look-alike letter of the text before and seems to match; but text boxes and menus sit among
-/// still surroundings. A block that changed in place by more than 10% where most of the 5x5
-/// blocks around it did not move at all (their best vector is zero), and that did not settle on
-/// no motion itself, counts by its change. With the camera moving the blocks around move too, so
-/// this stays off.
+/// look-alike in the text before (or empty box between its lines) and seems to match, and so do
+/// the blocks around it. But text boxes and menus open over a picture that is still: when most of
+/// the picture did not move at all (dialog, a menu, a camera at rest), a block that changed in
+/// place by more than 10% and did not settle on no motion counts by its change. While the camera
+/// moves, little of the picture is still, so this stays off.
 kernel void flow_in_place(texture2d<float, access::read> blocks [[texture(0)]],
                           texture2d<float, access::read> changed [[texture(1)]],
                           texture2d<float, access::read> misfit [[texture(2)]],
                           texture2d<float, access::write> out [[texture(3)]],
+                          texture2d<float, access::read> still_share [[texture(4)]],
                           uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
         return;
@@ -2153,19 +2182,9 @@ kernel void flow_in_place(texture2d<float, access::read> blocks [[texture(0)]],
     float m = misfit.read(gid).r;
     const float change = changed.read(gid).r;
     const float2 own = blocks.read(gid).xy;
-    if (change > 0.1 && (abs(own.x) + abs(own.y)) > 0.5) {
-        const int2 last = int2(out.get_width() - 1, out.get_height() - 1);
-        int still = 0;
-        for (int y = -2; y <= 2; ++y) {
-            for (int x = -2; x <= 2; ++x) {
-                const float2 v =
-                    blocks.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), last))).xy;
-                still += (abs(v.x) + abs(v.y)) < 0.5 ? 1 : 0;
-            }
-        }
-        if (still >= 15) {
-            m = max(m, change);
-        }
+    if (change > 0.1 && (abs(own.x) + abs(own.y)) > 0.5 &&
+        still_share.read(uint2(0, 0)).r >= 0.6) {
+        m = max(m, change);
     }
     out.write(float4(m), gid);
 }
@@ -2486,6 +2505,7 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_flow_misfit = nil;
     fx_flow_changed = nil;
     fx_flow_misfit_final = nil;
+    fx_flow_still_tex = nil;
     fx_misfit_valid = false;
     fx_flow_coarse_filtered = {};
     fx_flow_blocks_filtered = nil;
@@ -2682,7 +2702,8 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_down_luma = make(@"flow_down_luma");
         fx_flow_top = make(@"flow_top");
         fx_flow_in_place = make(@"flow_in_place");
-        if (fx_flow_in_place == nil || fx_flow_down_luma == nil || fx_flow_top == nil ||
+        fx_flow_still_share = make(@"flow_still_share");
+        if (fx_flow_still_share == nil || fx_flow_in_place == nil || fx_flow_down_luma == nil || fx_flow_top == nil ||
             fx_flow_down == nil || fx_flow_coarse == nil || fx_flow_refine == nil ||
             fx_flow_expand == nil || fx_flow_median == nil) {
             LOG_ERROR(Render, "Optical flow shaders failed: {}; MetalFX gets no motion vectors",
@@ -2726,12 +2747,14 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_misfit = make_texture(MTLPixelFormatR16Float, block_width, block_height);
         fx_flow_changed = make_texture(MTLPixelFormatR16Float, block_width, block_height);
         fx_flow_misfit_final = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_still_tex = make_texture(MTLPixelFormatR32Float, 1, 1);
         fx_flow_coarse_filtered[0] =
             make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_coarse_filtered[1] =
             make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_blocks_filtered = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
         if (fx_flow_misfit == nil || fx_flow_changed == nil || fx_flow_misfit_final == nil ||
+            fx_flow_still_tex == nil ||
             fx_luma[0] == nil || fx_luma[1] == nil ||
             fx_luma16[0] == nil ||
             fx_luma16[1] == nil || fx_flow_top_tex == nil || fx_flow_top_filtered == nil ||
@@ -2807,12 +2830,18 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         [encoder setTexture:fx_flow_changed atIndex:5];
         grid(encoder, block_width, block_height);
 
-        // Content that appears or changes in place among still surroundings (see flow_in_place).
+        // Content that appears or changes in place in a still picture (see flow_in_place).
+        [encoder setComputePipelineState:fx_flow_still_share];
+        [encoder setTexture:fx_flow_blocks atIndex:0];
+        [encoder setTexture:fx_flow_still_tex atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
         [encoder setComputePipelineState:fx_flow_in_place];
         [encoder setTexture:fx_flow_blocks atIndex:0];
         [encoder setTexture:fx_flow_changed atIndex:1];
         [encoder setTexture:fx_flow_misfit atIndex:2];
         [encoder setTexture:fx_flow_misfit_final atIndex:3];
+        [encoder setTexture:fx_flow_still_tex atIndex:4];
         grid(encoder, block_width, block_height);
 
         [encoder setComputePipelineState:fx_flow_median];
