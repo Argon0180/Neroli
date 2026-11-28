@@ -703,6 +703,9 @@ private:
     id<MTLTexture> fx_flow_blocks = nil;
     /// Per 8x8 block, how far the best match is off (flow_refine), and whether it is this frame's.
     id<MTLTexture> fx_flow_misfit = nil;
+    id<MTLTexture> fx_flow_changed = nil;       ///< Per block, the change in place
+    id<MTLTexture> fx_flow_misfit_final = nil;  ///< What the fallback uses (flow_in_place)
+    id<MTLComputePipelineState> fx_flow_in_place = nil;
     bool fx_misfit_valid = false;
     /// Draws the real frame over the made one where no motion explains the change.
     id<MTLRenderPipelineState> made_fallback_pipeline = nil;
@@ -2087,7 +2090,7 @@ kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
                         texture2d<float, access::read> coarse [[texture(2)]],
                         texture2d<float, access::write> blocks [[texture(3)]],
                         texture2d<float, access::write> misfit [[texture(4)]],
-                        texture2d<float, access::read> top [[texture(5)]],
+                        texture2d<float, access::write> changed [[texture(5)]],
                         uint2 gid [[thread_position_in_grid]]) {
     if (gid.x >= blocks.get_width() || gid.y >= blocks.get_height()) {
         return;
@@ -2127,18 +2130,44 @@ kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
     blocks.write(float4(float2(best_vector), 0.0, 0.0), gid);
     // How far even the best match is off (average luma per pixel): high where something appears
     // or disappears that no motion explains (a text box opening, letters, a scene cut).
-    // Where the picture around is still (the top level, 32x32 pixels, has no motion: dialog,
-    // menus, a camera at rest) but this block changed and only matches somewhere else, it is
-    // content appearing or changing, not moving: text in a text box finds another letter of the
-    // text before. Such a block counts by how much it changed in place.
-    const uint2 top_id = min(gid / 4, uint2(top.get_width() - 1, top.get_height() - 1));
-    const bool around_still = length(top.read(top_id).xy) < 1.5;
-    const bool jumped = abs(best_vector.x) + abs(best_vector.y) >= 2;
-    float off = best_error;
-    if (around_still && jumped && still_error / 64.0 > 0.1) {
-        off = max(off, still_error);
+    misfit.write(float4(best_error / 64.0), gid);
+    // How much the block changed in place (without motion), for flow_in_place.
+    changed.write(float4(still_error / 64.0), gid);
+}
+
+/// The misfit the real-frame fallback uses: the block's own (how far its best match is off), and
+/// for content that appears or changes in place, how much it changed. Text in a text box finds a
+/// look-alike letter of the text before and seems to match; but text boxes and menus sit among
+/// still surroundings. A block that changed in place by more than 10% where most of the 5x5
+/// blocks around it did not move at all (their best vector is zero), and that did not settle on
+/// no motion itself, counts by its change. With the camera moving the blocks around move too, so
+/// this stays off.
+kernel void flow_in_place(texture2d<float, access::read> blocks [[texture(0)]],
+                          texture2d<float, access::read> changed [[texture(1)]],
+                          texture2d<float, access::read> misfit [[texture(2)]],
+                          texture2d<float, access::write> out [[texture(3)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
+        return;
     }
-    misfit.write(float4(off / 64.0), gid);
+    float m = misfit.read(gid).r;
+    const float change = changed.read(gid).r;
+    const float2 own = blocks.read(gid).xy;
+    if (change > 0.1 && (abs(own.x) + abs(own.y)) > 0.5) {
+        const int2 last = int2(out.get_width() - 1, out.get_height() - 1);
+        int still = 0;
+        for (int y = -2; y <= 2; ++y) {
+            for (int x = -2; x <= 2; ++x) {
+                const float2 v =
+                    blocks.read(uint2(clamp(int2(gid) + int2(x, y), int2(0), last))).xy;
+                still += (abs(v.x) + abs(v.y)) < 0.5 ? 1 : 0;
+            }
+        }
+        if (still >= 15) {
+            m = max(m, change);
+        }
+    }
+    out.write(float4(m), gid);
 }
 
 /// Vector median of the 3x3 neighbourhood: the one vector of the nine that is closest to all of
@@ -2455,6 +2484,8 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_flow_coarse_tex = nil;
     fx_flow_blocks = nil;
     fx_flow_misfit = nil;
+    fx_flow_changed = nil;
+    fx_flow_misfit_final = nil;
     fx_misfit_valid = false;
     fx_flow_coarse_filtered = {};
     fx_flow_blocks_filtered = nil;
@@ -2650,7 +2681,9 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_median = make(@"flow_median");
         fx_flow_down_luma = make(@"flow_down_luma");
         fx_flow_top = make(@"flow_top");
-        if (fx_flow_down_luma == nil || fx_flow_top == nil || fx_flow_down == nil || fx_flow_coarse == nil || fx_flow_refine == nil ||
+        fx_flow_in_place = make(@"flow_in_place");
+        if (fx_flow_in_place == nil || fx_flow_down_luma == nil || fx_flow_top == nil ||
+            fx_flow_down == nil || fx_flow_coarse == nil || fx_flow_refine == nil ||
             fx_flow_expand == nil || fx_flow_median == nil) {
             LOG_ERROR(Render, "Optical flow shaders failed: {}; MetalFX gets no motion vectors",
                       error ? error.localizedDescription.UTF8String : "unknown error");
@@ -2691,12 +2724,15 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         fx_flow_coarse_tex = make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_blocks = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
         fx_flow_misfit = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_changed = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_misfit_final = make_texture(MTLPixelFormatR16Float, block_width, block_height);
         fx_flow_coarse_filtered[0] =
             make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_coarse_filtered[1] =
             make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
         fx_flow_blocks_filtered = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
-        if (fx_flow_misfit == nil || fx_luma[0] == nil || fx_luma[1] == nil ||
+        if (fx_flow_misfit == nil || fx_flow_changed == nil || fx_flow_misfit_final == nil ||
+            fx_luma[0] == nil || fx_luma[1] == nil ||
             fx_luma16[0] == nil ||
             fx_luma16[1] == nil || fx_flow_top_tex == nil || fx_flow_top_filtered == nil ||
             fx_flow_coarse_tex == nil ||
@@ -2768,7 +2804,15 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
         [encoder setTexture:coarse_now atIndex:2];
         [encoder setTexture:fx_flow_blocks atIndex:3];
         [encoder setTexture:fx_flow_misfit atIndex:4];
-        [encoder setTexture:fx_flow_top_filtered atIndex:5];
+        [encoder setTexture:fx_flow_changed atIndex:5];
+        grid(encoder, block_width, block_height);
+
+        // Content that appears or changes in place among still surroundings (see flow_in_place).
+        [encoder setComputePipelineState:fx_flow_in_place];
+        [encoder setTexture:fx_flow_blocks atIndex:0];
+        [encoder setTexture:fx_flow_changed atIndex:1];
+        [encoder setTexture:fx_flow_misfit atIndex:2];
+        [encoder setTexture:fx_flow_misfit_final atIndex:3];
         grid(encoder, block_width, block_height);
 
         [encoder setComputePipelineState:fx_flow_median];
@@ -3103,7 +3147,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 // opening or closing, letters appearing, a cut), MetalFX morphs one picture into
                 // the other and shows scrambled halves. The newer real frame goes over those
                 // places instead, faded in by how far off the best match was.
-                if (fx_misfit_valid && fx_flow_misfit != nil && made_fallback_pipeline != nil) {
+                if (fx_misfit_valid && fx_flow_misfit_final != nil &&
+                    made_fallback_pipeline != nil) {
                     const std::array<ScreenRectVertex, 4> vertices{{
                         ScreenRectVertex(fg_area_x, fg_area_y, 0.0f, 0.0f),
                         ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y, 1.0f, 0.0f),
@@ -3126,7 +3171,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
                     [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
                     [compose setFragmentTexture:current atIndex:0];
-                    [compose setFragmentTexture:fx_flow_misfit atIndex:1];
+                    [compose setFragmentTexture:fx_flow_misfit_final atIndex:1];
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                 }
