@@ -36,6 +36,9 @@ enum VSBuffer : u32 {
     VS_BUFFER_DEPTH = 4,         ///< VSDepthData
     /// Vertex buffers are placed after the uniform buffers in the argument table.
     VS_BUFFER_VERTEX_BASE = 16,
+    /// The clip positions the vertices of a software vertex draw had in the frame before
+    /// (float4 each, attribute 8), for the game's motion vectors.
+    VS_BUFFER_VERTEX_PREVIOUS = 17,
 };
 
 /// Fragment stage buffer indices.
@@ -131,6 +134,11 @@ struct MetalFSConfig {
     /// filtering, so this is set while anisotropic filtering is on. The GPU's formula can pick a
     /// slightly different mip level than the PICA's on surfaces seen at an angle.
     bool hardware_lod = false;
+    /// The game's motion vectors as a second output ([[color(1)]], RG16Float), for frame
+    /// generation: 0 none, 1 from the two positions the vertex shader passes on (the software
+    /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
+    /// pass that has the output).
+    u8 motion_output = 0;
 };
 
 /// MSL of FixQuaternion(float4 interpolated, float3 barycentric), which corrects opposite
@@ -217,7 +225,10 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
                                  u32 fixed_bools = 0);
 
 /// Returns the vertex shader used by the software (CPU) vertex processing path.
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants = false);
+/// With `motion`, the vertices also take the clip position they had in the frame before
+/// (VS_BUFFER_VERTEX_PREVIOUS) and pass both on for the game's motion vectors.
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants = false,
+                                        bool motion = false);
 
 /**
  * Generates the MSL fragment shader program source code for the current Pica state.

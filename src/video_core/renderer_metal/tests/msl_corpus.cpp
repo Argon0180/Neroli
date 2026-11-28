@@ -266,6 +266,7 @@ int main(int argc, char** argv) {
     Write(out_dir, "vs_trivial_clip.metal", MSL::GenerateTrivialVertexShader(true));
     Write(out_dir, "vs_trivial_half.metal", MSL::GenerateTrivialVertexShader(false, true));
     Write(out_dir, "vs_trivial_clip_half.metal", MSL::GenerateTrivialVertexShader(true, true));
+    Write(out_dir, "vs_trivial_motion.metal", MSL::GenerateTrivialVertexShader(true, false, true));
 
     // Random register states exercise most of the generator branches.
     std::mt19937 rng{1234};
@@ -306,6 +307,8 @@ int main(int argc, char** argv) {
         metal_config.hardware_lod = (rng() % 2) == 0;
         // Lit blended draws that throw away pixels without alpha before the lighting.
         metal_config.skip_transparent = (rng() % 2) == 0;
+        // The game's motion vectors as a second output, from the vertex shader or zero.
+        metal_config.motion_output = static_cast<u8>(rng() % 3);
 
         Write(out_dir, "fs_random_" + std::to_string(i) + ".metal",
               MSL::GenerateFragmentShader(config, user, profile, metal_config));

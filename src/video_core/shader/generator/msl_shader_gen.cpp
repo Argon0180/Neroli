@@ -152,6 +152,11 @@ struct VSOutput {
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
     float w_depth [[user(w_depth)]]; // Exact W-buffer depth of the vertex, for the conservative depth
+#ifdef MOTION_OUTPUT
+    // Where the vertex is and was in the frame before (clip space), for the motion vectors.
+    float4 motion_now [[user(motion_now)]];
+    float4 motion_before [[user(motion_before)]];
+#endif
 #ifdef USE_CLIP_PLANES
     float clip_distance [[clip_distance]] [3];
 #endif
@@ -168,6 +173,10 @@ struct FSInput {
     float texcoord0_w [[user(texcoord0_w)]];
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
+#ifdef MOTION_INPUT
+    float4 motion_now [[user(motion_now)]];
+    float4 motion_before [[user(motion_before)]];
+#endif
 };
 )";
 
@@ -265,6 +274,9 @@ public:
         if (metal.half_interpolants) {
             out += "#define HALF_INTERPOLANTS 1\n";
         }
+        if (metal.motion_output == 1) {
+            out += "#define MOTION_INPUT 1\n";
+        }
         out += FSUniformDef;
         out += InterpColorDef;
         if (quaternion_fix) {
@@ -325,6 +337,9 @@ private:
                                              ? "    float depth [[depth(less)]];\n"
                                              : "    float depth [[depth(greater)]];\n")
                                       : "    float depth [[depth(any)]];\n";
+        }
+        if (metal.motion_output != 0) {
+            out += "    float2 motion [[color(1)]];\n";
         }
         out += "};\n";
     }
@@ -487,6 +502,14 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             out += fmt::format("{}{}", i == 0 ? "" : ", ", arg);
         }
         out += ");\n    FSOutput result = m.run();\n";
+        if (metal.motion_output == 1) {
+            // From this pixel to where it was in the frame before, in normalized device
+            // coordinates (the positions are interpolated with perspective correction).
+            out += "    result.motion = in.motion_before.xy / in.motion_before.w - "
+                   "in.motion_now.xy / in.motion_now.w;\n";
+        } else if (metal.motion_output == 2) {
+            out += "    result.motion = float2(0.0f);\n";
+        }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {
         uint2 image_coord = uint2(in.position.xy);
@@ -2159,9 +2182,13 @@ private:
 
 } // Anonymous namespace
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants) {
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants,
+                                        bool motion) {
     std::string out;
     out += CommonHeader;
+    if (motion) {
+        out += "#define MOTION_OUTPUT 1\n";
+    }
 #ifdef ENABLE_FREECAM
     out += "#define ENABLE_FREECAM 1\n";
 #endif
@@ -2187,6 +2214,9 @@ struct VSInput {
     float texcoord0_w [[attribute(5)]];
     float4 normquat [[attribute(6)]];
     float3 view [[attribute(7)]];
+#ifdef MOTION_OUTPUT
+    float4 prev_position [[attribute(8)]]; // The position in the frame before (PICA clip space)
+#endif
 };
 )";
 
@@ -2223,6 +2253,21 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
+#ifdef MOTION_OUTPUT
+    // The position of the frame before through the same steps (only x, y and w matter).
+    float4 prev_pos = SanitizeVertex(in.prev_position);
+    if (vs.flip_viewport != 0) {{
+        prev_pos.y = -prev_pos.y;
+    }}
+#ifdef ENABLE_FREECAM
+    float4 prev_clip = ApplyFreeCam(vs, float4(prev_pos.x, prev_pos.y, -prev_pos.z, prev_pos.w));
+#else
+    float4 prev_clip = float4(prev_pos.x, prev_pos.y, -prev_pos.z, prev_pos.w);
+#endif
+    prev_clip.y = -prev_clip.y;
+    out.motion_now = clip_pos;
+    out.motion_before = prev_clip;
+#endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
     out.clip_distance[1] = vs.enable_clip1 != 0 ? dot(vs.clip_coef, vtx_pos) : 0.0f;
