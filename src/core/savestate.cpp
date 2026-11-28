@@ -3,7 +3,14 @@
 // Refer to the LICENSE.txt file included.
 
 #include <chrono>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
 #include <sstream>
+#include <thread>
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 #include <cryptopp/hex.h>
 #include <fmt/ranges.h>
 #include "common/archives.h"
@@ -118,7 +125,35 @@ static bool ValidateSaveState(const CSTHeader& header, SaveStateInfo& info, u64 
     return true;
 }
 
+namespace {
+// Save states being compressed and written in the background (System::SaveState).
+std::mutex g_writes_mutex;
+std::condition_variable g_writes_done;
+u32 g_writes_pending = 0;
+
+void RunInBackground(std::function<void()> work) {
+#ifdef __APPLE__
+    // Grand Central Dispatch: a utility-priority queue, out of the way of the emulation and the
+    // renderer.
+    auto* job = new std::function<void()>(std::move(work));
+    dispatch_async_f(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), job, [](void* context) {
+        auto* function = static_cast<std::function<void()>*>(context);
+        (*function)();
+        delete function;
+    });
+#else
+    std::thread(std::move(work)).detach();
+#endif
+}
+} // Anonymous namespace
+
+void WaitForSaveStateWrites() {
+    std::unique_lock lock{g_writes_mutex};
+    g_writes_done.wait(lock, [] { return g_writes_pending == 0; });
+}
+
 std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id) {
+    WaitForSaveStateWrites();
     std::vector<SaveStateInfo> result;
     result.reserve(SaveStateSlotCount);
     for (u32 slot = 0; slot <= SaveStateSlotCount; ++slot) {
@@ -154,6 +189,7 @@ std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id) {
 }
 
 SaveStateInfo GetSaveStateInfo(u64 program_id, u64 movie_id, u32 slot) {
+    WaitForSaveStateWrites();
     SaveStateInfo info{};
     info.slot = std::numeric_limits<u32>::max();
 
@@ -191,23 +227,16 @@ void System::SaveState(u32 slot) const {
     }
 
     std::ostringstream sstream{std::ios_base::binary};
-    // Serialize
-    oarchive oa{sstream};
-    oa&* this;
-
-    const std::string& str{sstream.str()};
-    const auto data = std::span<const u8>{reinterpret_cast<const u8*>(str.data()), str.size()};
-    auto buffer = Common::Compression::CompressDataZSTDDefault(data);
+    // Serialize: the state of the emulation, on its thread.
+    {
+        oarchive oa{sstream};
+        oa&* this;
+    }
 
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
     if (!FileUtil::CreateFullPath(path)) {
         throw std::runtime_error("Could not create path " + path);
-    }
-
-    FileUtil::IOFile file(path, "wb");
-    if (!file) {
-        throw std::runtime_error("Could not open file " + path);
     }
 
     CSTHeader header{};
@@ -231,10 +260,40 @@ void System::SaveState(u32 slot) const {
                 std::min(build_version.length(), sizeof(header.build_version) - 1));
     SetStateFormat(header);
 
-    if (file.WriteBytes(&header, sizeof(header)) != sizeof(header) ||
-        file.WriteBytes(buffer.data(), buffer.size()) != buffer.size()) {
-        throw std::runtime_error("Could not write to file " + path);
+    // Compressing tens of MiB and writing them took a visible pause of the game every time a state
+    // was saved. That happens in the background now, while the game goes on; the state was
+    // captured above. It is written to a temporary file that replaces the old state only once
+    // complete, so a state that is cut short (the app closed) is never loaded.
+    {
+        std::scoped_lock lock{g_writes_mutex};
+        g_writes_pending++;
     }
+    RunInBackground([path, header, data = sstream.str()] {
+        const auto bytes = std::span<const u8>{reinterpret_cast<const u8*>(data.data()), data.size()};
+        const auto buffer = Common::Compression::CompressDataZSTDDefault(bytes);
+        const std::string temporary = path + ".part";
+        bool written = false;
+        {
+            FileUtil::IOFile file(temporary, "wb");
+            written = file && file.WriteBytes(&header, sizeof(header)) == sizeof(header) &&
+                      file.WriteBytes(buffer.data(), buffer.size()) == buffer.size();
+        }
+        if (written) {
+            if (FileUtil::Exists(path)) {
+                FileUtil::Delete(path);
+            }
+            written = FileUtil::Rename(temporary, path);
+        }
+        if (!written) {
+            FileUtil::Delete(temporary);
+            LOG_ERROR(Core, "Could not write the save state {}", path);
+        }
+        {
+            std::scoped_lock lock{g_writes_mutex};
+            g_writes_pending--;
+        }
+        g_writes_done.notify_all();
+    });
 }
 
 void System::LoadState(u32 slot) {
@@ -248,6 +307,9 @@ void System::LoadState(u32 slot) {
     if (room_member && room_member->IsConnected()) {
         throw std::runtime_error("Unable to load while connected to multiplayer");
     }
+
+    // A state saved a moment ago may still be on its way to storage.
+    WaitForSaveStateWrites();
 
     const u64 movie_id = movie.GetCurrentMovieID();
     const auto path = GetSaveStatePath(title_id, movie_id, slot);
