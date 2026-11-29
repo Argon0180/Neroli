@@ -1800,14 +1800,15 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             depth_candidates.fill({});
             return; // The copy goes where the picture already was: its depth is there
         }
-        // A new picture's depth is drawn at half its size into a float texture: a fraction of a
-        // copy of the whole depth and stencil buffer (6.5 MB at 1024x800, twice a frame in
-        // Dragon Quest VIII). A picture copied out again gets a copy of that.
+        // A new picture's depth is drawn at its full size into a float texture (3.3 MB at
+        // 1024x800, less than a copy of the whole depth and stencil buffer). At half the size the
+        // depth of an object's outline was a pixel or two off the picture where MetalFX decides
+        // what is in front, and it left a fringe around moving characters. A picture copied out
+        // again gets a copy of that.
         const bool fresh = best != nullptr;
         id<MTLTexture> source = fresh ? best->depth : again->texture;
-        const NSUInteger width = fresh ? std::max<NSUInteger>(source.width / 2, 1) : source.width;
-        const NSUInteger height =
-            fresh ? std::max<NSUInteger>(source.height / 2, 1) : source.height;
+        const NSUInteger width = source.width;
+        const NSUInteger height = source.height;
         if (slot->texture == nil || slot->texture.width != width ||
             slot->texture.height != height) {
             MTLTextureDescriptor* desc =
