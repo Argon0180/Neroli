@@ -854,7 +854,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 static_cast<u64>(regs.pipeline.index_array.offset.Value()),
                 static_cast<u64>(regs.pipeline.num_vertices),
                 static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
-            draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+            const u32 ordinal = motion_draw_counts[draw_key]++;
+            // The only draw of its kind in this frame so far and in the frame before: it cannot
+            // have taken the positions of another one.
+            const auto drawn_before = motion_draw_counts_before.find(draw_key);
+            const bool only_one = ordinal == 0 && drawn_before != motion_draw_counts_before.end() &&
+                                  drawn_before->second == 1;
+            draw_key = Common::HashCombine(draw_key, ordinal);
             // The same draw with its vertices somewhere else: a mesh whose vertices the game
             // writes anew each frame into one of two buffers (a character posed on the CPU) has
             // another address every frame, and without its positions it had no motion (a ghost
@@ -885,8 +891,11 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 // glows: effects it often sorts by distance each frame) may have taken the
                 // positions of another one, and its own motion would be a block of wrong motion
                 // over the surface behind it. It keeps that surface's motion instead. Meshes
-                // placed by their uniforms keep the same vertex data and their own motion.
-                if (motion_output == 3 && data_hash != 0 &&
+                // placed by their uniforms keep the same vertex data and their own motion, and
+                // so does a draw with no others of its kind (a fairy facing the camera, whose
+                // vertices are written anew each frame: with the motion behind it, it was drawn
+                // twice in the made frames).
+                if (motion_output == 3 && data_hash != 0 && !only_one &&
                     before->second.data_hash != data_hash) {
                     hw_motion.flags |= VS_MOTION_NONE;
                     hw_motion_rewritten++;
