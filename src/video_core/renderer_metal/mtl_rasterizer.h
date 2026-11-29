@@ -222,8 +222,7 @@ private:
     /// Fingerprints a draw into its color buffer's fingerprint of the frame, and, when it is 2D
     /// drawing over the 3D picture, into the overlay's, with what was drawn into the texture it
     /// shows.
-    void NoteDrawFingerprint(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware,
-                             bool overlay);
+    void NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware, bool overlay);
     std::unordered_map<void*, u64> target_fingerprints;
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
@@ -287,11 +286,15 @@ private:
     /// found their positions so (vertices written anew each frame elsewhere).
     std::unordered_map<u64, u32> motion_moved_counts;
     u32 hw_motion_moved = 0;
+    /// Layers over the picture whose vertex data changed since the frame before (effects the
+    /// game writes anew each frame, often sorted by distance): their own motion is not trusted.
+    u32 hw_motion_rewritten = 0;
     /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
     /// frame before keeps the clip positions of its vertices (by the same key).
     struct HardwareMotionRange {
         u32 offset; ///< In float4s
         u32 count;
+        u64 data_hash; ///< Of the draw's vertex data
     };
     std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
     std::unordered_map<u64, HardwareMotionRange> hw_motion_before;

@@ -531,6 +531,10 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += "    const float motion_shown = max(result.color.a, max(result.color.r, "
                        "max(result.color.g, result.color.b)));\n";
                 break;
+            case 4:
+                out += "    const float motion_shown = result.color.a * max(result.color.r, "
+                       "max(result.color.g, result.color.b));\n";
+                break;
             default:
                 out += "    const float motion_shown = 1.0f;\n";
                 break;
@@ -2705,6 +2709,10 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     out.motion_before = float3(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
                                prev_clip.w * motion.viewport.w - prev_clip.y * motion.viewport.y,
                                prev_clip.w);
+    if ((motion.flags & 4u) != 0u) {
+        // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
+        out.motion_before = float3(0.0f);
+    }
 #endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0

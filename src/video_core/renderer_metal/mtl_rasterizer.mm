@@ -784,14 +784,18 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         vertex_offset = offset;
     }
     // Fingerprints for frame generation (EndOverlayFrame), with the vertex data uploaded.
+    u64 data_hash = 0;
     if (GetQualityOptions().frame_generation > 0 && has_color) {
         const u8* data = hw_draw != nullptr ? hw_draw->data
                                             : reinterpret_cast<const u8*>(vertex_batch.data());
         const std::size_t bytes = hw_draw != nullptr
                                       ? hw_draw->data_bytes
                                       : vertex_batch.size() * sizeof(HardwareVertex);
-        NoteDrawFingerprint(framebuffer->Attachment(SurfaceType::Color), data, bytes,
-                            hw_draw != nullptr, overlay_draw);
+        if (data != nullptr) {
+            data_hash = Common::ComputeHash64(data, bytes);
+            NoteDrawFingerprint(framebuffer->Attachment(SurfaceType::Color), data_hash,
+                                hw_draw != nullptr, overlay_draw);
+        }
     }
     // The positions these vertices had in the frame before: the same draw (where its vertices
     // come from, and how many such draws came before it in the frame) with as many vertices.
@@ -877,14 +881,24 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             if (matched) {
                 hw_motion.read_offset = before->second.offset;
                 hw_motion.flags |= VS_MOTION_READ;
+                // A layer over the picture whose vertices the game wrote anew (ripples, sparks,
+                // glows: effects it often sorts by distance each frame) may have taken the
+                // positions of another one, and its own motion would be a block of wrong motion
+                // over the surface behind it. It keeps that surface's motion instead. Meshes
+                // placed by their uniforms keep the same vertex data and their own motion.
+                if (motion_output == 3 && data_hash != 0 &&
+                    before->second.data_hash != data_hash) {
+                    hw_motion.flags |= VS_MOTION_NONE;
+                    hw_motion_rewritten++;
+                }
             }
             if (hw_motion_used + count <= hw_motion_capacity) {
                 const u32 offset =
                     static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
                 hw_motion_used += count;
-                hw_motion_now[draw_key] = {offset, count};
+                hw_motion_now[draw_key] = {offset, count, data_hash};
                 if (moved_key != 0) {
-                    hw_motion_now[moved_key] = {offset, count};
+                    hw_motion_now[moved_key] = {offset, count, data_hash};
                 }
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
@@ -1483,14 +1497,11 @@ void RasterizerMetal::ClearAll(bool flush) {
     res_cache.ClearAll(flush);
 }
 
-void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, const u8* data,
-                                          std::size_t bytes, bool hardware, bool overlay) {
-    if (data == nullptr) {
-        return;
-    }
+void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware,
+                                          bool overlay) {
     // Where it is (the vertices, and with the hardware vertex shader the uniforms that place
     // them) and what it shows (the texture).
-    u64 hash = Common::ComputeHash64(data, bytes);
+    u64 hash = data_hash;
     if (hardware) {
         const auto& f = pica.vs_setup.uniforms.f;
         hash = Common::HashCombine(hash, Common::ComputeHash64(f.data(), sizeof(f)));
@@ -1616,11 +1627,13 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "Game motion vectors: {} of {} hardware vertex shader draws found their "
                      "positions of the frame before ({} of them with their vertices at another "
                      "address); {} draws of meshes drawn a different number of times than in "
-                     "the frame before",
+                     "the frame before; {} layers over the picture with vertices written anew "
+                     "kept the motion behind them",
                      hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
-                     motion_count_changes);
+                     motion_count_changes, hw_motion_rewritten);
             hw_motion_matched = hw_motion_unmatched = 0;
             hw_motion_moved = 0;
+            hw_motion_rewritten = 0;
             motion_count_changes = 0;
         }
         if (motion_frame % 600 == 0 &&

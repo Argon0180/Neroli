@@ -161,7 +161,8 @@ struct MetalFSConfig {
     u8 motion_output = 0;
     /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
     /// 0 its alpha (source alpha, and blending not otherwise known), 1 its brightest color
-    /// channel (added), 2 the larger of those (premultiplied), 3 always fully.
+    /// channel (added), 2 the larger of those (premultiplied), 3 always fully, 4 its brightest
+    /// color channel times its alpha (added by its alpha).
     u8 motion_contribution = 0;
     /// With motion_output 3, the draw has no depth test (drawn over everything): a pixel is also
     /// flat 2D where its w is the same over the whole triangle (drawn facing the screen with an
@@ -256,13 +257,16 @@ struct VSHardwareMotion {
     Common::Vec4f viewport;
     u32 write_offset; ///< In float4s
     u32 read_offset;  ///< In float4s
-    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ
+    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ | VS_MOTION_NONE
     u32 count;        ///< Vertex indices of the draw, vertex_max - vertex_min + 1
 };
 static_assert(sizeof(VSHardwareMotion) == 32, "VSHardwareMotion must match the MSL structure");
 
 constexpr u32 VS_MOTION_WRITE = 1;
 constexpr u32 VS_MOTION_READ = 2;
+/// The draw's own motion is not known (the motion_before it passes on is zero): a layer over the
+/// picture (MetalFSConfig::motion_output 3) keeps the motion behind it, others get none.
+constexpr u32 VS_MOTION_NONE = 4;
 
 /**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string

@@ -591,7 +591,11 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
             contribution = 0;
             const Factor src = blending.factor_source_rgb.Value();
             const Factor dst = blending.factor_dest_rgb.Value();
-            if (!rgb_emulation && src == Factor::One && dst == Factor::One) {
+            if (!rgb_emulation && src == Factor::SourceAlpha && dst == Factor::One) {
+                // Added by its alpha (a fairy's glow): a sprite whose alpha is 1 over all of
+                // its square shows only where its color is bright.
+                contribution = 4;
+            } else if (!rgb_emulation && dst == Factor::One) {
                 contribution = 1;
             } else if (!rgb_emulation && src == Factor::One &&
                        dst == Factor::OneMinusSourceAlpha) {
