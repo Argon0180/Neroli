@@ -273,11 +273,19 @@ private:
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
     std::unordered_map<u64, u32> motion_draw_counts;
+    /// How many draws had each key (without the count) in the frame before. A mesh drawn several
+    /// times a frame (tiles of water, grass, rocks) is matched to the draw of the frame before
+    /// that was placed most like it, not to the one with the same count: when one of them is left
+    /// out (out of view), the next ones would match their neighbors and move by the distance
+    /// between them (blocks of wrong motion in Show Game Motion).
+    std::unordered_map<u64, u32> motion_draw_counts_before;
     /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
-    /// frame before keeps the clip positions of its vertices (by the same key).
+    /// frame before keeps the clip positions of its vertices (by the same key), and a summary of
+    /// the uniforms that placed it (MotionUniformSignature).
     struct HardwareMotionRange {
         u32 offset; ///< In float4s
         u32 count;
+        std::array<f32, 8> signature{};
     };
     std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
     std::unordered_map<u64, HardwareMotionRange> hw_motion_before;
@@ -292,6 +300,11 @@ private:
     u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
     u32 motion_unmatched = 0; ///< and that did not
     std::array<id<MTLTexture>, 4> scene_targets{};
+    /// The draw samples one of scene_targets (SyncTextureUnits): a picture made from the 3D scene.
+    bool samples_scene = false;
+    /// Draws over the picture since the last log: without and with the depth test, made from the
+    /// 3D picture, and without depth into a color buffer that has no motion this frame.
+    std::array<u32, 4> layer_counts{};
 
     /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
     bool CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit);

@@ -597,6 +597,13 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
         }
         metal_config.motion_contribution = contribution;
         hash = Common::HashCombine(hash, 0x3071'0700'0000'0c00ULL + contribution);
+        // Drawn over everything (MetalFSConfig::motion_untested).
+        metal_config.motion_untested =
+            !has_depth_attachment || output_merger.depth_test_enable == 0 ||
+            output_merger.depth_test_func.Value() == Pica::FramebufferRegs::CompareFunc::Always;
+        if (metal_config.motion_untested) {
+            hash = Common::HashCombine(hash, 0x3071'0700'0000'0d01ULL);
+        }
     }
     if (metal_config.motion_output != 0) {
         hash = Common::HashCombine(hash, 0x3071'0700'0000'0015ULL + metal_config.motion_output);

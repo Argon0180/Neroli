@@ -485,6 +485,10 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Before any branch: it takes derivatives.
             out += "    const float4 normquat = FixQuaternion(in.normquat, in.barycentric);\n";
         }
+        if (metal.motion_output == 3 && metal.motion_untested) {
+            // Before any branch: it takes derivatives.
+            out += "    const float motion_w_change = fwidth(in.position.w);\n";
+        }
         out += "    FSMain m(";
         for (std::size_t i = 0; i < ctor_members.size(); i++) {
             const auto& name = ctor_members[i].second;
@@ -531,7 +535,11 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += "    const float motion_shown = 1.0f;\n";
                 break;
             }
-            out += fmt::format(R"(    if (abs(in.position.w - 1.0f) < 1e-5f) {{
+            out += metal.motion_untested
+                       ? "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f || "
+                         "motion_w_change <= 1e-5f * abs(in.position.w);\n"
+                       : "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f;\n";
+            out += fmt::format(R"(    if (motion_flat) {{
         // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
         result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
     }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{

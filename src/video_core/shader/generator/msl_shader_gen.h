@@ -153,8 +153,9 @@ struct MetalFSConfig {
     /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
     /// pass that has the output), 3 a layer over the picture (drawn after the 3D scene without
     /// writing depth: text, menus, HUDs, glows, sprites). Each pixel of a layer decides: flat 2D
-    /// (its w is 1) writes the 2D mark (MOTION_OVERLAY_MARK, for the per-pixel 2D mask of frame
-    /// generation) where it shows, 3D writes its own motion where it is mostly opaque, and
+    /// (its w is 1, see motion_untested) writes the 2D mark (MOTION_OVERLAY_MARK, for the
+    /// per-pixel 2D mask of frame generation) where it shows, 3D writes its own motion where it
+    /// is mostly opaque, and
     /// elsewhere the motion of what is behind it stays. The output is a float4 whose w (0 or 1)
     /// the motion attachment blends with, so a pixel can leave it as it is.
     u8 motion_output = 0;
@@ -162,6 +163,11 @@ struct MetalFSConfig {
     /// 0 its alpha (source alpha), 1 its brightest color channel (added), 2 the larger of those
     /// (premultiplied), 3 always fully.
     u8 motion_contribution = 0;
+    /// With motion_output 3, the draw has no depth test (drawn over everything): a pixel is also
+    /// flat 2D where its w is the same over the whole triangle (drawn facing the screen with an
+    /// orthographic projection whose w is not 1). A depth-tested layer is flat only with a w of
+    /// 1, so a 3D sprite facing the camera keeps its own motion.
+    bool motion_untested = false;
 };
 
 /// MSL of FixQuaternion(float4 interpolated, float3 barycentric), which corrects opposite

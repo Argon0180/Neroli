@@ -38,6 +38,53 @@ using VideoCore::SurfaceType;
 using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
 constexpr u64 VERTEX_BUFFER_SIZE = 32_MiB;
+
+/// How far from its own count a draw of a mesh drawn several times a frame looks for its match in
+/// the frame before (RasterizerMetal::motion_draw_counts_before).
+constexpr u32 MOTION_MATCH_WINDOW = 32;
+
+/// A summary of the vertex shader's float uniforms (the matrices that place a draw): two sums of
+/// them with fixed weights per register. Two draws of the same mesh placed alike have close
+/// summaries; one placed elsewhere (the next tile) differs by about the distance between them.
+std::array<f32, 8> MotionUniformSignature(const std::array<Common::Vec4f, 96>& f) {
+    std::array<f32, 8> signature{};
+    for (std::size_t r = 0; r < f.size(); ++r) {
+        const f32 a = 1.0f + 0.37f * static_cast<f32>((r * 7) % 11);
+        const f32 b = 1.0f + 0.29f * static_cast<f32>((r * 5) % 13);
+        for (std::size_t c = 0; c < 4; ++c) {
+            f32 value = f[r][c];
+            // Constants like infinity would hide the rest (and turn into NaN).
+            if (!(value > -1.0e6f && value < 1.0e6f)) {
+                value = 0.0f;
+            }
+            signature[c] += value * a;
+            signature[4 + c] += value * b;
+        }
+    }
+    return signature;
+}
+
+f32 SignatureDistance(const std::array<f32, 8>& a, const std::array<f32, 8>& b) {
+    f32 sum = 0.0f;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const f32 d = a[i] - b[i];
+        sum += d * d;
+    }
+    return sum;
+}
+
+/// How far apart two draws' positions are, by up to 16 of their vertices.
+f32 PositionDistance(const std::vector<Common::Vec4f>& a, const std::vector<Common::Vec4f>& b) {
+    const std::size_t count = std::min(a.size(), b.size());
+    const std::size_t step = std::max<std::size_t>(1, count / 16);
+    f32 sum = 0.0f;
+    for (std::size_t i = 0; i < count; i += step) {
+        const Common::Vec4f d = a[i] - b[i];
+        const f32 part = d.x * d.x + d.y * d.y + d.w * d.w;
+        sum += part == part ? part : 0.0f; // Not NaN
+    }
+    return sum;
+}
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 /// Converts the PICA RGBA color write mask (bit 0 = red) to a MTLColorWriteMask.
@@ -509,7 +556,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     bool motion_clear = false;
     bool motion_pass = false;
     bool over_scene = false; ///< Drawn after this frame's 3D scene into the same color buffer
-    if (GetQualityOptions().game_motion && has_color && !has_depth && overlay_draw &&
+    if (GetQualityOptions().game_motion && has_color && !has_depth && !write_depth_fb &&
         !shadow_rendering && pipeline_cache.MotionVertexShaderReady()) {
         // 2D drawn over the picture in a pass of its own, without the depth buffer (text boxes
         // and HUDs often are): the pass gets the motion attachment the 3D scene of this frame
@@ -578,11 +625,26 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // shows, and frame generation shows the real frame there (2D does not move with the scene, and
     // a text box whose text changes would seem to move its letters); a 3D layer writes its own
     // motion where it is mostly opaque; elsewhere the motion of what is behind it stays.
+    // Also those drawn without blending (an alpha-tested HUD, decals): the shader decides by
+    // their w alone. Not a picture made from the 3D scene itself (bloom, blur, a color filter or
+    // a copy pasted over it: it samples the scene's color buffer): it shows the scene, whose
+    // motion stays, and drawn over the whole screen like 2D it would mark all of it.
+    const bool layer_draw = has_color && !write_depth_fb && !shadow_rendering;
+    if (GetQualityOptions().game_motion && layer_draw && !has_depth && !motion_pass) {
+        layer_counts[3]++;
+    }
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
     u8 motion_output = 0;
     if (motion_pass) {
-        if ((overlay_draw || translucent_draw) && over_scene && !hw_without_motion) {
+        if (layer_draw && over_scene && samples_scene) {
+            motion_output = 0;
+            layer_counts[2]++;
+        } else if (layer_draw && over_scene && !hw_without_motion) {
             motion_output = 3;
+            const bool tested =
+                has_depth && output_merger.depth_test_enable != 0 &&
+                output_merger.depth_test_func.Value() != Pica::FramebufferRegs::CompareFunc::Always;
+            layer_counts[tested ? 1 : 0]++;
         } else if (translucent_draw) {
             motion_output = 0;
         } else if (hw_without_motion) {
@@ -766,19 +828,42 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const bool uses_previous = hw_draw == nullptr && (motion_output == 1 || motion_output == 3);
     if (uses_previous) {
         const auto& attributes = regs.pipeline.vertex_attributes;
-        u64 draw_key = Common::HashCombine(
+        const u64 base_key = Common::HashCombine(
             static_cast<u64>(attributes.GetPhysicalBaseAddress()),
             static_cast<u64>(regs.pipeline.index_array.offset.Value()),
             static_cast<u64>(regs.pipeline.num_vertices),
             static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(vertex_count));
-        draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+        const u32 ordinal = motion_draw_counts[base_key]++;
+        const u64 draw_key = Common::HashCombine(base_key, ordinal);
         std::vector<Common::Vec4f>& now = motion_now[draw_key];
         now.resize(vertex_count);
         for (u32 i = 0; i < vertex_count; ++i) {
             now[i] = vertex_batch[i].position;
         }
-        const auto before = motion_before.find(draw_key);
-        const bool matched = before != motion_before.end() && before->second.size() == vertex_count;
+        auto before = motion_before.find(draw_key);
+        bool matched = before != motion_before.end() && before->second.size() == vertex_count;
+        // A mesh drawn several times: the draw of the frame before nearest to this one.
+        const auto drawn_before = motion_draw_counts_before.find(base_key);
+        if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
+            f32 best = matched ? PositionDistance(now, before->second) : 0.0f;
+            const u32 first = ordinal > MOTION_MATCH_WINDOW ? ordinal - MOTION_MATCH_WINDOW : 0;
+            const u32 last = std::min(drawn_before->second, ordinal + MOTION_MATCH_WINDOW + 1);
+            for (u32 j = first; j < last; ++j) {
+                if (j == ordinal) {
+                    continue;
+                }
+                const auto other = motion_before.find(Common::HashCombine(base_key, j));
+                if (other == motion_before.end() || other->second.size() != vertex_count) {
+                    continue;
+                }
+                const f32 distance = PositionDistance(now, other->second);
+                if (!matched || distance < best * 0.999f) {
+                    best = distance;
+                    before = other;
+                    matched = true;
+                }
+            }
+        }
         (matched ? motion_matched : motion_unmatched)++;
         const std::vector<Common::Vec4f>& source = matched ? before->second : now;
         const u32 size = vertex_count * static_cast<u32>(sizeof(Common::Vec4f));
@@ -810,15 +895,41 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
         if (hw_motion_buffer != nil) {
             const auto& attributes = regs.pipeline.vertex_attributes;
-            u64 draw_key = Common::HashCombine(
+            const u64 base_key = Common::HashCombine(
                 0x4A12'D000'0000'0000ULL, static_cast<u64>(attributes.GetPhysicalBaseAddress()),
                 static_cast<u64>(regs.pipeline.index_array.offset.Value()),
                 static_cast<u64>(regs.pipeline.num_vertices),
                 static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
-            draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+            const u32 ordinal = motion_draw_counts[base_key]++;
+            const u64 draw_key = Common::HashCombine(base_key, ordinal);
+            const std::array<f32, 8> signature = MotionUniformSignature(vs_pica_data.f);
             hw_motion.count = count;
-            const auto before = hw_motion_before.find(draw_key);
-            const bool matched = before != hw_motion_before.end() && before->second.count == count;
+            auto before = hw_motion_before.find(draw_key);
+            bool matched = before != hw_motion_before.end() && before->second.count == count;
+            // A mesh drawn several times: the draw of the frame before placed most like this one.
+            const auto drawn_before = motion_draw_counts_before.find(base_key);
+            if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
+                f32 best = matched ? SignatureDistance(signature, before->second.signature) : 0.0f;
+                const u32 first =
+                    ordinal > MOTION_MATCH_WINDOW ? ordinal - MOTION_MATCH_WINDOW : 0;
+                const u32 last =
+                    std::min(drawn_before->second, ordinal + MOTION_MATCH_WINDOW + 1);
+                for (u32 j = first; j < last; ++j) {
+                    if (j == ordinal) {
+                        continue;
+                    }
+                    const auto other = hw_motion_before.find(Common::HashCombine(base_key, j));
+                    if (other == hw_motion_before.end() || other->second.count != count) {
+                        continue;
+                    }
+                    const f32 distance = SignatureDistance(signature, other->second.signature);
+                    if (!matched || distance < best * 0.999f) {
+                        best = distance;
+                        before = other;
+                        matched = true;
+                    }
+                }
+            }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
             if (matched) {
                 hw_motion.read_offset = before->second.offset;
@@ -828,7 +939,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 const u32 offset =
                     static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
                 hw_motion_used += count;
-                hw_motion_now[draw_key] = {offset, count};
+                hw_motion_now[draw_key] = {offset, count, signature};
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
             } else {
@@ -1126,6 +1237,7 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
     };
 
     texture_bindings = {};
+    samples_scene = false;
 
     const auto bind_2d = [&](u32 slot, const Pica::TexturingRegs::FullTextureConfig& texture) {
         if (!texture.enabled) {
@@ -1135,6 +1247,11 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
         Surface& surface = res_cache.GetTextureSurface(texture);
         Sampler& sampler = res_cache.GetSampler(texture.config);
         id<MTLTexture> view = surface.Texture();
+        if (view != nil) {
+            for (const auto& target : scene_targets) {
+                samples_scene |= target == view;
+            }
+        }
         if (view == nil) {
             view = null_texture;
         } else if (view == color_attachment) {
@@ -1523,6 +1640,7 @@ bool RasterizerMetal::EndOverlayFrame() {
                          hw_motion_capacity);
             }
         }
+        std::swap(motion_draw_counts_before, motion_draw_counts);
         motion_draw_counts.clear();
         motion_frame++;
         if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
@@ -1538,6 +1656,17 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "positions of the frame before",
                      hw_motion_matched, hw_motion_matched + hw_motion_unmatched);
             hw_motion_matched = hw_motion_unmatched = 0;
+        }
+        if (motion_frame % 600 == 0 &&
+            std::any_of(layer_counts.begin(), layer_counts.end(), [](u32 n) { return n > 0; })) {
+            LOG_INFO(Render,
+                     "Game motion vectors: draws over the picture in the last 600 frames: {} "
+                     "without the depth test and {} with it (2D marked where flat, else their own "
+                     "motion), {} made from the 3D picture (bloom, filters: its motion stays), {} "
+                     "without depth into a color buffer the 3D scene was not drawn into this "
+                     "frame (no motion there)",
+                     layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3]);
+            layer_counts.fill(0);
         }
         if (motion_textures.size() > 32) {
             motion_textures.clear(); // Old color buffers; the ones in use are made again
