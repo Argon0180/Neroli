@@ -289,6 +289,7 @@ private:
     /// Layers over the picture whose vertex data changed since the frame before (effects the
     /// game writes anew each frame, often sorted by distance): their own motion is not trusted.
     u32 hw_motion_rewritten = 0;
+    u32 hw_motion_textured = 0; ///< Of those, the only ones with their texture (their own motion)
     /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
     /// frame before keeps the clip positions of its vertices (by the same key).
     struct HardwareMotionRange {

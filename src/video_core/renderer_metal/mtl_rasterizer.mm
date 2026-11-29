@@ -860,6 +860,23 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             const auto drawn_before = motion_draw_counts_before.find(draw_key);
             const bool only_one = ordinal == 0 && drawn_before != motion_draw_counts_before.end() &&
                                   drawn_before->second == 1;
+            // Layers over the picture also by the texture they show: of the sprites a game writes
+            // into one buffer each frame (a fairy's body, wings and glow; ripples), one that is the
+            // only one with its texture is the same sprite as in the frame before, even when it
+            // is not the only one of its kind (the ripples all show the same texture).
+            u64 textured_key = 0;
+            bool only_one_textured = false;
+            if (motion_output == 3) {
+                const u64 textured_base = Common::HashCombine(
+                    0x4A14'D000'0000'0000ULL, draw_key,
+                    static_cast<u64>(regs.texturing.texture0.address.Value()));
+                const u32 textured_ordinal = motion_draw_counts[textured_base]++;
+                const auto textured_before = motion_draw_counts_before.find(textured_base);
+                only_one_textured = textured_ordinal == 0 &&
+                                    textured_before != motion_draw_counts_before.end() &&
+                                    textured_before->second == 1;
+                textured_key = Common::HashCombine(textured_base, textured_ordinal);
+            }
             draw_key = Common::HashCombine(draw_key, ordinal);
             // The same draw with its vertices somewhere else: a mesh whose vertices the game
             // writes anew each frame into one of two buffers (a character posed on the CPU) has
@@ -897,8 +914,17 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 // twice in the made frames).
                 if (motion_output == 3 && data_hash != 0 && !only_one &&
                     before->second.data_hash != data_hash) {
-                    hw_motion.flags |= VS_MOTION_NONE;
-                    hw_motion_rewritten++;
+                    const auto textured = only_one_textured
+                                              ? hw_motion_before.find(textured_key)
+                                              : hw_motion_before.end();
+                    if (textured != hw_motion_before.end() && textured->second.count == count) {
+                        // The only one with its texture: that one's positions.
+                        hw_motion.read_offset = textured->second.offset;
+                        hw_motion_textured++;
+                    } else {
+                        hw_motion.flags |= VS_MOTION_NONE;
+                        hw_motion_rewritten++;
+                    }
                 }
             }
             if (hw_motion_used + count <= hw_motion_capacity) {
@@ -908,6 +934,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_now[draw_key] = {offset, count, data_hash};
                 if (moved_key != 0) {
                     hw_motion_now[moved_key] = {offset, count, data_hash};
+                }
+                if (textured_key != 0) {
+                    hw_motion_now[textured_key] = {offset, count, data_hash};
                 }
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
@@ -1637,12 +1666,14 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "positions of the frame before ({} of them with their vertices at another "
                      "address); {} draws of meshes drawn a different number of times than in "
                      "the frame before; {} layers over the picture with vertices written anew "
-                     "kept the motion behind them",
+                     "kept the motion behind them, {} more were the only ones with their texture "
+                     "and kept their own",
                      hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
-                     motion_count_changes, hw_motion_rewritten);
+                     motion_count_changes, hw_motion_rewritten, hw_motion_textured);
             hw_motion_matched = hw_motion_unmatched = 0;
             hw_motion_moved = 0;
             hw_motion_rewritten = 0;
+            hw_motion_textured = 0;
             motion_count_changes = 0;
         }
         if (motion_frame % 600 == 0 &&

@@ -3146,9 +3146,10 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
     // Around the top screen (borders, the bottom screen): as far as it gets. Without the game's
     // depth: the one value MetalFX got before.
     // MetalFX takes nearer as larger (with nearer as smaller it put the wall behind Link in front
-    // of him, and tore his outline as the camera turned): around the top screen as far as it
-    // gets, 0.
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 0.0 : 0.5, 0, 0, 0);
+    // of him, and tore his outline as the camera turned). Around the top screen (the gap, a strip
+    // of the bottom screen) as near as it gets, 1: with it far, MetalFX swept that still border
+    // along with the game's motion next to it, into the edge of the game's picture.
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 1.0 : 0.5, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder =
         [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
     encoder.label = @"frame generation depth";
@@ -3470,10 +3471,24 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 const f32 full_height = static_cast<f32>(layout.height);
                 EncodeFullscreen(compose, present_pipeline, present_samplers[0], current,
                                  full_width, full_height);
-                EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
-                           full_width, full_height,
-                           fg_area_x, fg_area_y, fg_area_width, fg_area_height, 0.0f, 0.0f, 1.0f,
-                           1.0f, MadeFrameSharpness());
+                // With the game's motion over the top screen, only that part of the made frame:
+                // around it (the gap, a strip of the bottom screen inside the area) nothing moves
+                // with the game, and the real frame is shown as it is.
+                // (When the game's motion covers the area: otherwise the optical flow moves the
+                // rest, a bottom screen in the same area.)
+                const auto& game_area = fx_game_motion_area;
+                if (game_area[2] > 0.0f && game_area[3] > 0.0f && GameMotionCoversArea()) {
+                    EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
+                               full_width, full_height, fg_area_x + game_area[0] * fg_area_width,
+                               fg_area_y + game_area[1] * fg_area_height,
+                               game_area[2] * fg_area_width, game_area[3] * fg_area_height,
+                               game_area[0], game_area[1], game_area[0] + game_area[2],
+                               game_area[1] + game_area[3], MadeFrameSharpness());
+                } else {
+                    EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
+                               full_width, full_height, fg_area_x, fg_area_y, fg_area_width,
+                               fg_area_height, 0.0f, 0.0f, 1.0f, 1.0f, MadeFrameSharpness());
+                }
                 // Where no motion explains what changed between the two real frames (a text box
                 // opening or closing, letters appearing, a cut), MetalFX morphs one picture into
                 // the other and shows scrambled halves. The newer real frame goes over those
