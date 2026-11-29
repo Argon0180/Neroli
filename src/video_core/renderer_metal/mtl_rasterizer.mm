@@ -511,7 +511,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     bool motion_clear = false;
     bool motion_pass = false;
     if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
-        !pipeline_cache.TrivialVertexShader(true)->failed) {
+        pipeline_cache.MotionVertexShaderReady()) {
         RenderTarget probe = framebuffer->Target();
         if (probe.samples <= 1 && probe.color != nil) {
             motion_texture = MotionTextureFor(probe.color, motion_clear);

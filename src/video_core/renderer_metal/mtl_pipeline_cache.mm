@@ -207,6 +207,10 @@ PipelineCache::PipelineCache(const Instance& instance_, MTLVertexDescriptor* ver
     workers = std::make_unique<Common::ThreadWorker>(num_workers, "MetalShaderWorker");
 }
 
+bool PipelineCache::MotionVertexShaderReady() const {
+    return trivial_motion_vertex_shader && !trivial_motion_vertex_shader->failed;
+}
+
 PipelineCache::~PipelineCache() {
     // Finish the build in progress, then keep what was built for the next run.
     workers.reset();

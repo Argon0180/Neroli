@@ -128,6 +128,9 @@ public:
         return motion ? trivial_motion_vertex_shader : trivial_vertex_shader;
     }
 
+    /// Whether the vertex shader of the game's motion vectors compiled.
+    bool MotionVertexShaderReady() const;
+
     /// Hash identifying a program, the value to store in PipelineKey::vs_hash/fs_hash.
     static u64 HashOf(const ShaderHandle& shader);
 
