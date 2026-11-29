@@ -602,10 +602,16 @@ PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInter
     const bool use_clip_planes = GetProfile().has_clip_planes;
     const bool sanitize_mul = accurate_mul;
     const bool half_interpolants = GetQualityOptions().half_interpolants;
+    // With the game's motion vectors the program also keeps its clip positions for the next frame
+    // and passes on those of the frame before (see MSL::VSHardwareMotion).
+    const bool motion = GetQualityOptions().game_motion;
     u64 hash = Common::HashCombine(config.Hash(), static_cast<u64>(use_clip_planes),
                                    static_cast<u64>(sanitize_mul),
                                    static_cast<u64>(half_interpolants),
                                    static_cast<u64>(fragment_quaternion_fix));
+    if (motion) {
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0e00ULL);
+    }
     // The program is made for the values of the bool uniforms its flow control tests, which do
     // not change within a draw (with Draw Optimizations): its branches are then constants for
     // the compiler. Big programs that handle many cases with them (Luigi's Mansion's run every
@@ -637,7 +643,7 @@ PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInter
     Common::FrameCost::Scope frame_cost{Common::FrameCost::Kind::ShaderBuild};
     std::string source =
         MSL::GenerateVertexShader(setup, config, use_clip_planes, sanitize_mul, half_interpolants,
-                                  fragment_quaternion_fix, bools_mask, bools);
+                                  fragment_quaternion_fix, bools_mask, bools, motion);
     auto shader = MakeShader(hash, true, std::move(source));
     if (shader->source.empty()) {
         LOG_INFO(Render, "Vertex shader {:016x} cannot be translated, using the CPU for it",

@@ -114,6 +114,9 @@ private:
         u32 data_offset{};
         const u8* data{};  ///< The vertex data as uploaded (for the overlay fingerprint)
         u32 data_bytes{};
+        /// The shader keeps and reads clip positions for the game's motion vectors
+        /// (MSL::VSHardwareMotion): its buffers must be bound.
+        bool motion{};
     };
 
     /// Copies the PICA vertex and index data of a hardware draw to the vertex buffer.
@@ -250,6 +253,22 @@ private:
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
     std::unordered_map<u64, u32> motion_draw_counts;
+    /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
+    /// frame before keeps the clip positions of its vertices (by the same key).
+    struct HardwareMotionRange {
+        u32 offset; ///< In float4s
+        u32 count;
+    };
+    std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
+    std::unordered_map<u64, HardwareMotionRange> hw_motion_before;
+    /// Three slots of hw_motion_capacity float4s: a frame writes one, reads the one of the frame
+    /// before, and the GPU may still read the third.
+    id<MTLBuffer> hw_motion_buffer = nil;
+    u32 hw_motion_capacity = 0;
+    u32 hw_motion_used = 0;     ///< Of this frame's slot
+    bool hw_motion_full = false; ///< This frame had more vertices than a slot holds
+    u32 hw_motion_matched = 0;
+    u32 hw_motion_unmatched = 0;
     u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
     u32 motion_unmatched = 0; ///< and that did not
     std::array<id<MTLTexture>, 4> scene_targets{};

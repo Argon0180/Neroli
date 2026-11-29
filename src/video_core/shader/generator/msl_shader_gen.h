@@ -37,6 +37,9 @@ enum VSBuffer : u32 {
     /// float4: half the viewport's width and height and its center, in pixels of the render
     /// target (the motion vertex shader of the game's motion vectors).
     VS_BUFFER_MOTION_VIEWPORT = 5,
+    /// The hardware vertex shaders with the game's motion vectors: VSHardwareMotion at
+    /// VS_BUFFER_MOTION_VIEWPORT, and the buffer of clip positions they write and read.
+    VS_BUFFER_MOTION_POSITIONS = 6,
     /// Vertex buffers are placed after the uniform buffers in the argument table.
     VS_BUFFER_VERTEX_BASE = 16,
     /// The clip positions the vertices of a software vertex draw had in the frame before
@@ -219,6 +222,26 @@ struct VSVertexLayout {
 static_assert(sizeof(VSVertexLayout) == 544, "VSVertexLayout must match the MSL structure");
 
 /**
+ * The game's motion vectors of a hardware vertex shader draw (VS_BUFFER_MOTION_VIEWPORT). Its
+ * vertices write their clip positions to VS_BUFFER_MOTION_POSITIONS (from `write_offset`, one
+ * float4 per PICA vertex index from VSVertexLayout::vertex_min), and the same draw of the next
+ * frame reads them there as the positions of the frame before. Must match HardwareMotion in the
+ * generated MSL.
+ */
+struct VSHardwareMotion {
+    /// Half the viewport's width and height and its center, in pixels of the render target.
+    Common::Vec4f viewport;
+    u32 write_offset; ///< In float4s
+    u32 read_offset;  ///< In float4s
+    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ
+    u32 count;        ///< Vertex indices of the draw, vertex_max - vertex_min + 1
+};
+static_assert(sizeof(VSHardwareMotion) == 32, "VSHardwareMotion must match the MSL structure");
+
+constexpr u32 VS_MOTION_WRITE = 1;
+constexpr u32 VS_MOTION_READ = 2;
+
+/**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string
  * if the program cannot be translated, in which case the draw must use the software path.
  */
@@ -226,7 +249,7 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
                                  bool use_clip_planes, bool sanitize_mul,
                                  bool half_interpolants = false,
                                  bool fragment_quaternion_fix = false, u32 fixed_bools_mask = 0,
-                                 u32 fixed_bools = 0);
+                                 u32 fixed_bools = 0, bool motion = false);
 
 /// Returns the vertex shader used by the software (CPU) vertex processing path.
 /// With `motion`, the vertices also take the clip position they had in the frame before

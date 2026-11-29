@@ -238,7 +238,8 @@ std::string RandomVertexShader(std::mt19937& rng, int index) {
     const u32 bools_mask = index % 2 == 0 ? MSL::BoolUniformsTested(setup->GetProgramCode()) : 0u;
     return MSL::GenerateVertexShader(*setup, config, index % 3 != 0, index % 4 != 0, index % 5 < 2,
                                      index % 7 < 3, bools_mask,
-                                     static_cast<u32>(rng()) & bools_mask);
+                                     static_cast<u32>(rng()) & bools_mask,
+                                     /*motion=*/index % 3 == 1);
 }
 
 } // Anonymous namespace

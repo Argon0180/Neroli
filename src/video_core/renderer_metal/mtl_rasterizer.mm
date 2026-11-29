@@ -236,6 +236,7 @@ bool RasterizerMetal::AccelerateDrawBatch(bool is_indexed) {
     if (!draw.vertex) {
         return false;
     }
+    draw.motion = GetQualityOptions().game_motion; // As UseVertexShader made the program
 
     const u32 num_vertices = regs.pipeline.num_vertices;
     const auto topology = regs.pipeline.triangle_topology.Value();
@@ -509,10 +510,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
         pipeline_cache.MotionVertexShaderReady()) {
         RenderTarget probe = framebuffer->Target();
-        // With hardware vertex shaders the scene's draws have no motion (their vertices are
-        // only known on the GPU): zero motion over the screen would tell the interpolation that
-        // nothing moved, and leave out the optical flow. A frame with such draws has no game
-        // motion, and the next frames none of the attachment's work either.
+        // A hardware vertex shader made without the motion outputs (MSL::VSHardwareMotion) has
+        // no motion: zero motion over the screen would tell the interpolation that nothing moved,
+        // and leave out the optical flow. A frame with such draws has no game motion, and the
+        // next frames none of the attachment's work either.
         bool hardware_scene = false;
         if (probe.color != nil) {
             MotionTexture& entry = motion_textures[(__bridge void*)probe.color];
@@ -520,7 +521,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 entry.decided_frame = motion_frame;
                 entry.no_motion = entry.hardware_seen && entry.hardware_frame + 1 == motion_frame;
             }
-            if (hw_draw != nullptr && write_depth_fb) {
+            if (hw_draw != nullptr && !hw_draw->motion && write_depth_fb) {
                 entry.hardware_seen = true;
                 entry.hardware_frame = motion_frame;
             }
@@ -547,8 +548,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
           blend_regs.factor_dest_rgb.Value() == BlendFactor::Zero);
     // 2D drawing does not move with the scene: a text box whose text changes would seem to move
     // its letters from the old places to the new ones.
+    const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
     const u8 motion_output =
-        motion_pass ? (translucent_draw ? 0 : hw_draw != nullptr || overlay_draw ? 2 : 1) : 0;
+        motion_pass ? (translucent_draw ? 0 : hw_without_motion || overlay_draw ? 2 : 1) : 0;
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
@@ -742,6 +744,55 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         std::memcpy(previous_data, source.data(), size);
         vertex_buffer.Commit(size);
         previous_offset = offset;
+    }
+    // A hardware vertex shader draw keeps the clip positions of its vertices on the GPU, one
+    // float4 per PICA vertex index of the draw, and reads those of the same draw of the frame
+    // before (MSL::VSHardwareMotion). The buffers are bound whenever the program has the motion
+    // outputs; with no flags it reads and writes nothing.
+    Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
+    if (hw_draw != nullptr && hw_draw->motion && motion_output == 1) {
+        using namespace Pica::Shader::Generator::MSL;
+        const u32 count =
+            hw_draw->vertex_info.vs_input_index_max - hw_draw->vertex_info.vs_input_index_min + 1;
+        if (hw_motion_buffer == nil) {
+            if (hw_motion_capacity == 0) {
+                hw_motion_capacity = 256 * 1024; // 4 MiB a slot
+            }
+            hw_motion_buffer = [vertex_buffer.Handle().device
+                newBufferWithLength:static_cast<NSUInteger>(hw_motion_capacity) * 3 * 16
+                            options:MTLResourceStorageModePrivate |
+                                    MTLResourceHazardTrackingModeUntracked];
+            hw_motion_now.clear();
+            hw_motion_before.clear();
+            hw_motion_used = 0;
+        }
+        if (hw_motion_buffer != nil) {
+            const auto& attributes = regs.pipeline.vertex_attributes;
+            u64 draw_key = Common::HashCombine(
+                0x4A12'D000'0000'0000ULL, static_cast<u64>(attributes.GetPhysicalBaseAddress()),
+                static_cast<u64>(regs.pipeline.index_array.offset.Value()),
+                static_cast<u64>(regs.pipeline.num_vertices),
+                static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
+            draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+            hw_motion.count = count;
+            const auto before = hw_motion_before.find(draw_key);
+            const bool matched = before != hw_motion_before.end() && before->second.count == count;
+            (matched ? hw_motion_matched : hw_motion_unmatched)++;
+            if (matched) {
+                hw_motion.read_offset = before->second.offset;
+                hw_motion.flags |= VS_MOTION_READ;
+            }
+            if (hw_motion_used + count <= hw_motion_capacity) {
+                const u32 offset =
+                    static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
+                hw_motion_used += count;
+                hw_motion_now[draw_key] = {offset, count};
+                hw_motion.write_offset = offset;
+                hw_motion.flags |= VS_MOTION_WRITE;
+            } else {
+                hw_motion_full = true;
+            }
+        }
     }
 
     // Clamp the scissor to the render area.
@@ -944,6 +995,21 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                             atIndex:MSL::VS_BUFFER_PICA_UNIFORMS];
             std::memcpy(cache.pica_uniforms.data(), &vs_pica_data, sizeof(vs_pica_data));
             cache.pica_uniforms_valid = true;
+        }
+        if (hw_draw->motion) {
+            hw_motion.viewport = {static_cast<f32>(mtl_viewport.width * 0.5),
+                                  static_cast<f32>(mtl_viewport.height * 0.5),
+                                  static_cast<f32>(mtl_viewport.originX + mtl_viewport.width * 0.5),
+                                  static_cast<f32>(mtl_viewport.originY +
+                                                   mtl_viewport.height * 0.5)};
+            [encoder setVertexBytes:&hw_motion
+                             length:sizeof(hw_motion)
+                            atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
+            // Any buffer when there is none: without flags the shader does not touch it.
+            [encoder setVertexBuffer:hw_motion_buffer != nil ? hw_motion_buffer
+                                                             : vertex_buffer.Handle()
+                              offset:0
+                             atIndex:MSL::VS_BUFFER_MOTION_POSITIONS];
         }
     } else {
         [encoder setVertexBufferOffset:vertex_offset atIndex:MSL::VS_BUFFER_VERTEX_BASE];
@@ -1373,6 +1439,19 @@ bool RasterizerMetal::EndOverlayFrame() {
     if (GetQualityOptions().game_motion) {
         std::swap(motion_before, motion_now);
         motion_now.clear();
+        std::swap(hw_motion_before, hw_motion_now);
+        hw_motion_now.clear();
+        hw_motion_used = 0;
+        if (hw_motion_full) {
+            // A bigger buffer for the next frames (the positions kept so far are lost with it).
+            hw_motion_full = false;
+            if (hw_motion_capacity < 4 * 1024 * 1024) {
+                hw_motion_capacity *= 2;
+                hw_motion_buffer = nil;
+                LOG_INFO(Render, "Game motion vectors: room for {} vertices a frame on the GPU",
+                         hw_motion_capacity);
+            }
+        }
         motion_draw_counts.clear();
         motion_frame++;
         if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
@@ -1381,6 +1460,13 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "of the frame before",
                      motion_matched, motion_matched + motion_unmatched);
             motion_matched = motion_unmatched = 0;
+        }
+        if (motion_frame % 300 == 0 && hw_motion_matched + hw_motion_unmatched > 0) {
+            LOG_INFO(Render,
+                     "Game motion vectors: {} of {} hardware vertex shader draws found their "
+                     "positions of the frame before",
+                     hw_motion_matched, hw_motion_matched + hw_motion_unmatched);
+            hw_motion_matched = hw_motion_unmatched = 0;
         }
         if (motion_textures.size() > 32) {
             motion_textures.clear(); // Old color buffers; the ones in use are made again

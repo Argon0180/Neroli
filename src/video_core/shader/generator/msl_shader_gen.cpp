@@ -2403,7 +2403,7 @@ static uint FetchVertexIndex(constant VertexLayout& layout, device const uchar* 
 std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSConfig& config,
                                  bool use_clip_planes, bool sanitize_mul, bool half_interpolants,
                                  bool fragment_quaternion_fix, u32 fixed_bools_mask,
-                                 u32 fixed_bools) {
+                                 u32 fixed_bools, bool motion) {
     using VSOutputAttributes = Pica::RasterizerRegs::VSOutputAttributes;
     const auto& state = config.state;
 
@@ -2431,6 +2431,9 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
 
     std::string out;
     out += CommonHeader;
+    if (motion) {
+        out += "#define MOTION_OUTPUT 1\n";
+    }
 #ifdef ENABLE_FREECAM
     out += "#define ENABLE_FREECAM 1\n";
 #endif
@@ -2445,6 +2448,18 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
     out += VSOutputDef;
     out += VSSanitizeDef;
     out += VSHardwareDefs;
+    if (motion) {
+        // Must match VSHardwareMotion.
+        out += R"(
+struct HardwareMotion {
+    float4 viewport;
+    uint write_offset;
+    uint read_offset;
+    uint flags;
+    uint count;
+};
+)";
+    }
 
     // The PICA program, with its registers as members so the subroutines can share them.
     out += "\nstruct PicaShader {\n";
@@ -2518,7 +2533,12 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
                     constant PicaUniforms& pica_uniforms [[buffer({})]],
                     constant VertexLayout& layout [[buffer({})]],
                     device const uchar* vertex_data [[buffer({})]],
-                    constant VSDepth& vs_depth [[buffer({})]]) {{
+                    constant VSDepth& vs_depth [[buffer({})]]
+#ifdef MOTION_OUTPUT
+                    , constant HardwareMotion& motion [[buffer({})]]
+                    , device float4* motion_positions [[buffer({})]]
+#endif
+                    ) {{
     const uint triangle = vid / 3u;
     const uint corner = vid - triangle * 3u;
 
@@ -2531,7 +2551,8 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     sh.Run();
 )",
                        VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_PICA_UNIFORMS,
-                       +VS_BUFFER_VERTEX_LAYOUT, +VS_BUFFER_VERTEX_DATA, +VS_BUFFER_DEPTH);
+                       +VS_BUFFER_VERTEX_LAYOUT, +VS_BUFFER_VERTEX_DATA, +VS_BUFFER_DEPTH,
+                       +VS_BUFFER_MOTION_VIEWPORT, +VS_BUFFER_MOTION_POSITIONS);
 
     const auto sh_vec = [&](std::string_view type,
                             std::initializer_list<VSOutputAttributes::Semantic> semantics) {
@@ -2618,6 +2639,25 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
+#ifdef MOTION_OUTPUT
+    // The game's motion vectors: this vertex's clip position is kept for the same draw of the
+    // next frame, and the one it had in this draw of the frame before is read (see
+    // VSHardwareMotion). Corners of several triangles write the same value.
+    const uint motion_vertex = vertex_index - layout.vertex_min;
+    float4 prev_clip = clip_pos;
+    if (motion_vertex < motion.count) {
+        if ((motion.flags & 2u) != 0u) {
+            prev_clip = motion_positions[motion.read_offset + motion_vertex];
+        }
+        if ((motion.flags & 1u) != 0u) {
+            motion_positions[motion.write_offset + motion_vertex] = clip_pos;
+        }
+    }
+    // To pixels of the render target times w, see GenerateTrivialVertexShader.
+    out.motion_before = float3(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
+                               prev_clip.w * motion.viewport.w - prev_clip.y * motion.viewport.y,
+                               prev_clip.w);
+#endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
     out.clip_distance[1] = vs.enable_clip1 != 0 ? dot(vs.clip_coef, vtx_pos) : 0.0f;
