@@ -3068,7 +3068,7 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     }
     // The per-pixel 2D mask of this frame goes into the other of the two masks.
     fx_overlay_index ^= 1;
-    id<MTLTexture>& mask = fx_overlay_mask[fx_overlay_index];
+    __strong id<MTLTexture>& mask = fx_overlay_mask[fx_overlay_index];
     if (mask == nil || mask.width != fx_motion.width || mask.height != fx_motion.height) {
         MTLTextureDescriptor* desc =
             [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
