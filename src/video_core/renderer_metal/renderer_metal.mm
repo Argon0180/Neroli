@@ -3233,7 +3233,14 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
         SetFX(fx_scaler, @"jitterOffsetY", @(0.0f));
         SetFX(fx_scaler, @"motionVectorScaleX", @(1.0f));
         SetFX(fx_scaler, @"motionVectorScaleY", @(1.0f));
-        SetFX(fx_scaler, @"reset", @(fx_reset));
+        // Every frame on its own: the scaler is only here because the system makes no
+        // interpolator without one. With its history it blended each frame with the ones before
+        // along the motion, and where that is not exact (the outline of Link as the camera turns
+        // around him, thin poles, a fairy's glow) it left trails in the frames the interpolator
+        // makes its pictures from; the real frames on the screen came without them, so those
+        // parts flickered between the two. Without jitter there is nothing for its history to
+        // add.
+        SetFX(fx_scaler, @"reset", @YES);
         if (![fx_scaler respondsToSelector:encode]) {
             return false;
         }
