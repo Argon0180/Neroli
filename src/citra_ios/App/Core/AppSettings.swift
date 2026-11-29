@@ -349,6 +349,10 @@ final class AppSettings: ObservableObject {
     @Published var gpuPassTiming: Bool { didSet { save(gpuPassTiming, "gpuPassTiming") } }
     /// Diagnostic: leaves out one group of draws after another, see AZConfiguration.
     @Published var gpuCostProbe: Bool { didSet { save(gpuCostProbe, "gpuCostProbe") } }
+    /// Diagnostic: MetalFX frame interpolation gets its depth with nearer larger, not smaller.
+    @Published var reverseFrameGenerationDepth: Bool {
+        didSet { save(reverseFrameGenerationDepth, "reverseFrameGenerationDepth") }
+    }
     /// Writes the most used shaders to Neroli/shader_dump (diagnostic).
     @Published var dumpShaders: Bool { didSet { save(dumpShaders, "dumpShaders") } }
     @Published var hiddenSurfaceRemoval: Bool {
@@ -584,6 +588,7 @@ final class AppSettings: ObservableObject {
         waitForGPU = value("waitForGPU", true)
         gpuPassTiming = value("gpuPassTiming", false)
         gpuCostProbe = value("gpuCostProbe", false)
+        reverseFrameGenerationDepth = value("reverseFrameGenerationDepth", false)
         dumpShaders = value("dumpShaders", false)
         textureCompression = TextureCompressionOption(rawValue: value("textureCompression", 0)) ?? .off
         anisotropy = value("anisotropy", 1)
@@ -774,6 +779,7 @@ final class AppSettings: ObservableObject {
         config.waitForGPU = waitForGPU
         config.gpuPassTiming = gpuPassTiming
         config.gpuCostProbe = gpuCostProbe
+        config.reverseFrameGenerationDepth = reverseFrameGenerationDepth
         config.dumpShaders = dumpShaders
         config.textureCompression = textureCompression.rawValue
         config.anisotropy = anisotropy
