@@ -535,17 +535,25 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += "    const float motion_shown = 1.0f;\n";
                 break;
             }
-            out += metal.motion_untested
-                       ? "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f || "
-                         "motion_w_change <= 1e-5f * abs(in.position.w);\n"
-                       : "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f;\n";
+            out += "    const float2 motion_own = in.motion_before.z > 1e-6f ? "
+                   "in.motion_before.xy / in.motion_before.z - in.position.xy : float2(0.0f);\n";
+            out += "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f";
+            if (metal.motion_untested) {
+                // Facing the screen with a w other than 1: a HUD of an orthographic projection,
+                // or a 3D sprite facing the camera (a fairy and its glow, drawn over everything).
+                // As 2D only where it stays in place on the screen and mostly covers what is
+                // behind it: the faint glow around a sprite marked the whole square it is drawn
+                // on, and frame generation showed the real frame in a box around it.
+                out += " ||\n        (motion_w_change <= 1e-5f * abs(in.position.w) && "
+                       "motion_shown > 0.25f && dot(motion_own, motion_own) < 0.25f)";
+            }
+            out += ";\n";
             out += fmt::format(R"(    if (motion_flat) {{
         // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
         result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
     }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
         // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion.
-        result.motion = float4(in.motion_before.xy / in.motion_before.z - in.position.xy, 0.0f,
-                               1.0f);
+        result.motion = float4(motion_own, 0.0f, 1.0f);
     }} else {{
         // See-through: the motion of what is behind it stays.
         result.motion = float4(0.0f);

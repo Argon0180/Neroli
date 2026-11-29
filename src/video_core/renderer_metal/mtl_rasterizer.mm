@@ -851,9 +851,28 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 static_cast<u64>(regs.pipeline.num_vertices),
                 static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
             draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+            // The same draw with its vertices somewhere else: a mesh whose vertices the game
+            // writes anew each frame into one of two buffers (a character posed on the CPU) has
+            // another address every frame, and without its positions it had no motion (a ghost
+            // of it in the made frames). Only for meshes: sprites and particles share their
+            // index lists, and one would take another's positions.
+            u64 moved_key = 0;
+            if (count >= 64) {
+                moved_key = Common::HashCombine(
+                    0x4A13'D000'0000'0000ULL,
+                    static_cast<u64>(regs.pipeline.index_array.offset.Value()),
+                    static_cast<u64>(regs.pipeline.num_vertices),
+                    static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
+                moved_key = Common::HashCombine(moved_key, motion_moved_counts[moved_key]++);
+            }
             hw_motion.count = count;
-            const auto before = hw_motion_before.find(draw_key);
-            const bool matched = before != hw_motion_before.end() && before->second.count == count;
+            auto before = hw_motion_before.find(draw_key);
+            bool matched = before != hw_motion_before.end() && before->second.count == count;
+            if (!matched && moved_key != 0) {
+                before = hw_motion_before.find(moved_key);
+                matched = before != hw_motion_before.end() && before->second.count == count;
+                hw_motion_moved += matched ? 1 : 0;
+            }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
             if (matched) {
                 hw_motion.read_offset = before->second.offset;
@@ -864,6 +883,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                     static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
                 hw_motion_used += count;
                 hw_motion_now[draw_key] = {offset, count};
+                if (moved_key != 0) {
+                    hw_motion_now[moved_key] = {offset, count};
+                }
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
             } else {
@@ -1570,7 +1592,17 @@ bool RasterizerMetal::EndOverlayFrame() {
                          hw_motion_capacity);
             }
         }
+        // Meshes drawn a different number of times than in the frame before: their draws after
+        // the change may take the positions of their neighbors (blocks of wrong motion).
+        for (const auto& [key, draws] : motion_draw_counts) {
+            const auto it = motion_draw_counts_before.find(key);
+            if (it != motion_draw_counts_before.end() && it->second != draws) {
+                motion_count_changes += std::min(draws, it->second);
+            }
+        }
+        std::swap(motion_draw_counts_before, motion_draw_counts);
         motion_draw_counts.clear();
+        motion_moved_counts.clear();
         motion_frame++;
         if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
             LOG_INFO(Render,
@@ -1582,9 +1614,14 @@ bool RasterizerMetal::EndOverlayFrame() {
         if (motion_frame % 300 == 0 && hw_motion_matched + hw_motion_unmatched > 0) {
             LOG_INFO(Render,
                      "Game motion vectors: {} of {} hardware vertex shader draws found their "
-                     "positions of the frame before",
-                     hw_motion_matched, hw_motion_matched + hw_motion_unmatched);
+                     "positions of the frame before ({} of them with their vertices at another "
+                     "address); {} draws of meshes drawn a different number of times than in "
+                     "the frame before",
+                     hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
+                     motion_count_changes);
             hw_motion_matched = hw_motion_unmatched = 0;
+            hw_motion_moved = 0;
+            motion_count_changes = 0;
         }
         if (motion_frame % 600 == 0 &&
             std::any_of(layer_counts.begin(), layer_counts.end(), [](u32 n) { return n > 0; })) {

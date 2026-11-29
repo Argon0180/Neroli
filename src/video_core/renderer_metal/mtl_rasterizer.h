@@ -279,6 +279,14 @@ private:
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
     std::unordered_map<u64, u32> motion_draw_counts;
+    /// The same of the frame before, and how many draws since the last log came after a change
+    /// in such a count (a diagnostic).
+    std::unordered_map<u64, u32> motion_draw_counts_before;
+    u32 motion_count_changes = 0;
+    /// Hardware draws of meshes by a key without the address of their vertices, and how many
+    /// found their positions so (vertices written anew each frame elsewhere).
+    std::unordered_map<u64, u32> motion_moved_counts;
+    u32 hw_motion_moved = 0;
     /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
     /// frame before keeps the clip positions of its vertices (by the same key).
     struct HardwareMotionRange {

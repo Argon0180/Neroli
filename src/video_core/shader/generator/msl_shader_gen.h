@@ -165,8 +165,9 @@ struct MetalFSConfig {
     u8 motion_contribution = 0;
     /// With motion_output 3, the draw has no depth test (drawn over everything): a pixel is also
     /// flat 2D where its w is the same over the whole triangle (drawn facing the screen with an
-    /// orthographic projection whose w is not 1). A depth-tested layer is flat only with a w of
-    /// 1, so a 3D sprite facing the camera keeps its own motion.
+    /// orthographic projection whose w is not 1), it mostly covers what is behind it and it stays
+    /// in place on the screen (a sprite facing the camera is like that only at its core). A
+    /// depth-tested layer is flat only with a w of 1.
     bool motion_untested = false;
 };
 
