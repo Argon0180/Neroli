@@ -38,53 +38,6 @@ using VideoCore::SurfaceType;
 using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
 constexpr u64 VERTEX_BUFFER_SIZE = 32_MiB;
-
-/// How far from its own count a draw of a mesh drawn several times a frame looks for its match in
-/// the frame before (RasterizerMetal::motion_draw_counts_before).
-constexpr u32 MOTION_MATCH_WINDOW = 32;
-
-/// A summary of the vertex shader's float uniforms (the matrices that place a draw): two sums of
-/// them with fixed weights per register. Two draws of the same mesh placed alike have close
-/// summaries; one placed elsewhere (the next tile) differs by about the distance between them.
-std::array<f32, 8> MotionUniformSignature(const std::array<Common::Vec4f, 96>& f) {
-    std::array<f32, 8> signature{};
-    for (std::size_t r = 0; r < f.size(); ++r) {
-        const f32 a = 1.0f + 0.37f * static_cast<f32>((r * 7) % 11);
-        const f32 b = 1.0f + 0.29f * static_cast<f32>((r * 5) % 13);
-        for (std::size_t c = 0; c < 4; ++c) {
-            f32 value = f[r][c];
-            // Constants like infinity would hide the rest (and turn into NaN).
-            if (!(value > -1.0e6f && value < 1.0e6f)) {
-                value = 0.0f;
-            }
-            signature[c] += value * a;
-            signature[4 + c] += value * b;
-        }
-    }
-    return signature;
-}
-
-f32 SignatureDistance(const std::array<f32, 8>& a, const std::array<f32, 8>& b) {
-    f32 sum = 0.0f;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        const f32 d = a[i] - b[i];
-        sum += d * d;
-    }
-    return sum;
-}
-
-/// How far apart two draws' positions are, by up to 16 of their vertices.
-f32 PositionDistance(const std::vector<Common::Vec4f>& a, const std::vector<Common::Vec4f>& b) {
-    const std::size_t count = std::min(a.size(), b.size());
-    const std::size_t step = std::max<std::size_t>(1, count / 16);
-    f32 sum = 0.0f;
-    for (std::size_t i = 0; i < count; i += step) {
-        const Common::Vec4f d = a[i] - b[i];
-        const f32 part = d.x * d.x + d.y * d.y + d.w * d.w;
-        sum += part == part ? part : 0.0f; // Not NaN
-    }
-    return sum;
-}
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 /// Converts the PICA RGBA color write mask (bit 0 = red) to a MTLColorWriteMask.
@@ -564,6 +517,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         RenderTarget probe = framebuffer->Target();
         if (probe.color != nil) {
             const auto it = motion_textures.find((__bridge void*)probe.color);
+            bool scene_color = false;
+            bool scene_size = false;
+            for (const auto& target : scene_targets) {
+                scene_color |= target != nil && target == probe.color;
+                scene_size |= target != nil && target.width == probe.color.width &&
+                              target.height == probe.color.height;
+            }
             if (it != motion_textures.end() && it->second.cleared_frame == motion_frame &&
                 it->second.scene_frame == motion_frame && !it->second.no_motion &&
                 it->second.texture != nil) {
@@ -571,6 +531,19 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 probe.motion = motion_texture;
                 probe.motion_clear = false;
                 motion_pass = scheduler.PassHasMotion(probe);
+                over_scene = true;
+            } else if (!scene_color && scene_size) {
+                // Another color buffer the size of the scene's, drawn after it: maybe the one the
+                // screen shows, with the picture copied in and 2D over it. It gets a motion
+                // attachment of its own (cleared to no motion) for the 2D mark, which the display
+                // transfer from it merges into the scene's motion (SnapshotDepth).
+                motion_texture = MotionTextureFor(probe.color, motion_clear);
+                probe.motion = motion_texture;
+                probe.motion_clear = motion_clear;
+                motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
+                MotionTexture& entry = motion_textures[(__bridge void*)probe.color];
+                entry.hud_frame = motion_frame;
+                entry.address = fb_regs.GetColorBufferPhysicalAddress();
                 over_scene = true;
             }
         }
@@ -828,42 +801,19 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const bool uses_previous = hw_draw == nullptr && (motion_output == 1 || motion_output == 3);
     if (uses_previous) {
         const auto& attributes = regs.pipeline.vertex_attributes;
-        const u64 base_key = Common::HashCombine(
+        u64 draw_key = Common::HashCombine(
             static_cast<u64>(attributes.GetPhysicalBaseAddress()),
             static_cast<u64>(regs.pipeline.index_array.offset.Value()),
             static_cast<u64>(regs.pipeline.num_vertices),
             static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(vertex_count));
-        const u32 ordinal = motion_draw_counts[base_key]++;
-        const u64 draw_key = Common::HashCombine(base_key, ordinal);
+        draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
         std::vector<Common::Vec4f>& now = motion_now[draw_key];
         now.resize(vertex_count);
         for (u32 i = 0; i < vertex_count; ++i) {
             now[i] = vertex_batch[i].position;
         }
-        auto before = motion_before.find(draw_key);
-        bool matched = before != motion_before.end() && before->second.size() == vertex_count;
-        // A mesh drawn several times: the draw of the frame before nearest to this one.
-        const auto drawn_before = motion_draw_counts_before.find(base_key);
-        if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
-            f32 best = matched ? PositionDistance(now, before->second) : 0.0f;
-            const u32 first = ordinal > MOTION_MATCH_WINDOW ? ordinal - MOTION_MATCH_WINDOW : 0;
-            const u32 last = std::min(drawn_before->second, ordinal + MOTION_MATCH_WINDOW + 1);
-            for (u32 j = first; j < last; ++j) {
-                if (j == ordinal) {
-                    continue;
-                }
-                const auto other = motion_before.find(Common::HashCombine(base_key, j));
-                if (other == motion_before.end() || other->second.size() != vertex_count) {
-                    continue;
-                }
-                const f32 distance = PositionDistance(now, other->second);
-                if (!matched || distance < best * 0.999f) {
-                    best = distance;
-                    before = other;
-                    matched = true;
-                }
-            }
-        }
+        const auto before = motion_before.find(draw_key);
+        const bool matched = before != motion_before.end() && before->second.size() == vertex_count;
         (matched ? motion_matched : motion_unmatched)++;
         const std::vector<Common::Vec4f>& source = matched ? before->second : now;
         const u32 size = vertex_count * static_cast<u32>(sizeof(Common::Vec4f));
@@ -895,41 +845,15 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
         if (hw_motion_buffer != nil) {
             const auto& attributes = regs.pipeline.vertex_attributes;
-            const u64 base_key = Common::HashCombine(
+            u64 draw_key = Common::HashCombine(
                 0x4A12'D000'0000'0000ULL, static_cast<u64>(attributes.GetPhysicalBaseAddress()),
                 static_cast<u64>(regs.pipeline.index_array.offset.Value()),
                 static_cast<u64>(regs.pipeline.num_vertices),
                 static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
-            const u32 ordinal = motion_draw_counts[base_key]++;
-            const u64 draw_key = Common::HashCombine(base_key, ordinal);
-            const std::array<f32, 8> signature = MotionUniformSignature(vs_pica_data.f);
+            draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
             hw_motion.count = count;
-            auto before = hw_motion_before.find(draw_key);
-            bool matched = before != hw_motion_before.end() && before->second.count == count;
-            // A mesh drawn several times: the draw of the frame before placed most like this one.
-            const auto drawn_before = motion_draw_counts_before.find(base_key);
-            if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
-                f32 best = matched ? SignatureDistance(signature, before->second.signature) : 0.0f;
-                const u32 first =
-                    ordinal > MOTION_MATCH_WINDOW ? ordinal - MOTION_MATCH_WINDOW : 0;
-                const u32 last =
-                    std::min(drawn_before->second, ordinal + MOTION_MATCH_WINDOW + 1);
-                for (u32 j = first; j < last; ++j) {
-                    if (j == ordinal) {
-                        continue;
-                    }
-                    const auto other = hw_motion_before.find(Common::HashCombine(base_key, j));
-                    if (other == hw_motion_before.end() || other->second.count != count) {
-                        continue;
-                    }
-                    const f32 distance = SignatureDistance(signature, other->second.signature);
-                    if (!matched || distance < best * 0.999f) {
-                        best = distance;
-                        before = other;
-                        matched = true;
-                    }
-                }
-            }
+            const auto before = hw_motion_before.find(draw_key);
+            const bool matched = before != hw_motion_before.end() && before->second.count == count;
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
             if (matched) {
                 hw_motion.read_offset = before->second.offset;
@@ -939,7 +863,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 const u32 offset =
                     static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
                 hw_motion_used += count;
-                hw_motion_now[draw_key] = {offset, count, signature};
+                hw_motion_now[draw_key] = {offset, count};
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
             } else {
@@ -1251,6 +1175,12 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
             for (const auto& target : scene_targets) {
                 samples_scene |= target == view;
             }
+            // A whole picture rendered before, the size of the one drawn into: the scene copied
+            // into another color buffer (through a copy of its own, which is not the scene's).
+            samples_scene |= color_attachment != nil &&
+                             True(surface.flags & VideoCore::SurfaceFlagBits::RenderTarget) &&
+                             view.width == color_attachment.width &&
+                             view.height == color_attachment.height;
         }
         if (view == nil) {
             view = null_texture;
@@ -1640,7 +1570,6 @@ bool RasterizerMetal::EndOverlayFrame() {
                          hw_motion_capacity);
             }
         }
-        std::swap(motion_draw_counts_before, motion_draw_counts);
         motion_draw_counts.clear();
         motion_frame++;
         if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
@@ -1664,9 +1593,12 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "without the depth test and {} with it (2D marked where flat, else their own "
                      "motion), {} made from the 3D picture (bloom, filters: its motion stays), {} "
                      "without depth into a color buffer the 3D scene was not drawn into this "
-                     "frame (no motion there)",
-                     layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3]);
+                     "frame (no motion there); the 2D of another color buffer merged into the "
+                     "motion at {} display transfers",
+                     layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3],
+                     motion_merges);
             layer_counts.fill(0);
+            motion_merges = 0;
         }
         if (motion_textures.size() > 32) {
             motion_textures.clear(); // Old color buffers; the ones in use are made again
@@ -1873,6 +1805,65 @@ fragment float depth_copy_fs(DepthCopyOut in [[stage_in]], depth2d<float> depth 
     return true;
 }
 
+bool RasterizerMetal::EncodeMotionMerge(id<MTLTexture> scene, id<MTLTexture> marks,
+                                        id<MTLTexture> target) {
+    if (motion_merge_pipeline == nil) {
+        if (motion_merge_failed) {
+            return false;
+        }
+        static constexpr const char* source = R"(
+#include <metal_stdlib>
+using namespace metal;
+vertex float4 motion_merge_vs(uint vid [[vertex_id]]) {
+    const float2 p = float2((vid << 1) & 2, vid & 2);
+    return float4(p * 2.0f - 1.0f, 0.0f, 1.0f);
+}
+fragment float4 motion_merge_fs(float4 position [[position]],
+                                texture2d<float> scene [[texture(0)]],
+                                texture2d<float> marks [[texture(1)]]) {
+    const uint2 pixel = uint2(position.xy);
+    const float2 mark = marks.read(pixel).rg;
+    // The 2D mark (MSL::MOTION_OVERLAY_MARK) where the 2D shows, the scene's motion elsewhere.
+    return float4(abs(mark.x) > 10000.0f ? mark : scene.read(pixel).rg, 0.0f, 0.0f);
+}
+)";
+        id<MTLDevice> device = scene.device;
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@(source)
+                                                      options:[MTLCompileOptions new]
+                                                        error:&error];
+        if (library != nil) {
+            MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+            desc.vertexFunction = [library newFunctionWithName:@"motion_merge_vs"];
+            desc.fragmentFunction = [library newFunctionWithName:@"motion_merge_fs"];
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+            motion_merge_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                           error:&error];
+        }
+        if (motion_merge_pipeline == nil) {
+            motion_merge_failed = true;
+            LOG_WARNING(Render, "Game motion vectors: no merge pipeline ({}), the 2D of another "
+                                "color buffer is left out",
+                        error ? error.localizedDescription.UTF8String : "unknown error");
+            return false;
+        }
+    }
+    scheduler.EndEncoding();
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = target;
+    pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder =
+        [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+    encoder.label = @"game motion 2D merge";
+    [encoder setRenderPipelineState:motion_merge_pipeline];
+    [encoder setFragmentTexture:scene atIndex:0];
+    [encoder setFragmentTexture:marks atIndex:1];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    return true;
+}
+
 void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     if (!SnapshotsWanted()) {
         return;
@@ -2014,13 +2005,31 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                                                      width:motion_source.width
                                                     height:motion_source.height
                                                  mipmapped:NO];
-                    desc.usage = MTLTextureUsageShaderRead;
+                    desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
                     desc.storageMode = MTLStorageModePrivate;
                     slot->motion = [motion_source.device newTextureWithDescriptor:desc];
                 }
+                // The 2D of another color buffer, the one copied out here (MotionTexture::
+                // hud_frame), over the scene's motion.
+                id<MTLTexture> marks = nil;
+                if (best != nullptr) {
+                    for (const auto& [color, entry] : motion_textures) {
+                        if (color != (__bridge void*)best->color && entry.address == input &&
+                            entry.hud_frame == motion_frame &&
+                            entry.cleared_frame == motion_frame && entry.texture != nil && entry.texture.width == motion_source.width &&
+                            entry.texture.height == motion_source.height) {
+                            marks = entry.texture;
+                            break;
+                        }
+                    }
+                }
                 if (slot->motion != nil) {
-                    [scheduler.BlitEncoder() copyFromTexture:motion_source
-                                                   toTexture:slot->motion];
+                    if (marks != nil && EncodeMotionMerge(motion_source, marks, slot->motion)) {
+                        motion_merges++;
+                    } else {
+                        [scheduler.BlitEncoder() copyFromTexture:motion_source
+                                                       toTexture:slot->motion];
+                    }
                     slot->has_motion = true;
                 }
             }

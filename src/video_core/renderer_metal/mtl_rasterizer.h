@@ -265,6 +265,12 @@ private:
         /// that is over the picture (text, menus, HUDs) and gets the 2D mark, 2D drawn before it
         /// is a background (a sky).
         u64 scene_frame = ~0ULL;
+        /// The last frame 2D was drawn into it without depth while it was not a 3D scene's color
+        /// buffer, but the size of one (Majora's Mask draws its HUD into another buffer than the
+        /// 3D scene's, the one the screen shows). Its motion then holds the 2D mark of that 2D
+        /// alone, merged into the scene's motion at the display transfer from it (address).
+        u64 hud_frame = ~0ULL;
+        PAddr address = 0;
     };
     std::unordered_map<void*, MotionTexture> motion_textures;
     u64 motion_frame = 0;
@@ -273,19 +279,11 @@ private:
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
     std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
     std::unordered_map<u64, u32> motion_draw_counts;
-    /// How many draws had each key (without the count) in the frame before. A mesh drawn several
-    /// times a frame (tiles of water, grass, rocks) is matched to the draw of the frame before
-    /// that was placed most like it, not to the one with the same count: when one of them is left
-    /// out (out of view), the next ones would match their neighbors and move by the distance
-    /// between them (blocks of wrong motion in Show Game Motion).
-    std::unordered_map<u64, u32> motion_draw_counts_before;
     /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
-    /// frame before keeps the clip positions of its vertices (by the same key), and a summary of
-    /// the uniforms that placed it (MotionUniformSignature).
+    /// frame before keeps the clip positions of its vertices (by the same key).
     struct HardwareMotionRange {
         u32 offset; ///< In float4s
         u32 count;
-        std::array<f32, 8> signature{};
     };
     std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
     std::unordered_map<u64, HardwareMotionRange> hw_motion_before;
@@ -300,7 +298,8 @@ private:
     u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
     u32 motion_unmatched = 0; ///< and that did not
     std::array<id<MTLTexture>, 4> scene_targets{};
-    /// The draw samples one of scene_targets (SyncTextureUnits): a picture made from the 3D scene.
+    /// The draw samples one of scene_targets, or another rendered picture the size of its color
+    /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
     bool samples_scene = false;
     /// Draws over the picture since the last log: without and with the depth test, made from the
     /// 3D picture, and without depth into a color buffer that has no motion this frame.
@@ -323,6 +322,12 @@ private:
     bool EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target);
     id<MTLRenderPipelineState> depth_copy_pipeline = nil;
     bool depth_copy_failed = false;
+    /// The motion of the 3D scene with the 2D mark of another color buffer of the same size
+    /// (MotionTexture::hud_frame) over it, into target.
+    bool EncodeMotionMerge(id<MTLTexture> scene, id<MTLTexture> marks, id<MTLTexture> target);
+    id<MTLRenderPipelineState> motion_merge_pipeline = nil;
+    bool motion_merge_failed = false;
+    u32 motion_merges = 0; ///< Since the last log
     void FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer_addr, bool covers_surface);
 };
 

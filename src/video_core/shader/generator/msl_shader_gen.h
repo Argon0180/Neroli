@@ -160,8 +160,8 @@ struct MetalFSConfig {
     /// the motion attachment blends with, so a pixel can leave it as it is.
     u8 motion_output = 0;
     /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
-    /// 0 its alpha (source alpha), 1 its brightest color channel (added), 2 the larger of those
-    /// (premultiplied), 3 always fully.
+    /// 0 its alpha (source alpha, and blending not otherwise known), 1 its brightest color
+    /// channel (added), 2 the larger of those (premultiplied), 3 always fully.
     u8 motion_contribution = 0;
     /// With motion_output 3, the draw has no depth test (drawn over everything): a pixel is also
     /// flat 2D where its w is the same over the whole triangle (drawn facing the screen with an

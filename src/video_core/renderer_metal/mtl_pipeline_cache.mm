@@ -584,15 +584,20 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
         bool alpha_emulation = false;
         QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
         u8 contribution = 3;
-        if (output_merger.alphablend_enable != 0 && !rgb_emulation) {
+        if (output_merger.alphablend_enable != 0) {
+            // Other blending (multiplied, by a constant, emulated) goes by the alpha: a
+            // see-through effect (ripples around a swimmer) is not drawn over everything it
+            // covers, and its own motion there would replace the surface's.
+            contribution = 0;
             const Factor src = blending.factor_source_rgb.Value();
             const Factor dst = blending.factor_dest_rgb.Value();
-            if (src == Factor::SourceAlpha) {
-                contribution = 0;
-            } else if (src == Factor::One && dst == Factor::One) {
+            if (!rgb_emulation && src == Factor::One && dst == Factor::One) {
                 contribution = 1;
-            } else if (src == Factor::One && dst == Factor::OneMinusSourceAlpha) {
+            } else if (!rgb_emulation && src == Factor::One &&
+                       dst == Factor::OneMinusSourceAlpha) {
                 contribution = 2;
+            } else if (!rgb_emulation && src == Factor::One && dst == Factor::Zero) {
+                contribution = 3; // Replaces what is behind
             }
         }
         metal_config.motion_contribution = contribution;
