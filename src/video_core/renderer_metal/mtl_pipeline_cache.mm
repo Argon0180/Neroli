@@ -739,7 +739,8 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             desc.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.stencil_format);
             if (key.motion != 0) {
                 MTLRenderPipelineColorAttachmentDescriptor* motion = desc.colorAttachments[1];
-                motion.pixelFormat = MTLPixelFormatRGBA16Float; // See MetalFSConfig::motion_output
+                motion.pixelFormat =
+                    key.motion_wide != 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
                 motion.writeMask = key.motion != 2 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
                 motion.blendingEnabled = NO;
                 if (key.motion == 3) {

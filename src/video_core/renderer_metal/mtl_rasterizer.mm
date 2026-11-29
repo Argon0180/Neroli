@@ -693,6 +693,11 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // the output (and the pass decides the same way the shader was chosen).
     if (scheduler.PassHasMotion(target)) {
         key.motion = motion_output != 0 && !in_color_pass ? (motion_output == 3 ? 3 : 1) : 2;
+        const RenderTarget* active = scheduler.ActiveTarget();
+        id<MTLTexture> pass_motion =
+            target.motion != nil ? target.motion : (active != nullptr ? active->motion : nil);
+        key.motion_wide = pass_motion != nil &&
+                          pass_motion.pixelFormat == MTLPixelFormatRGBA16Float;
     } else {
         key.motion = 0;
     }
@@ -1658,10 +1663,14 @@ void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, b
 
 id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& clear) {
     MotionTexture& entry = motion_textures[(__bridge void*)color];
+    // Four channels only when frame generation's depth reads the depth of layers from them.
+    const MTLPixelFormat format = GetQualityOptions().frame_generation_depth
+                                      ? MTLPixelFormatRGBA16Float
+                                      : MTLPixelFormatRG16Float;
     if (entry.texture == nil || entry.texture.width != color.width ||
-        entry.texture.height != color.height) {
+        entry.texture.height != color.height || entry.texture.pixelFormat != format) {
         MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
                                                                width:color.width
                                                               height:color.height
                                                            mipmapped:NO];
@@ -1959,6 +1968,8 @@ fragment float depth_copy_fs(DepthCopyOut in [[stage_in]], depth2d<float> depth 
 
 bool RasterizerMetal::EncodeMotionMerge(id<MTLTexture> scene, id<MTLTexture> marks,
                                         id<MTLTexture> target) {
+    const std::size_t wide = target.pixelFormat == MTLPixelFormatRGBA16Float ? 1 : 0;
+    __strong id<MTLRenderPipelineState>& motion_merge_pipeline = motion_merge_pipelines[wide];
     if (motion_merge_pipeline == nil) {
         if (motion_merge_failed) {
             return false;
@@ -1988,7 +1999,7 @@ fragment float4 motion_merge_fs(float4 position [[position]],
             MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
             desc.vertexFunction = [library newFunctionWithName:@"motion_merge_vs"];
             desc.fragmentFunction = [library newFunctionWithName:@"motion_merge_fs"];
-            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            desc.colorAttachments[0].pixelFormat = target.pixelFormat;
             motion_merge_pipeline = [device newRenderPipelineStateWithDescriptor:desc
                                                                            error:&error];
         }
@@ -2151,9 +2162,10 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             slot->has_motion = false;
             if (motion_source != nil && GetQualityOptions().game_motion) {
                 if (slot->motion == nil || slot->motion.width != motion_source.width ||
-                    slot->motion.height != motion_source.height) {
+                    slot->motion.height != motion_source.height ||
+                    slot->motion.pixelFormat != motion_source.pixelFormat) {
                     MTLTextureDescriptor* desc = [MTLTextureDescriptor
-                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                        texture2DDescriptorWithPixelFormat:motion_source.pixelFormat
                                                      width:motion_source.width
                                                     height:motion_source.height
                                                  mipmapped:NO];
@@ -2176,7 +2188,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                     }
                 }
                 if (slot->motion != nil) {
-                    if (marks != nil && EncodeMotionMerge(motion_source, marks, slot->motion)) {
+                    if (marks != nil && marks.pixelFormat == slot->motion.pixelFormat &&
+                        EncodeMotionMerge(motion_source, marks, slot->motion)) {
                         motion_merges++;
                     } else {
                         [scheduler.BlitEncoder() copyFromTexture:motion_source

@@ -343,7 +343,8 @@ private:
     /// The motion of the 3D scene with the 2D mark of another color buffer of the same size
     /// (MotionTexture::hud_frame) over it, into target.
     bool EncodeMotionMerge(id<MTLTexture> scene, id<MTLTexture> marks, id<MTLTexture> target);
-    id<MTLRenderPipelineState> motion_merge_pipeline = nil;
+    /// For RG16Float and RGBA16Float motion (PipelineKey::motion_wide).
+    std::array<id<MTLRenderPipelineState>, 2> motion_merge_pipelines{};
     bool motion_merge_failed = false;
     u32 motion_merges = 0; ///< Since the last log
     void FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer_addr, bool covers_surface);

@@ -54,7 +54,10 @@ struct PipelineKey {
     /// 0 none, 1 written, 2 present but not written (draws without the output in such a pass),
     /// 3 written blended by the shader's w (layers over the picture, MetalFSConfig::motion_output).
     u8 motion;
-    u8 pad[1];
+    /// The motion attachment is RGBA16Float (z: the depth of layers, for frame generation's depth,
+    /// see MetalFSConfig::motion_output) instead of RG16Float: only with the game's depth for
+    /// MetalFX (QualityOptions::frame_generation_depth), the only one that reads it.
+    u8 motion_wide;
 
     u64 Hash() const noexcept {
         return Common::ComputeHash64(this, sizeof(PipelineKey));
