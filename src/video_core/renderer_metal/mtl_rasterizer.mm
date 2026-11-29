@@ -420,6 +420,7 @@ void RasterizerMetal::UploadHardwareVertices(HardwareDraw& draw) {
 
 bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     MICROPROFILE_SCOPE(Metal_Drawing);
+    draws_this_frame++;
     SyncDrawUniforms();
 
     const auto& output_merger = regs.framebuffer.output_merger;
@@ -1296,6 +1297,12 @@ id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& cle
 }
 
 bool RasterizerMetal::EndOverlayFrame() {
+    // The screens are shown again without a new frame (a 30 FPS game, every other refresh):
+    // nothing changed, and this frame is not over yet.
+    if (draws_this_frame == 0) {
+        return false;
+    }
+    draws_this_frame = 0;
     // The game's motion vectors: this frame's positions are the next one's frame before.
     if (GetQualityOptions().game_motion) {
         std::swap(motion_before, motion_now);

@@ -219,6 +219,9 @@ private:
     void NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware);
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
+    /// Draws since the last EndOverlayFrame: the screens are shown at every refresh of the 3DS
+    /// (60 times a second), a game at 30 FPS draws a new frame at every other one.
+    u32 draws_this_frame = 0;
 
     // The game's motion vectors (QualityOptions::game_motion), software vertex path.
     /// The motion texture of a color buffer (RG16Float, its size), cleared once a frame.
