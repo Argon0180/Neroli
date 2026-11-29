@@ -1010,7 +1010,7 @@ bool Scheduler::PassHasMotion(const RenderTarget& target) const {
     if (IsRenderingTo(target) && pending_clears.empty()) {
         return current_target.motion != nil;
     }
-    if (target.motion == nil || target.samples > 1) {
+    if (target.motion == nil || (target.samples > 1 && motion_msaa_failed)) {
         return false;
     }
     for (const PendingClear& clear : pending_clears) {
@@ -1036,7 +1036,7 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
         return render_encoder;
     }
     // Whether this pass has the motion attachment, decided before the clears are taken.
-    const bool with_motion = PassHasMotion(target);
+    bool with_motion = PassHasMotion(target);
     end_reason = "another target";
     EndEncoding();
     end_reason = nullptr;
@@ -1112,6 +1112,14 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
         Stats().msaa_plain_passes.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // MSAA: the pass draws the motion into a multisampled copy as well (the attachments of a pass
+    // have one sample count), resolved into the attachment at its end, which is what frame
+    // generation reads. The samples of a pixel are averaged there. Without a copy, no motion.
+    MotionMsaa* motion_copy = nullptr;
+    if (with_motion && target.samples > 1) {
+        motion_copy = MotionMsaaFor(target.motion, target.samples);
+        with_motion = motion_copy != nullptr;
+    }
     MTLRenderPassDescriptor* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
     if (with_motion) {
         MTLRenderPassColorAttachmentDescriptor* motion = descriptor.colorAttachments[1];
@@ -1119,6 +1127,15 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
         motion.loadAction = target.motion_clear ? MTLLoadActionClear : MTLLoadActionLoad;
         motion.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
         motion.storeAction = MTLStoreActionStore;
+        if (motion_copy != nullptr) {
+            motion.texture = motion_copy->msaa;
+            motion.resolveTexture = target.motion;
+            motion.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            if (!motion_copy->valid) {
+                motion.loadAction = MTLLoadActionClear;
+            }
+            motion_copy->valid = true;
+        }
     }
     if (target.color != nil) {
         MTLRenderPassColorAttachmentDescriptor* color = descriptor.colorAttachments[0];
@@ -1249,6 +1266,40 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(MTLRenderPassDescriptor* d
     has_render_target = false;
     encoder_generation++;
     return render_encoder;
+}
+
+Scheduler::MotionMsaa* Scheduler::MotionMsaaFor(id<MTLTexture> motion, u32 samples) {
+    const auto key = reinterpret_cast<std::uintptr_t>((__bridge void*)motion);
+    if (motion_msaa.size() > 32 && motion_msaa.find(key) == motion_msaa.end()) {
+        motion_msaa.clear(); // Copies of old motion textures (the rasterizer remakes those too)
+    }
+    MotionMsaa& entry = motion_msaa[key];
+    id<MTLTexture> owner = entry.owner;
+    if (owner != motion || entry.msaa == nil || entry.msaa.sampleCount != samples ||
+        entry.msaa.width != motion.width || entry.msaa.height != motion.height) {
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
+        desc.textureType = MTLTextureType2DMultisample;
+        desc.pixelFormat = motion.pixelFormat;
+        desc.width = motion.width;
+        desc.height = motion.height;
+        desc.sampleCount = samples;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageRenderTarget;
+        entry.msaa = [queue.device newTextureWithDescriptor:desc];
+        entry.owner = motion;
+        entry.valid = false;
+        if (entry.msaa == nil) {
+            LOG_ERROR(Render,
+                      "Could not create a {}x{} multisampled motion texture ({} samples): the game's "
+                      "motion vectors are off with MSAA",
+                      motion.width, motion.height, samples);
+            motion_msaa_failed = true;
+            motion_msaa.erase(key);
+            return nullptr;
+        }
+        entry.msaa.label = @"MSAA motion";
+    }
+    return &entry;
 }
 
 id<MTLTexture> Scheduler::MsaaFor(id<MTLTexture> texture, id<MTLTexture> stencil_view,

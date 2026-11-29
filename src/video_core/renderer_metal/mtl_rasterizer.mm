@@ -501,9 +501,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                       test && (func == CompareFunc::LessThan ||
                                func == CompareFunc::LessThanOrEqual));
     }
-    // The game's motion vectors: the 3D scene's passes (color and depth, without MSAA) get a
-    // motion attachment. Software vertex draws write their motion (the vertex shader takes the
-    // positions of the frame before), the others zero.
+    // The game's motion vectors: the 3D scene's passes (color and depth; with MSAA through a
+    // multisampled copy, see Scheduler::MotionMsaaFor) get a motion attachment. The draws write
+    // their motion (their vertex shaders take the positions of the frame before), 2D zero.
     id<MTLTexture> motion_texture = nil;
     bool motion_clear = false;
     bool motion_pass = false;
@@ -527,7 +527,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             }
             hardware_scene = entry.no_motion;
         }
-        if (probe.samples <= 1 && probe.color != nil && !hardware_scene) {
+        if (probe.color != nil && !hardware_scene) {
             motion_texture = MotionTextureFor(probe.color, motion_clear);
             probe.motion = motion_texture;
             probe.motion_clear = motion_clear;

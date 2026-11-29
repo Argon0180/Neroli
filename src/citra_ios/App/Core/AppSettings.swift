@@ -304,7 +304,7 @@ final class AppSettings: ObservableObject {
     @Published var frameGenerationDepth: Bool {
         didSet { save(frameGenerationDepth, "frameGenerationDepth") }
     }
-    /// The game's own motion vectors (MSAA off).
+    /// The game's own motion vectors.
     @Published var gameMotion: Bool { didSet { save(gameMotion, "gameMotion") } }
     /// Diagnostic: the game's motion vectors over the top screen.
     @Published var showGameMotion: Bool { didSet { save(showGameMotion, "showGameMotion") } }

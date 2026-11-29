@@ -414,6 +414,17 @@ private:
     std::unordered_map<std::string, u32> msaa_refresh_reasons;
     std::chrono::steady_clock::time_point msaa_reasons_logged{};
     std::unordered_map<std::uintptr_t, MsaaTexture> msaa_textures;
+    /// The multisampled copies of the motion attachments (RenderTarget::motion) for MSAA passes,
+    /// resolved into them at the end of each pass. Only the motion passes write the attachments,
+    /// so a copy stays up to date once a pass has cleared or drawn it.
+    struct MotionMsaa {
+        id<MTLTexture> owner = nil;
+        id<MTLTexture> msaa = nil;
+        bool valid = false; ///< Holds what the last pass resolved (else the next pass clears)
+    };
+    std::unordered_map<std::uintptr_t, MotionMsaa> motion_msaa;
+    bool motion_msaa_failed = false; ///< A copy could not be made: MSAA passes get no motion
+    MotionMsaa* MotionMsaaFor(id<MTLTexture> motion, u32 samples);
     /// The multisampled copy of `texture`, made or remade as needed. Refreshes it from the texture
     /// unless `will_clear` (the pass clears it anyway).
     id<MTLTexture> MsaaFor(id<MTLTexture> texture, id<MTLTexture> stencil_view, u32 samples,
