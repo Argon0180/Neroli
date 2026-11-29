@@ -398,13 +398,34 @@ fragment float4 made_fallback_fs(PresentVOut in [[stage_in]], texture2d<float> r
 // clear.
 fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg * 30.0f;
+    // In pixels of the render target: 16 of them is full color.
+    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg / 16.0f;
     const float strength = clamp(length(m), 0.0f, 1.0f);
     if (strength < 0.02f) {
         discard_fragment();
     }
     return float4(0.5f + 0.5f * clamp(m.x, -1.0f, 1.0f), 0.5f + 0.5f * clamp(m.y, -1.0f, 1.0f),
                   1.0f - 0.5f * strength, 0.75f * strength);
+}
+
+// The game's motion vectors of a screen drawn into the motion input of MetalFX frame interpolation
+// (RG16Float, pixels of that input). The motion is stored in pixels of the game's render target;
+// this quad maps the input's pixels to the render target's texture coordinates (rotated, maybe
+// flipped, cropped and scaled), and how they change from one pixel to the next (constant over
+// the quad) turns the one into the other.
+fragment float2 game_motion_layout_fs(PresentVOut in [[stage_in]],
+                                      texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 jx = dfdx(in.tex_coord);
+    const float2 jy = dfdy(in.tex_coord);
+    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
+    const float2 duv = m / float2(motion.get_width(), motion.get_height());
+    // Solve jx * d.x + jy * d.y = duv for the move d in pixels of the input.
+    const float det = jx.x * jy.y - jy.x * jx.y;
+    if (abs(det) < 1e-12f) {
+        return float2(0.0f);
+    }
+    return float2((duv.x * jy.y - jy.x * duv.y) / det, (jx.x * duv.y - duv.x * jx.y) / det);
 }
 
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation

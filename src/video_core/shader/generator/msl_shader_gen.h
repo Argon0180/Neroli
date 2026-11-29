@@ -134,7 +134,8 @@ struct MetalFSConfig {
     /// filtering, so this is set while anisotropic filtering is on. The GPU's formula can pick a
     /// slightly different mip level than the PICA's on surfaces seen at an angle.
     bool hardware_lod = false;
-    /// The game's motion vectors as a second output ([[color(1)]], RG16Float), for frame
+    /// The game's motion vectors as a second output ([[color(1)]], RG16Float, in pixels of the
+    /// render target from the pixel to where it was), for frame
     /// generation: 0 none, 1 from the two positions the vertex shader passes on (the software
     /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
     /// pass that has the output).

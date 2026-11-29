@@ -484,6 +484,16 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Before any branch: it takes derivatives.
             out += "    const float4 normquat = FixQuaternion(in.normquat, in.barycentric);\n";
         }
+        if (metal.motion_output == 1) {
+            // How far one pixel of the render target is in normalized device coordinates (the
+            // viewport), measured here so the motion is stored in pixels of the render target.
+            // Before any branch: it takes derivatives.
+            out += "    const float2 motion_now_ndc = in.motion_now.xy / in.motion_now.w;\n"
+                   "    float2 motion_per_pixel = float2(dfdx(motion_now_ndc.x), "
+                   "dfdy(motion_now_ndc.y));\n"
+                   "    motion_per_pixel = select(motion_per_pixel, float2(1.0f), "
+                   "abs(motion_per_pixel) < float2(1e-7f));\n";
+        }
         out += "    FSMain m(";
         for (std::size_t i = 0; i < ctor_members.size(); i++) {
             const auto& name = ctor_members[i].second;
@@ -505,8 +515,10 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         if (metal.motion_output == 1) {
             // From this pixel to where it was in the frame before, in normalized device
             // coordinates (the positions are interpolated with perspective correction).
-            out += "    result.motion = in.motion_before.xy / in.motion_before.w - "
-                   "in.motion_now.xy / in.motion_now.w;\n";
+            // In pixels of the render target (x to the right, y down its rows), from this pixel to
+            // where it was in the frame before.
+            out += "    result.motion = (in.motion_before.xy / in.motion_before.w - "
+                   "motion_now_ndc) / motion_per_pixel;\n";
         } else if (metal.motion_output == 2) {
             out += "    result.motion = float2(0.0f);\n";
         }

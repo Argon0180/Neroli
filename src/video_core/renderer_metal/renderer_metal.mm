@@ -717,6 +717,16 @@ private:
     id<MTLRenderPipelineState> made_fallback_pipeline = nil;
     /// Diagnostic: the game's motion vectors over a screen (QualityOptions::motion_view).
     id<MTLRenderPipelineState> motion_view_pipeline = nil;
+    /// Draws a screen's game motion vectors into the motion input of MetalFX.
+    id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    /// The top screen of this frame for frame generation (FrameGenerationTopScreen), and the
+    /// layout it is in.
+    const ScreenInfo* fx_top_screen = nullptr;
+    Layout::FramebufferLayout fx_layout{};
+    /// Whether the motion input of MetalFX holds the game's motion of an earlier frame.
+    bool fx_motion_from_game = false;
+    u32 fx_game_motion_with = 0;
+    u32 fx_game_motion_without = 0;
     bool fx_flow_failed{false};
     u32 fx_flow_frames{};
     /// The interpolation runs on a queue of its own, after the real picture (an event), so the
@@ -743,6 +753,10 @@ private:
     void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
                              id<MTLTexture> previous, bool zero);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
+    const ScreenInfo* FrameGenerationTopScreen(const Layout::FramebufferLayout& layout) const;
+    bool TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w, f32 target_h, f32& x,
+                       f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
+    void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout);
     void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
                         float x, float y, float w, float h,
                         Layout::DisplayOrientation orientation);
@@ -839,6 +853,14 @@ void RendererMetal::CompilePresentPipelines() {
         desc.fragmentFunction = [library newFunctionWithName:@"motion_view_fs"];
         if (desc.fragmentFunction != nil) {
             motion_view_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        }
+        MTLRenderPipelineDescriptor* motion_desc = [MTLRenderPipelineDescriptor new];
+        motion_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        motion_desc.fragmentFunction = [library newFunctionWithName:@"game_motion_layout_fs"];
+        motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+        if (motion_desc.fragmentFunction != nil) {
+            game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
+                                                                          error:nil];
         }
     }
     {
@@ -2905,29 +2927,116 @@ void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTextu
     [encoder endEncoding];
 }
 
+const ScreenInfo* RendererMetal::FrameGenerationTopScreen(
+    const Layout::FramebufferLayout& layout) const {
+    // The top screen as DrawTopScreen draws it, when it is one picture (not two side by side).
+    if (!layout.top_screen_enabled) {
+        return nullptr;
+    }
+    const auto mode = layout.render_3d_mode;
+    if (mode != Settings::StereoRenderOption::Off &&
+        mode != Settings::StereoRenderOption::Anaglyph &&
+        mode != Settings::StereoRenderOption::Interlaced &&
+        mode != Settings::StereoRenderOption::ReverseInterlaced) {
+        return nullptr;
+    }
+    const int leftside = Settings::values.swap_eyes_3d.GetValue() ? 1 : 0;
+    const int eye = mode == Settings::StereoRenderOption::Off
+                        ? static_cast<int>(Settings::values.mono_render_option.GetValue())
+                        : leftside;
+    if (eye < 0 || eye >= 2 || screen_infos[eye].texture == nil) {
+        return nullptr;
+    }
+    return &screen_infos[eye];
+}
+
+bool RendererMetal::TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w,
+                                  f32 target_h, f32& x, f32& y, f32& w, f32& h,
+                                  Layout::DisplayOrientation& orientation) const {
+    // The interpolator's input is the area of the layout frame generation covers, scaled to its
+    // size.
+    const f32 sx = target_w / std::max(fg_area_width, 1.0f);
+    const f32 sy = target_h / std::max(fg_area_height, 1.0f);
+    const auto& rect = layout.top_screen;
+    x = (static_cast<f32>(rect.left) - fg_area_x) * sx;
+    y = (static_cast<f32>(rect.top) - fg_area_y) * sy;
+    w = static_cast<f32>(rect.GetWidth()) * sx;
+    h = static_cast<f32>(rect.GetHeight()) * sy;
+    orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                    : Layout::DisplayOrientation::Portrait;
+    return w > 0.0f && h > 0.0f;
+}
+
+void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
+                                     const Layout::FramebufferLayout& layout) {
+    if (fx_motion == nil || game_motion_pipeline == nil) {
+        return;
+    }
+    const ScreenInfo* screen = GetQualityOptions().game_motion ? fx_top_screen : nullptr;
+    if (screen != nullptr && screen->motion == nil) {
+        screen = nullptr;
+    }
+    if (GetQualityOptions().game_motion) {
+        (screen != nullptr ? fx_game_motion_with : fx_game_motion_without)++;
+        if (fx_game_motion_with + fx_game_motion_without >= 300) {
+            LOG_INFO(Render, "Game motion vectors: {} of the last {} interpolated frames got them",
+                     fx_game_motion_with, fx_game_motion_with + fx_game_motion_without);
+            fx_game_motion_with = fx_game_motion_without = 0;
+        }
+    }
+    const bool flow = GetQualityOptions().frame_generation_flow && !fx_flow_failed;
+    if (screen == nullptr) {
+        if (fx_motion_from_game && !flow) {
+            // Back to no motion (the optical flow writes the whole input itself).
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = fx_motion;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+        }
+        fx_motion_from_game = false;
+        return;
+    }
+    const f32 target_w = static_cast<f32>(fx_motion.width);
+    const f32 target_h = static_cast<f32>(fx_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!TopScreenRect(layout, target_w, target_h, x, y, w, h, orientation) ||
+        !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+        return;
+    }
+    // Over the optical flow's motion (which then stays around the top screen), or over no motion.
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = fx_motion;
+    pass.colorAttachments[0].loadAction = flow ? MTLLoadActionLoad : MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+    encoder.label = @"game motion vectors";
+    const PresentUniforms uniforms = {
+        .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+    };
+    [encoder setRenderPipelineState:game_motion_pipeline];
+    [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
+    [encoder setVertexBytes:vertices.data()
+                     length:sizeof(ScreenRectVertex) * vertices.size()
+                    atIndex:0];
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentTexture:screen->motion atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [encoder endEncoding];
+    fx_motion_from_game = true;
+}
+
 void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
     if (fx_depth == nil) {
         return;
     }
     const bool wanted = GetQualityOptions().frame_generation_depth && depth_layout_pipeline != nil;
-    // The top screen as DrawTopScreen draws it, when it is one picture (not two side by side).
-    const ScreenInfo* screen = nullptr;
-    if (wanted && layout.top_screen_enabled) {
-        const auto mode = layout.render_3d_mode;
-        if (mode == Settings::StereoRenderOption::Off ||
-            mode == Settings::StereoRenderOption::Anaglyph ||
-            mode == Settings::StereoRenderOption::Interlaced ||
-            mode == Settings::StereoRenderOption::ReverseInterlaced) {
-            const int leftside = Settings::values.swap_eyes_3d.GetValue() ? 1 : 0;
-            const int eye = mode == Settings::StereoRenderOption::Off
-                                ? static_cast<int>(Settings::values.mono_render_option.GetValue())
-                                : leftside;
-            if (eye >= 0 && eye < 2 && screen_infos[eye].depth != nil &&
-                screen_infos[eye].texture != nil) {
-                screen = &screen_infos[eye];
-            }
-        }
-    }
+    const ScreenInfo* top = FrameGenerationTopScreen(layout);
+    const ScreenInfo* screen = wanted && top != nullptr && top->depth != nil ? top : nullptr;
     if (wanted) {
         g_depth_asked_at.store(CACurrentMediaTime(), std::memory_order_relaxed);
         (screen != nullptr ? fx_depth_with : fx_depth_without)++;
@@ -3002,6 +3111,10 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
     if (GetQualityOptions().frame_generation_flow && !fx_flow_failed) {
         // Real motion for the interpolator (and the scaler) instead of the cleared texture.
         EncodeMotionVectors(buffer, color, previous, fx_reset);
+    }
+    // The game's own motion over the top screen, where it has it (QualityOptions::game_motion).
+    if (GetQualityOptions().game_motion || fx_motion_from_game) {
+        EncodeGameMotion(buffer, fx_layout);
     }
 
     if (fx_scaler != nil) {
@@ -3160,6 +3273,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             }
             // The game's depth, laid out like the picture the interpolator gets.
             EncodeFrameGenerationDepth(layout);
+            // For the game's motion vectors, drawn in the interpolation's buffer.
+            fx_top_screen = FrameGenerationTopScreen(layout);
+            fx_layout = layout;
             // The real picture is done before the interpolation starts (a signal at the end of
             // its buffer, a wait at the start of the interpolation's).
             fx_event_value++;
