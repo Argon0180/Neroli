@@ -566,6 +566,8 @@ private:
     id<MTLRenderPipelineState> present_pipeline = nil;
     /// Draws a screen's depth buffer into the depth input of MetalFX frame interpolation.
     id<MTLRenderPipelineState> depth_layout_pipeline = nil;
+    /// The same into a half precision depth input (fx_depth R16Float, when MetalFX takes it).
+    id<MTLRenderPipelineState> depth_layout_half_pipeline = nil;
     /// Whether the depth input of MetalFX holds the game's depth (else one value everywhere).
     bool fx_depth_real = false;
     /// The 2D overlay of the frame being shown changed (RasterizerMetal::EndOverlayFrame).
@@ -786,7 +788,13 @@ private:
     void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
                         float x, float y, float w, float h,
                         Layout::DisplayOrientation orientation);
-    bool EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> color, id<MTLTexture> previous,
+    /// With the GPU Pass Timing diagnostic: the made frame's command buffer ends after the work of
+    /// one stage (FX_STAGE_NAMES), which is timed, and the next stage goes into a new one.
+    void EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage);
+    bool fx_time_stages = false; ///< This made frame's stages are timed (EndFxStage)
+    std::shared_ptr<std::atomic<double>> fx_frame_start; ///< When its GPU work began
+    bool EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLTexture> color,
+                       id<MTLTexture> previous,
                        id<MTLTexture> output, double delta_time);
     /// Display-driven pacing: a CAMetalDisplayLink on a thread of its own shows the frames.
     std::shared_ptr<DisplayPacer> fg_pacer;
@@ -911,6 +919,9 @@ void RendererMetal::CompilePresentPipelines() {
         if (desc.fragmentFunction != nil) {
             depth_layout_pipeline = [device newRenderPipelineStateWithDescriptor:desc
                                                                            error:&depth_error];
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+            depth_layout_half_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                                error:nil];
         }
         if (depth_layout_pipeline == nil) {
             LOG_WARNING(Render, "Frame generation depth: no pipeline ({}), MetalFX gets none",
@@ -2677,23 +2688,56 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         [buffer commit];
     }
 
+    MTLPixelFormat depth_format = MTLPixelFormatR32Float;
     const auto fill = [&](id descriptor_object) {
         SetFX(descriptor_object, @"inputWidth", @(width));
         SetFX(descriptor_object, @"inputHeight", @(height));
         SetFX(descriptor_object, @"outputWidth", @(width));
         SetFX(descriptor_object, @"outputHeight", @(height));
         SetFX(descriptor_object, @"colorTextureFormat", PixelFormatNumber(MTLPixelFormatBGRA8Unorm));
-        SetFX(descriptor_object, @"depthTextureFormat", PixelFormatNumber(MTLPixelFormatR32Float));
+        SetFX(descriptor_object, @"depthTextureFormat", PixelFormatNumber(depth_format));
         SetFX(descriptor_object, @"motionTextureFormat", PixelFormatNumber(MTLPixelFormatRG16Float));
         SetFX(descriptor_object, @"outputTextureFormat",
               PixelFormatNumber(MTLPixelFormatBGRA8Unorm));
     };
 
     // First without a scaler; when the system refuses that, with a temporal scaler of the same
-    // size in front.
-    id descriptor = [[descriptor_class alloc] init];
-    fill(descriptor);
-    id interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+    // size in front. The depth in half precision when MetalFX takes it: half the depth it reads
+    // for each made frame, and enough to tell what is in front.
+    id descriptor = nil;
+    id interpolator = nil;
+    if (depth_layout_half_pipeline != nil) {
+        depth_format = MTLPixelFormatR16Float;
+        descriptor = [[descriptor_class alloc] init];
+        fill(descriptor);
+        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+        if (interpolator == nil) {
+            LOG_INFO(Render, "MetalFX frame interpolation: no interpolator with half precision "
+                             "depth, trying single precision");
+        }
+    }
+    if (interpolator == nil) {
+        depth_format = MTLPixelFormatR32Float;
+        descriptor = [[descriptor_class alloc] init];
+        fill(descriptor);
+        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+    }
+    if (interpolator != nil && depth_format != fx_depth.pixelFormat) {
+        // The depth input in the format the interpolator takes, at the value of no depth.
+        depth_desc.pixelFormat = depth_format;
+        fx_depth = [device newTextureWithDescriptor:depth_desc];
+        if (fx_depth == nil) {
+            return false;
+        }
+        id<MTLCommandBuffer> buffer = [instance.GetCommandQueue() commandBuffer];
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = fx_depth;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.0, 0.0, 0.0);
+        [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+        [buffer commit];
+    }
     if (interpolator == nil) {
         LOG_INFO(Render, "MetalFX frame interpolation: no interpolator without a scaler, trying "
                          "with a temporal scaler");
@@ -2774,9 +2818,11 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     }
     fx_interpolator = interpolator;
     fx_failed = false;
-    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}; usages: color {}, "
-                     "output {}, depth {}, motion {}",
-             width, height, layout_width, layout_height, fx_scaler != nil ? " (with a temporal scaler)" : "",
+    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}, {} precision "
+                     "depth; usages: color {}, output {}, depth {}, motion {}",
+             width, height, layout_width, layout_height,
+             fx_scaler != nil ? " (with a temporal scaler)" : "",
+             fx_depth.pixelFormat == MTLPixelFormatR16Float ? "half" : "single",
              [[interpolator valueForKey:@"colorTextureUsage"] unsignedLongValue],
              [[interpolator valueForKey:@"outputTextureUsage"] unsignedLongValue],
              [[interpolator valueForKey:@"depthTextureUsage"] unsignedLongValue],
@@ -3182,7 +3228,9 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
                 // Turned around unless the game's nearer is already larger.
                 .use_fill = screen->depth_reversed ? 0 : 1,
             };
-            [encoder setRenderPipelineState:depth_layout_pipeline];
+            [encoder setRenderPipelineState:fx_depth.pixelFormat == MTLPixelFormatR16Float
+                                                ? depth_layout_half_pipeline
+                                                : depth_layout_pipeline];
             [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
             [encoder setVertexBytes:vertices.data()
                              length:sizeof(ScreenRectVertex) * vertices.size()
@@ -3197,7 +3245,45 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
     [encoder endEncoding];
 }
 
-bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
+namespace {
+/// GPU time of the stages of making frames (RendererMetal::EndFxStage), and how many were made.
+constexpr std::array<const char*, 5> FX_STAGE_NAMES{
+    "inputs (picture, motion, flow)", "1:1 scaler", "interpolation", "upscale",
+    "putting the frame together"};
+std::array<std::atomic<u64>, 5> g_fx_stage_ns{};
+std::atomic<u32> g_fx_stage_frames{0};
+} // Anonymous namespace
+
+void RendererMetal::EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage) {
+    if (!fx_time_stages || buffer == nil) {
+        return;
+    }
+    const bool first = stage == 0;
+    const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      double start = done.GPUStartTime;
+      const double end = done.GPUEndTime;
+      if (first) {
+          // The first buffer starts by waiting for the game's frame.
+          const double game_end = Stats().game_end.load(std::memory_order_relaxed);
+          if (game_end > start && game_end < end) {
+              start = game_end;
+          }
+          if (frame_start) {
+              frame_start->store(start, std::memory_order_relaxed);
+          }
+      }
+      if (end > start) {
+          g_fx_stage_ns[stage].fetch_add(static_cast<u64>((end - start) * 1e9),
+                                         std::memory_order_relaxed);
+      }
+    }];
+    [buffer commit];
+    buffer = [fx_queue commandBuffer];
+    buffer.label = @"MetalFX frame interpolation";
+}
+
+bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLTexture> color,
                                   id<MTLTexture> previous, id<MTLTexture> output,
                                   double delta_time) {
     if (fx_interpolator == nil) {
@@ -3230,6 +3316,7 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
         EncodeGameMotion(buffer, fx_layout, flow_ran);
     }
 
+    EndFxStage(buffer, 0);
     if (fx_scaler != nil) {
         // The scaler runs on every real frame; the interpolator takes its results.
         fx_scaled_index ^= 1;
@@ -3259,6 +3346,7 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
         ((void (*)(id, SEL, id))objc_msgSend)(fx_scaler, encode, buffer);
         frame_color = scaled;
         frame_previous = scaled_previous;
+        EndFxStage(buffer, 1);
     }
 
     SetFX(fx_interpolator, @"colorTexture", frame_color);
@@ -3412,6 +3500,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_buffer = [fx_queue commandBuffer];
             fx_buffer.label = @"MetalFX frame interpolation";
             [fx_buffer encodeWaitForEvent:fx_event value:fx_event_value];
+            fx_time_stages = StatisticsEnabled() && GetQualityOptions().gpu_pass_timing;
+            fx_frame_start =
+                fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
             id<MTLTexture> made = fg_made[(fg_made_index + 1) % FG_MADE];
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
@@ -3442,6 +3533,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             }
             const double delta = std::clamp(fg_interval, 0.012, 0.1);
             use_fx = EncodeMetalFX(fx_buffer, in_current, in_previous, out, delta);
+            if (use_fx) {
+                EndFxStage(fx_buffer, 2);
+            }
             id<MTLTexture> made_source = shrink ? fx_small_out : fx_full_out;
 #if AZAHAR_HAS_METALFX
             if (use_fx && shrink && fx_upscale.scaler != nil) {
@@ -3455,6 +3549,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 fx_upscale.scaler.inputContentHeight = fx_upscale.in_height;
                 [fx_upscale.scaler encodeToCommandBuffer:fx_buffer];
                 made_source = fx_upscale.output;
+                EndFxStage(fx_buffer, 3);
             }
 #endif
             if (use_fx) {
@@ -3805,15 +3900,46 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         busy->store(false, std::memory_order_release);
     });
 
+    // The stages of making frames (GPU Pass Timing).
+    if (const u32 frames = g_fx_stage_frames.load(std::memory_order_relaxed); frames >= 300) {
+        std::array<double, 5> ms{};
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            ms[i] = static_cast<double>(g_fx_stage_ns[i].exchange(0, std::memory_order_relaxed)) /
+                    1e6 / frames;
+        }
+        g_fx_stage_frames.fetch_sub(frames, std::memory_order_relaxed);
+        LOG_INFO(Render,
+                 "Frame generation GPU time per made frame over {} frames: {} {:.2f} ms, {} "
+                 "{:.2f} ms, {} {:.2f} ms, {} {:.2f} ms, {} {:.2f} ms (total {:.2f} ms)",
+                 frames, FX_STAGE_NAMES[0], ms[0], FX_STAGE_NAMES[1], ms[1], FX_STAGE_NAMES[2],
+                 ms[2], FX_STAGE_NAMES[3], ms[3], FX_STAGE_NAMES[4], ms[4],
+                 ms[0] + ms[1] + ms[2] + ms[3] + ms[4]);
+    }
+
     // Once the GPU has the picture in the planes, the interpolation makes the frame between the
     // previous one and this one; without a previous frame only this one is shown.
     if (use_fx) {
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
+        const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+        const bool time_stages = fx_time_stages;
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
           // From when its own work began: the buffer starts by waiting for the game's frame
           // (fx_event), which counts as the game's time, not as making the frame.
           const double end = done.GPUEndTime;
           double start = done.GPUStartTime;
+          if (time_stages) {
+              // The last of the stages (EndFxStage): putting the frame together.
+              if (end > start) {
+                  g_fx_stage_ns[4].fetch_add(static_cast<u64>((end - start) * 1e9),
+                                             std::memory_order_relaxed);
+              }
+              g_fx_stage_frames.fetch_add(1, std::memory_order_relaxed);
+              const double first = frame_start ? frame_start->load(std::memory_order_relaxed)
+                                               : 0.0;
+              if (first > 0.0 && first < start) {
+                  start = first;
+              }
+          }
           const double game_end = Stats().game_end.load(std::memory_order_relaxed);
           if (game_end > start && game_end < end) {
               start = game_end;
