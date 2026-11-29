@@ -58,6 +58,11 @@ struct GpuStats {
     std::atomic<u32> adapt_fg_made{};
     std::atomic<u32> adapt_fg_skipped{};
     std::atomic<u64> adapt_gpu_ns{}; ///< GPU time of the game's command buffers
+    /// When the GPU last finished an interpolation's buffer and a game command buffer (host time,
+    /// seconds). A buffer that waited on the other starts its own work only then, so its GPU time
+    /// is counted from there and not from when it began waiting.
+    std::atomic<double> interpolation_end{0.0};
+    std::atomic<double> game_end{0.0};
     std::atomic<u32> adapt_frames{}; ///< Frames of the game drawn
     std::atomic<u64> cpu_ns{};     ///< CPU time of the emulation thread between presented frames
     std::atomic<u64> cpu_max_ns{}; ///< The longest of those since the last report
@@ -228,6 +233,10 @@ public:
     /// Returns the command buffer currently being recorded, creating it if needed.
     id<MTLCommandBuffer> CommandBuffer();
 
+    /// The current command buffer waits for the frame generation's buffer (an event it encoded):
+    /// its GPU time is counted from when that one finished (GpuStats::interpolation_end).
+    void NoteWaitForInterpolation();
+
     /// Returns a blit encoder, ending any other active encoder.
     id<MTLBlitCommandEncoder> BlitEncoder();
 
@@ -373,6 +382,7 @@ private:
     std::unordered_map<std::uintptr_t, bool> depth_stored;
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> command_buffer = nil;
+    std::shared_ptr<std::atomic<bool>> command_buffer_waits; ///< See NoteWaitForInterpolation
     id<MTLRenderCommandEncoder> render_encoder = nil;
     id<MTLBlitCommandEncoder> blit_encoder = nil;
     RenderTarget current_target{};

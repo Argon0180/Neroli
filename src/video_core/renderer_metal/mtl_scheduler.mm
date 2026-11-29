@@ -622,14 +622,29 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
         // The presentation gets a command buffer of its own, see RendererMetal::RenderToLayer.
         const bool is_presentation = tick == presentation_tick;
         std::atomic<u64>* gpu_tick_ptr = &gpu_tick;
+        command_buffer_waits = std::make_shared<std::atomic<bool>>(false);
+        const std::shared_ptr<std::atomic<bool>> waits = command_buffer_waits;
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
           if (buffer.status == MTLCommandBufferStatusError) {
               LOG_CRITICAL(Render, "Metal command buffer {} failed: {}", tick,
                            [buffer.error.localizedDescription UTF8String]);
           }
           ResolvePassTiming(batch, buffer.status == MTLCommandBufferStatusCompleted);
-          if (buffer.GPUEndTime > buffer.GPUStartTime) {
-              const u64 ns = static_cast<u64>((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9);
+          const double end = buffer.GPUEndTime;
+          double start = buffer.GPUStartTime;
+          if (waits->load(std::memory_order_relaxed)) {
+              // Its work began once the made frame it waited for was done.
+              const double made_end = Stats().interpolation_end.load(std::memory_order_relaxed);
+              if (made_end > start && made_end < end) {
+                  start = made_end;
+              }
+          }
+          double known_end = Stats().game_end.load(std::memory_order_relaxed);
+          while (known_end < end && !Stats().game_end.compare_exchange_weak(
+                                        known_end, end, std::memory_order_relaxed)) {
+          }
+          if (end > start) {
+              const u64 ns = static_cast<u64>((end - start) * 1e9);
               Stats().gpu_ns.fetch_add(ns, std::memory_order_relaxed);
               Stats().adapt_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
               if (is_presentation) {
@@ -643,6 +658,11 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
         }];
     }
     return command_buffer;
+}
+
+void Scheduler::NoteWaitForInterpolation() {
+    CommandBuffer();
+    command_buffer_waits->store(true, std::memory_order_relaxed);
 }
 
 void Scheduler::AddPendingClear(const PendingClear& clear) {

@@ -3671,7 +3671,19 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     if (use_fx) {
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
-          const double gpu_seconds = done.GPUEndTime - done.GPUStartTime;
+          // From when its own work began: the buffer starts by waiting for the game's frame
+          // (fx_event), which counts as the game's time, not as making the frame.
+          const double end = done.GPUEndTime;
+          double start = done.GPUStartTime;
+          const double game_end = Stats().game_end.load(std::memory_order_relaxed);
+          if (game_end > start && game_end < end) {
+              start = game_end;
+          }
+          double known_end = Stats().interpolation_end.load(std::memory_order_relaxed);
+          while (known_end < end && !Stats().interpolation_end.compare_exchange_weak(
+                                        known_end, end, std::memory_order_relaxed)) {
+          }
+          const double gpu_seconds = end - start;
           if (gpu_seconds > 0.0) {
               Stats().fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
                                       std::memory_order_relaxed);
@@ -3692,6 +3704,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_done_value++;
             [fx_buffer encodeSignalEvent:fx_done_event value:fx_done_value];
             [scheduler.CommandBuffer() encodeWaitForEvent:fx_done_event value:fx_done_value];
+            scheduler.NoteWaitForInterpolation();
         }
         [fx_buffer commit];
     }
