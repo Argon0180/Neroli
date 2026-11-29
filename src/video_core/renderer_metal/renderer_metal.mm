@@ -3099,15 +3099,8 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
     encoder.label = @"game motion vectors";
-    // The game's depth of the same picture (saved with the motion at the display transfer, the
-    // same size, whether MetalFX gets it or not): each pixel takes the motion of the nearest
-    // surface around it (game_motion_layout_fs).
-    const bool dilate = screen->depth != nil && screen->depth.width == screen->motion.width &&
-                        screen->depth.height == screen->motion.height;
     const PresentUniforms uniforms = {
         .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
-        .fill_color = {},
-        .use_fill = dilate ? (screen->depth_reversed ? 2 : 1) : 0,
     };
     [encoder setRenderPipelineState:game_motion_pipeline];
     [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
@@ -3115,9 +3108,7 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
                      length:sizeof(ScreenRectVertex) * vertices.size()
                     atIndex:0];
     [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
-    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
     [encoder setFragmentTexture:screen->motion atIndex:0];
-    [encoder setFragmentTexture:dilate ? screen->depth : screen->motion atIndex:1];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [encoder endEncoding];
     fx_motion_from_game = true;

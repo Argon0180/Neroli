@@ -432,38 +432,12 @@ struct GameMotionOut {
     float mask [[color(1)]];
 };
 
-// With the game's depth (u.use_fill 1, or 2 where its nearer is larger), the motion of each pixel
-// is the one of the nearest surface among the 3x3 pixels of the game's picture around it, as the
-// depth is (depth_layout_fs): at the outline of something in front of a moving background
-// (Link as the camera turns around him, a thin pole) the pixels take the motion of what is in
-// front, and MetalFX does not tear it apart into bits of both.
 fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
-                                             texture2d<float> motion [[texture(0)]],
-                                             texture2d<float> depth [[texture(1)]],
-                                             constant PresentUniforms& u [[buffer(1)]]) {
+                                             texture2d<float> motion [[texture(0)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float2 jx = dfdx(in.tex_coord);
     const float2 jy = dfdy(in.tex_coord);
-    float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
-    if (u.use_fill != 0 && abs(m.x) <= 10000.0f) {
-        const float2 texel = 1.0f / float2(motion.get_width(), motion.get_height());
-        const float nearer = u.use_fill == 2 ? -1.0f : 1.0f; // Smaller is nearer after it
-        float nearest = nearer * depth.sample(nearest_sampler, in.tex_coord).r;
-        for (int i = 0; i < 9; ++i) {
-            if (i == 4) {
-                continue;
-            }
-            const float2 uv = in.tex_coord + float2(float(i % 3 - 1), float(i / 3 - 1)) * texel;
-            const float d = nearer * depth.sample(nearest_sampler, uv).r;
-            if (d < nearest) {
-                const float2 other = motion.sample(nearest_sampler, uv).rg;
-                if (abs(other.x) <= 10000.0f) {
-                    nearest = d;
-                    m = other;
-                }
-            }
-        }
-    }
+    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
     GameMotionOut out;
     out.motion = float2(0.0f);
     // Half a pixel of the input to each side as well, so thin strokes of letters are not missed
@@ -518,20 +492,10 @@ fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> re
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation
 // (R32Float), with the screen's own vertices. MetalFX gets "nearer is smaller": a game whose
 // depth test keeps larger values (use_fill set here) has it turned around.
-// Each pixel gets the nearest depth among the 3x3 pixels of the game's picture around it, as the
-// motion does (game_motion_layout_fs): thin things in front keep their outline at the input's
-// size.
 fragment float depth_layout_fs(PresentVOut in [[stage_in]], texture2d<float> depth [[texture(0)]],
                                constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    const float2 texel = 1.0f / float2(depth.get_width(), depth.get_height());
-    float d = depth.sample(nearest_sampler, in.tex_coord).r;
-    for (int i = 0; i < 9; ++i) {
-        const float2 offset = float2(float(i % 3 - 1), float(i / 3 - 1)) * texel;
-        const float s = depth.sample(nearest_sampler, in.tex_coord + offset).r;
-        // The game's nearer is larger with use_fill (turned around below).
-        d = u.use_fill != 0 ? max(d, s) : min(d, s);
-    }
+    const float d = depth.sample(nearest_sampler, in.tex_coord).r;
     return u.use_fill != 0 ? 1.0f - d : d;
 }
 )";
