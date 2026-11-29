@@ -568,7 +568,6 @@ private:
     id<MTLRenderPipelineState> depth_layout_pipeline = nil;
     /// Whether the depth input of MetalFX holds the game's depth (else one value everywhere).
     bool fx_depth_real = false;
-    bool fx_depth_turned_logged = false; ///< QualityOptions::frame_generation_depth_reversed
     /// The 2D overlay of the frame being shown changed (RasterizerMetal::EndOverlayFrame).
     bool fg_overlay_changed = false;
     u32 fg_overlay_frames = 0;
@@ -3146,14 +3145,7 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     // Around the top screen (borders, the bottom screen): as far as it gets. Without the game's
     // depth: the one value MetalFX got before.
-    const bool turned = GetQualityOptions().frame_generation_depth_reversed;
-    if (turned != fx_depth_turned_logged) {
-        fx_depth_turned_logged = turned;
-        LOG_INFO(Render, "Frame generation depth: MetalFX gets nearer as {}",
-                 turned ? "larger (turned around)" : "smaller");
-    }
-    pass.colorAttachments[0].clearColor =
-        MTLClearColorMake(screen != nullptr ? (turned ? 0.0 : 1.0) : 0.5, 0, 0, 0);
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 1.0 : 0.5, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder =
         [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
     encoder.label = @"frame generation depth";
@@ -3177,7 +3169,7 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
             const PresentUniforms uniforms = {
                 .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
                 .fill_color = {},
-                .use_fill = screen->depth_reversed != turned ? 1 : 0,
+                .use_fill = screen->depth_reversed ? 1 : 0,
             };
             [encoder setRenderPipelineState:depth_layout_pipeline];
             [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];

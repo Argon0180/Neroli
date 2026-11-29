@@ -1307,7 +1307,6 @@ struct AboutView: View {
                 // Not tied to the global Game Motion Vectors switch: a game can turn those on for
                 // itself in its own settings.
                 Toggle("Show Game Motion", isOn: $settings.showGameMotion)
-                Toggle("Reverse Frame Generation Depth", isOn: $settings.reverseFrameGenerationDepth)
                 Toggle("Save Shaders for Analysis", isOn: $settings.dumpShaders)
                 Button {
                     if let url = LogExporter.makeShareableLog() {
@@ -1323,7 +1322,6 @@ struct AboutView: View {
                     HelpList([
                         HelpItem("Share Log", "Shares the start and the end of the log and the last crash report, so the file stays small even when the full log is huge."),
                         HelpItem("Write Log", "Off, only critical errors are written and the statistics line and its counters stop, which saves a little work. Turn it on before you play a game you want a log of."),
-                        HelpItem("Reverse Frame Generation Depth", "A test for MetalFX frame interpolation with the game's depth: turns the depth it gets around (nearer larger instead of smaller). Try it where the outline of something in front breaks up in the made frames as the camera turns (a character, thin poles); keep whichever looks better."),
                         HelpItem("Show Game Motion", "With Game Motion Vectors on (in Settings or in a game's own settings), colors the top screen by how each part of the 3D picture moved since the frame before: red to the right, green downwards, stronger the further it moved; still parts stay clear. A check that the motion is right: walking, the ground should color evenly; turning the camera, everything should; a swinging arm should color differently from the body."),
                         HelpItem("GPU Cost Breakdown", "A measurement for finding what makes a scene slow. While it is on, the game alternates every 2 seconds between drawing everything and leaving out a group of things (see-through cut-outs, blended effects, lit objects, then each of the most used shaders one by one) and writes to the log which. Parts of the picture disappear and come back while it runs; stand still in the slow spot, without touching the controls, for about a minute, then send the log. Turn it off afterwards. Needs Write Log, and GPU Pass Timing on too gives the most detail."),
                         HelpItem("GPU Pass Timing", "With Write Log on, adds the GPU time of every kind of render pass to the log. It costs GPU time and can cause stutter, so only turn it on to measure something."),

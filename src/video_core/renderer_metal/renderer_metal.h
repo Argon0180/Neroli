@@ -157,8 +157,6 @@ struct QualityOptions {
     /// blended, lit, then each of the most used fragment shaders) and logs which, so the GPU time
     /// in the log shows what each costs. Things disappear from the screen while it runs.
     bool cost_probe = false;
-    /// Diagnostic: the depth MetalFX frame interpolation gets has nearer larger instead of smaller.
-    bool frame_generation_depth_reversed = false;
     /// Texture combiners in half precision.
     bool fast_color = false;
     /// Fast versions of the math functions in fragment shaders, without fast math's assumptions
