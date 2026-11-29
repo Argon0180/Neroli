@@ -725,6 +725,11 @@ private:
     Layout::FramebufferLayout fx_layout{};
     /// Whether the motion input of MetalFX holds the game's motion of an earlier frame.
     bool fx_motion_from_game = false;
+    /// Where this frame's game motion went in the motion input (x, y, width, height as shares of
+    /// it, so of the frame generation area); zero width when it has none. The real-frame fallback
+    /// stays off it: the misfit of the optical flow there says nothing about the game's motion.
+    std::array<f32, 4> fx_game_motion_area{};
+    u32 fx_flow_skipped = 0; ///< Interpolated frames that needed no optical flow (log)
     u32 fx_game_motion_with = 0;
     u32 fx_game_motion_without = 0;
     bool fx_flow_failed{false};
@@ -756,7 +761,9 @@ private:
     const ScreenInfo* FrameGenerationTopScreen(const Layout::FramebufferLayout& layout) const;
     bool TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w, f32 target_h, f32& x,
                        f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
-    void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout);
+    void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout,
+                          bool flow_ran);
+    bool GameMotionCoversArea() const;
     void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
                         float x, float y, float w, float h,
                         Layout::DisplayOrientation orientation);
@@ -2967,8 +2974,31 @@ bool RendererMetal::TopScreenRect(const Layout::FramebufferLayout& layout, f32 t
     return w > 0.0f && h > 0.0f;
 }
 
+bool RendererMetal::GameMotionCoversArea() const {
+    // The game's motion of the top screen fills the whole motion input (frame generation on the
+    // top screen only, or a layout with nothing else in its area): the optical flow would be
+    // drawn over everywhere, so it is not needed.
+    if (!GetQualityOptions().game_motion || fx_motion == nil || game_motion_pipeline == nil ||
+        fx_top_screen == nullptr || fx_top_screen->motion == nil) {
+        return false;
+    }
+    const f32 target_w = static_cast<f32>(fx_motion.width);
+    const f32 target_h = static_cast<f32>(fx_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    if (!TopScreenRect(fx_layout, target_w, target_h, x, y, w, h, orientation)) {
+        return false;
+    }
+    // A few pixels of margin (the area is rounded to the scaler's sizes).
+    const f32 margin_x = target_w * 0.03f;
+    const f32 margin_y = target_h * 0.03f;
+    return x <= margin_x && y <= margin_y && x + w >= target_w - margin_x &&
+           y + h >= target_h - margin_y;
+}
+
 void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
-                                     const Layout::FramebufferLayout& layout) {
+                                     const Layout::FramebufferLayout& layout, bool flow_ran) {
+    fx_game_motion_area = {};
     if (fx_motion == nil || game_motion_pipeline == nil) {
         return;
     }
@@ -2984,7 +3014,7 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
             fx_game_motion_with = fx_game_motion_without = 0;
         }
     }
-    const bool flow = GetQualityOptions().frame_generation_flow && !fx_flow_failed;
+    const bool flow = flow_ran;
     if (screen == nullptr) {
         if (fx_motion_from_game && !flow) {
             // Back to no motion (the optical flow writes the whole input itself).
@@ -3028,6 +3058,7 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [encoder endEncoding];
     fx_motion_from_game = true;
+    fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
 }
 
 void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
@@ -3108,13 +3139,27 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
     id<MTLTexture> frame_color = color;
     id<MTLTexture> frame_previous = previous;
 
+    bool flow_ran = false;
     if (GetQualityOptions().frame_generation_flow && !fx_flow_failed) {
-        // Real motion for the interpolator (and the scaler) instead of the cleared texture.
-        EncodeMotionVectors(buffer, color, previous, fx_reset);
+        if (GameMotionCoversArea()) {
+            // The game's motion replaces all of it, so the flow passes would be GPU time for
+            // nothing. Without them there is no misfit either, so the real-frame fallback is off.
+            fx_misfit_valid = false;
+            if (++fx_flow_skipped % 600 == 0) {
+                LOG_INFO(Render, "Frame generation: the game's motion covered the whole area for "
+                                 "{} interpolated frames, without the optical flow pass",
+                         fx_flow_skipped);
+            }
+        } else {
+            // Real motion for the interpolator (and the scaler) instead of the cleared texture.
+            EncodeMotionVectors(buffer, color, previous, fx_reset);
+            flow_ran = true;
+        }
     }
     // The game's own motion over the top screen, where it has it (QualityOptions::game_motion).
+    fx_game_motion_area = {};
     if (GetQualityOptions().game_motion || fx_motion_from_game) {
-        EncodeGameMotion(buffer, fx_layout);
+        EncodeGameMotion(buffer, fx_layout, flow_ran);
     }
 
     if (fx_scaler != nil) {
@@ -3374,6 +3419,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                     atIndex:0];
                     [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
                     [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    // Not over the game's motion: there MetalFX has the real motion, and the
+                    // fallback faded the newer real frame over moving edges (a see-through
+                    // blur around the walking character).
+                    [compose setFragmentBytes:fx_game_motion_area.data()
+                                       length:sizeof(fx_game_motion_area)
+                                      atIndex:2];
                     [compose setFragmentTexture:current atIndex:0];
                     [compose setFragmentTexture:fx_flow_misfit_final atIndex:1];
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0

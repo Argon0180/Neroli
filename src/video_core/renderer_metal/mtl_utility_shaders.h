@@ -376,7 +376,13 @@ fragment float4 present_interlaced_fs(PresentVOut in [[stage_in]],
 // the average luma difference of its best match.
 fragment float4 made_fallback_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
                                  texture2d<float> misfit [[texture(1)]],
-                                 constant PresentUniforms& u [[buffer(1)]]) {
+                                 constant PresentUniforms& u [[buffer(1)]],
+                                 constant float4& game_area [[buffer(2)]]) {
+    // The area with the game's own motion (shares of the frame generation area) is left alone.
+    if (game_area.z > 0.0f && all(in.tex_coord >= game_area.xy) &&
+        all(in.tex_coord <= game_area.xy + game_area.zw)) {
+        discard_fragment();
+    }
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
     const float2 step = 1.0f / float2(misfit.get_width(), misfit.get_height());
     float m = 0.0f;

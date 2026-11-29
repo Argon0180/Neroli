@@ -516,9 +516,22 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
         }
     }
+    // Translucent drawing over the scene (glows, light shafts, shadows, text boxes drawn with the
+    // depth test): blended, tested against the depth buffer but not writing it. It keeps the
+    // motion of what is behind it, as the depth does; its own motion would replace the surface's
+    // with that of a see-through layer (colored blocks over text boxes in Show Game Motion,
+    // smeared edges in the made frames). It also saves the motion work for those pixels (many
+    // layers of them in the church).
+    using BlendFactor = Pica::FramebufferRegs::BlendFactor;
+    const auto& blend_regs = output_merger.alpha_blending;
+    const bool translucent_draw =
+        has_color && !write_depth_fb && !overlay_draw && output_merger.alphablend_enable != 0 &&
+        !(blend_regs.factor_source_rgb.Value() == BlendFactor::One &&
+          blend_regs.factor_dest_rgb.Value() == BlendFactor::Zero);
     // 2D drawing does not move with the scene: a text box whose text changes would seem to move
     // its letters from the old places to the new ones.
-    const u8 motion_output = motion_pass ? (hw_draw != nullptr || overlay_draw ? 2 : 1) : 0;
+    const u8 motion_output =
+        motion_pass ? (translucent_draw ? 0 : hw_draw != nullptr || overlay_draw ? 2 : 1) : 0;
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
