@@ -47,8 +47,8 @@ enum VSBuffer : u32 {
     VS_BUFFER_VERTEX_PREVIOUS = 17,
 };
 
-/// The motion a 2D draw over the picture writes instead of its own (MetalFSConfig::motion_output
-/// 3 and 4): far beyond any real motion, so frame generation tells it apart (more than
+/// The motion flat 2D over the picture writes instead of its own (MetalFSConfig::motion_output
+/// 3): far beyond any real motion, so frame generation tells it apart (more than
 /// MOTION_OVERLAY_THRESHOLD, also after MSAA averages it with the other samples of a pixel), and
 /// shows the real frame there.
 constexpr float MOTION_OVERLAY_MARK = 60000.0f;
@@ -151,11 +151,17 @@ struct MetalFSConfig {
     /// render target from the pixel to where it was), for frame
     /// generation: 0 none, 1 from the two positions the vertex shader passes on (the software
     /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
-    /// pass that has the output), 3 and 4 the 2D mark (MOTION_OVERLAY_MARK: text, menus and HUDs
-    /// over the picture, for the per-pixel 2D mask of frame generation). With 3 the fragments
-    /// that blending leaves out (alpha 0 with source alpha and one minus source alpha) are
-    /// discarded, so they mark nothing.
+    /// pass that has the output), 3 a layer over the picture (drawn after the 3D scene without
+    /// writing depth: text, menus, HUDs, glows, sprites). Each pixel of a layer decides: flat 2D
+    /// (its w is 1) writes the 2D mark (MOTION_OVERLAY_MARK, for the per-pixel 2D mask of frame
+    /// generation) where it shows, 3D writes its own motion where it is mostly opaque, and
+    /// elsewhere the motion of what is behind it stays. The output is a float4 whose w (0 or 1)
+    /// the motion attachment blends with, so a pixel can leave it as it is.
     u8 motion_output = 0;
+    /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
+    /// 0 its alpha (source alpha), 1 its brightest color channel (added), 2 the larger of those
+    /// (premultiplied), 3 always fully.
+    u8 motion_contribution = 0;
 };
 
 /// MSL of FixQuaternion(float4 interpolated, float3 barycentric), which corrects opposite

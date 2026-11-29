@@ -274,7 +274,7 @@ public:
         if (metal.half_interpolants) {
             out += "#define HALF_INTERPOLANTS 1\n";
         }
-        if (metal.motion_output == 1) {
+        if (metal.motion_output == 1 || metal.motion_output == 3) {
             out += "#define MOTION_INPUT 1\n";
         }
         out += FSUniformDef;
@@ -339,7 +339,8 @@ private:
                                       : "    float depth [[depth(any)]];\n";
         }
         if (metal.motion_output != 0) {
-            out += "    float2 motion [[color(1)]];\n";
+            // w: whether the pixel writes it (the attachment blends by it, see motion_output 3).
+            out += "    float4 motion [[color(1)]];\n";
         }
         out += "};\n";
     }
@@ -508,18 +509,41 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // In pixels of the render target (x to the right, y down its rows), from this pixel to
             // where it was in the frame before.
             // A vertex behind the camera in the frame before has no position on the screen there.
-            out += "    result.motion = in.motion_before.z > 1e-6f ? in.motion_before.xy / "
-                   "in.motion_before.z - in.position.xy : float2(0.0f);\n";
+            out += "    result.motion = float4(in.motion_before.z > 1e-6f ? in.motion_before.xy / "
+                   "in.motion_before.z - in.position.xy : float2(0.0f), 0.0f, 1.0f);\n";
         } else if (metal.motion_output == 2) {
-            out += "    result.motion = float2(0.0f);\n";
-        } else if (metal.motion_output == 3 || metal.motion_output == 4) {
-            // The 2D mark, where the draw shows something (see MOTION_OVERLAY_MARK).
-            if (metal.motion_output == 3) {
-                out += "    if (result.color.a < 0.5f / 255.0f) {\n"
-                       "        discard_fragment();\n"
-                       "    }\n";
+            out += "    result.motion = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+        } else if (metal.motion_output == 3) {
+            // A layer over the picture, see MetalFSConfig::motion_output 3.
+            switch (metal.motion_contribution) {
+            case 0:
+                out += "    const float motion_shown = result.color.a;\n";
+                break;
+            case 1:
+                out += "    const float motion_shown = max(result.color.r, max(result.color.g, "
+                       "result.color.b));\n";
+                break;
+            case 2:
+                out += "    const float motion_shown = max(result.color.a, max(result.color.r, "
+                       "max(result.color.g, result.color.b)));\n";
+                break;
+            default:
+                out += "    const float motion_shown = 1.0f;\n";
+                break;
             }
-            out += fmt::format("    result.motion = float2({:.1f}f, 0.0f);\n", MOTION_OVERLAY_MARK);
+            out += fmt::format(R"(    if (abs(in.position.w - 1.0f) < 1e-5f) {{
+        // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
+        result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
+    }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
+        // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion.
+        result.motion = float4(in.motion_before.xy / in.motion_before.z - in.position.xy, 0.0f,
+                               1.0f);
+    }} else {{
+        // See-through: the motion of what is behind it stays.
+        result.motion = float4(0.0f);
+    }}
+)",
+                               MOTION_OVERLAY_MARK);
         }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {

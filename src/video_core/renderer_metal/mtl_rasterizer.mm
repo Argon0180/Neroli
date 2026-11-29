@@ -572,27 +572,17 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         has_color && !write_depth_fb && !overlay_draw && output_merger.alphablend_enable != 0 &&
         !(blend_regs.factor_source_rgb.Value() == BlendFactor::One &&
           blend_regs.factor_dest_rgb.Value() == BlendFactor::Zero);
-    // 2D over the picture (drawn after the 3D scene: text boxes, menus, HUDs) does not move with
-    // the scene, and a text box whose text changes would seem to move its letters from the old
-    // places to the new ones: it writes the 2D mark, and frame generation shows the real frame
-    // there. Where blending leaves the picture as it is (no alpha), it marks nothing.
+    // Layers over the picture (drawn after the 3D scene without writing depth): text boxes, menus
+    // and HUDs, with or without the depth test, and 3D sprites and glows (a fairy). Each pixel
+    // decides in the shader (MetalFSConfig::motion_output 3): flat 2D writes the 2D mark where it
+    // shows, and frame generation shows the real frame there (2D does not move with the scene, and
+    // a text box whose text changes would seem to move its letters); a 3D layer writes its own
+    // motion where it is mostly opaque; elsewhere the motion of what is behind it stays.
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
     u8 motion_output = 0;
     if (motion_pass) {
-        if (overlay_draw && over_scene) {
-            bool rgb_emulation = false;
-            bool alpha_emulation = false;
-            pipeline_cache.QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
-            using BlendEquation = Pica::FramebufferRegs::BlendEquation;
-            const bool alpha_blend =
-                output_merger.alphablend_enable != 0 && !rgb_emulation && !alpha_emulation &&
-                blend_regs.blend_equation_rgb.Value() == BlendEquation::Add &&
-                blend_regs.blend_equation_a.Value() == BlendEquation::Add &&
-                blend_regs.factor_source_rgb.Value() == BlendFactor::SourceAlpha &&
-                blend_regs.factor_dest_rgb.Value() == BlendFactor::OneMinusSourceAlpha &&
-                (blend_regs.factor_dest_a.Value() == BlendFactor::OneMinusSourceAlpha ||
-                 blend_regs.factor_dest_a.Value() == BlendFactor::One);
-            motion_output = alpha_blend ? 3 : 4;
+        if ((overlay_draw || translucent_draw) && over_scene && !hw_without_motion) {
+            motion_output = 3;
         } else if (translucent_draw) {
             motion_output = 0;
         } else if (hw_without_motion) {
@@ -607,7 +597,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
     const bool conservative_depth = pipeline_cache.ConservativeWDepth(regs, has_depth) != 0;
     const auto& vertex =
-        hw_draw ? hw_draw->vertex : pipeline_cache.TrivialVertexShader(motion_output == 1);
+        hw_draw ? hw_draw->vertex
+                : pipeline_cache.TrivialVertexShader(motion_output == 1 || motion_output == 3);
 
     // Sync the LUTs within the texture buffers
     SyncAndUploadLUTs();
@@ -650,7 +641,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // The pipeline declares the pass's motion attachment, written only by the shaders that have
     // the output (and the pass decides the same way the shader was chosen).
     if (scheduler.PassHasMotion(target)) {
-        key.motion = motion_output != 0 && !in_color_pass ? 1 : 2;
+        key.motion = motion_output != 0 && !in_color_pass ? (motion_output == 3 ? 3 : 1) : 2;
     } else {
         key.motion = 0;
     }
@@ -712,7 +703,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         key.fs_hash = 0;
         key.blend_enable = 0;
         fragment_used = nullptr;
-        if (key.motion == 1) {
+        if (key.motion == 1 || key.motion == 3) {
             key.motion = 2; // Nothing writes the motion attachment without a fragment function
         }
     }
@@ -772,7 +763,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // Without one the vertices did not move.
     u32 previous_offset = 0;
     // The motion vertex shader reads them, whatever the pass then does with its output.
-    const bool uses_previous = hw_draw == nullptr && motion_output == 1;
+    const bool uses_previous = hw_draw == nullptr && (motion_output == 1 || motion_output == 3);
     if (uses_previous) {
         const auto& attributes = regs.pipeline.vertex_attributes;
         u64 draw_key = Common::HashCombine(
@@ -801,7 +792,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // before (MSL::VSHardwareMotion). The buffers are bound whenever the program has the motion
     // outputs; with no flags it reads and writes nothing.
     Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
-    if (hw_draw != nullptr && hw_draw->motion && motion_output == 1) {
+    if (hw_draw != nullptr && hw_draw->motion && (motion_output == 1 || motion_output == 3)) {
         using namespace Pica::Shader::Generator::MSL;
         const u32 count =
             hw_draw->vertex_info.vs_input_index_max - hw_draw->vertex_info.vs_input_index_min + 1;

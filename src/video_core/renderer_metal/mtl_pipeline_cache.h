@@ -51,7 +51,8 @@ struct PipelineKey {
     /// cached before MSAA existed stay the same.
     u8 samples;
     /// The game's motion vectors as color attachment 1 (RG16Float, see RenderTarget::motion):
-    /// 0 none, 1 written, 2 present but not written (draws without the output in such a pass).
+    /// 0 none, 1 written, 2 present but not written (draws without the output in such a pass),
+    /// 3 written blended by the shader's w (layers over the picture, MetalFSConfig::motion_output).
     u8 motion;
     u8 pad[1];
 

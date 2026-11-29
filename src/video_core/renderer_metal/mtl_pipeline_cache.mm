@@ -575,6 +575,29 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
             hash = Common::HashCombine(hash, 0x7A2E'0000'0000'0012ULL);
         }
     }
+    if (metal_config.motion_output == 3) {
+        // How much a pixel of the layer shows, by the draw's blending (motion_contribution).
+        using Factor = Pica::FramebufferRegs::BlendFactor;
+        const auto& output_merger = regs.framebuffer.output_merger;
+        const auto& blending = output_merger.alpha_blending;
+        bool rgb_emulation = false;
+        bool alpha_emulation = false;
+        QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
+        u8 contribution = 3;
+        if (output_merger.alphablend_enable != 0 && !rgb_emulation) {
+            const Factor src = blending.factor_source_rgb.Value();
+            const Factor dst = blending.factor_dest_rgb.Value();
+            if (src == Factor::SourceAlpha) {
+                contribution = 0;
+            } else if (src == Factor::One && dst == Factor::One) {
+                contribution = 1;
+            } else if (src == Factor::One && dst == Factor::OneMinusSourceAlpha) {
+                contribution = 2;
+            }
+        }
+        metal_config.motion_contribution = contribution;
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0c00ULL + contribution);
+    }
     if (metal_config.motion_output != 0) {
         hash = Common::HashCombine(hash, 0x3071'0700'0000'0015ULL + metal_config.motion_output);
     }
@@ -701,8 +724,19 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             if (key.motion != 0) {
                 MTLRenderPipelineColorAttachmentDescriptor* motion = desc.colorAttachments[1];
                 motion.pixelFormat = MTLPixelFormatRG16Float;
-                motion.writeMask = key.motion == 1 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+                motion.writeMask = key.motion != 2 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
                 motion.blendingEnabled = NO;
+                if (key.motion == 3) {
+                    // A layer over the picture: the shader's w (0 or 1) says whether the pixel
+                    // writes its motion or leaves the one behind it (MetalFSConfig::motion_output).
+                    motion.blendingEnabled = YES;
+                    motion.rgbBlendOperation = MTLBlendOperationAdd;
+                    motion.alphaBlendOperation = MTLBlendOperationAdd;
+                    motion.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                    motion.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    motion.sourceAlphaBlendFactor = MTLBlendFactorZero;
+                    motion.destinationAlphaBlendFactor = MTLBlendFactorOne;
+                }
             }
 
             Common::FrameCost::Scope frame_cost{Common::FrameCost::Kind::ShaderBuild};
