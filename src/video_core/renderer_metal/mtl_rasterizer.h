@@ -216,7 +216,12 @@ public:
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
     /// depth writes into a color buffer the 3D scene was drawn into this frame.
-    void NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware);
+    /// Fingerprints a draw into its color buffer's fingerprint of the frame, and, when it is 2D
+    /// drawing over the 3D picture, into the overlay's, with what was drawn into the texture it
+    /// shows.
+    void NoteDrawFingerprint(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware,
+                             bool overlay);
+    std::unordered_map<void*, u64> target_fingerprints;
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
     /// Draws since the last EndOverlayFrame: the screens are shown at every refresh of the 3DS

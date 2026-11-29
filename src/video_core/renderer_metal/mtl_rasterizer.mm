@@ -482,18 +482,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                     }
                 }
             }
-        } else if (!write_depth_fb &&
-                   (output_merger.depth_test_enable == 0 ||
-                    output_merger.depth_test_func.Value() ==
-                        Pica::FramebufferRegs::CompareFunc::Always)) {
-            if (hw_draw != nullptr) {
-                NoteOverlayDraw(color, hw_draw->data, hw_draw->data_bytes, true);
-            } else {
-                NoteOverlayDraw(color, reinterpret_cast<const u8*>(vertex_batch.data()),
-                                vertex_batch.size() * sizeof(HardwareVertex), false);
-            }
         }
     }
+    // 2D drawing over the picture (text boxes, menus, HUDs): no depth test and no depth writes.
+    const bool overlay_draw =
+        has_color && !write_depth_fb &&
+        (output_merger.depth_test_enable == 0 ||
+         output_merger.depth_test_func.Value() == Pica::FramebufferRegs::CompareFunc::Always);
     if (has_color && has_depth && write_depth_fb) {
         using CompareFunc = Pica::FramebufferRegs::CompareFunc;
         const CompareFunc func = output_merger.depth_test_func.Value();
@@ -521,7 +516,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
         }
     }
-    const u8 motion_output = motion_pass ? (hw_draw != nullptr ? 2 : 1) : 0;
+    // 2D drawing does not move with the scene: a text box whose text changes would seem to move
+    // its letters from the old places to the new ones.
+    const u8 motion_output = motion_pass ? (hw_draw != nullptr || overlay_draw ? 2 : 1) : 0;
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
@@ -676,6 +673,16 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         std::memcpy(vertex_data, vertex_batch.data(), vertex_size);
         vertex_buffer.Commit(vertex_size);
         vertex_offset = offset;
+    }
+    // Fingerprints for frame generation (EndOverlayFrame), with the vertex data uploaded.
+    if (GetQualityOptions().frame_generation > 0 && has_color) {
+        const u8* data = hw_draw != nullptr ? hw_draw->data
+                                            : reinterpret_cast<const u8*>(vertex_batch.data());
+        const std::size_t bytes = hw_draw != nullptr
+                                      ? hw_draw->data_bytes
+                                      : vertex_batch.size() * sizeof(HardwareVertex);
+        NoteDrawFingerprint(framebuffer->Attachment(SurfaceType::Color), data, bytes,
+                            hw_draw != nullptr, overlay_draw);
     }
     // The positions these vertices had in the frame before: the same draw (where its vertices
     // come from, and how many such draws came before it in the frame) with as many vertices.
@@ -1258,13 +1265,9 @@ void RasterizerMetal::ClearAll(bool flush) {
     res_cache.ClearAll(flush);
 }
 
-void RasterizerMetal::NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes,
-                                      bool hardware) {
-    bool scene = false;
-    for (const auto& target : scene_targets) {
-        scene |= target != nil && target == color;
-    }
-    if (!scene || data == nullptr) {
+void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, const u8* data,
+                                          std::size_t bytes, bool hardware, bool overlay) {
+    if (data == nullptr) {
         return;
     }
     // Where it is (the vertices, and with the hardware vertex shader the uniforms that place
@@ -1275,6 +1278,28 @@ void RasterizerMetal::NoteOverlayDraw(id<MTLTexture> color, const u8* data, std:
         hash = Common::HashCombine(hash, Common::ComputeHash64(f.data(), sizeof(f)));
     }
     hash = Common::HashCombine(hash, static_cast<u64>(regs.texturing.texture0.address.Value()));
+    // Everything drawn into each color buffer this frame: a text box may be drawn into a texture
+    // of its own and then pasted over the picture with the same quad every frame.
+    u64& drawn = target_fingerprints[(__bridge void*)color];
+    drawn = Common::HashCombine(drawn, hash);
+    if (!overlay) {
+        return;
+    }
+    bool scene = false;
+    for (const auto& target : scene_targets) {
+        scene |= target != nil && target == color;
+    }
+    if (!scene) {
+        return;
+    }
+    // What was drawn into the texture it shows, this frame.
+    id<MTLTexture> shown = texture_bindings[MSL::FS_TEXTURE_0].texture;
+    if (shown != nil) {
+        const auto it = target_fingerprints.find((__bridge void*)shown);
+        if (it != target_fingerprints.end()) {
+            hash = Common::HashCombine(hash, it->second);
+        }
+    }
     overlay_hash = Common::HashCombine(overlay_hash, hash);
 }
 
@@ -1323,6 +1348,7 @@ bool RasterizerMetal::EndOverlayFrame() {
     const bool changed = overlay_hash != overlay_hash_before;
     overlay_hash_before = overlay_hash;
     overlay_hash = 0;
+    target_fingerprints.clear();
     scene_targets.fill(nil);
     return changed;
 }
