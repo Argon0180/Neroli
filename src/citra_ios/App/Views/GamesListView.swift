@@ -341,6 +341,8 @@ struct GameInfoView: View {
     @State private var backups: [URL] = []
     @State private var pendingRestore: URL?
     @State private var saveMessage: String?
+    /// Bytes the game takes (Game.storedSize), once read.
+    @State private var storedSize: Int64?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -430,11 +432,29 @@ struct GameInfoView: View {
                     LabeledContent("Region", value: game.regions)
                     LabeledContent("File Type", value: game.fileType)
                     LabeledContent("File", value: game.url.lastPathComponent)
+                    if game.launchPath == nil {
+                        LabeledContent("Size") {
+                            if let storedSize {
+                                Text(ByteCountFormatter.string(fromByteCount: storedSize,
+                                                               countStyle: .file))
+                            } else {
+                                ProgressView()
+                            }
+                        }
+                    }
                 }
             }
             .navigationTitle("Game Info")
             .navigationBarTitleDisplayMode(.inline)
             .onAppear { backups = SaveManager.backups(of: game) }
+            .task {
+                guard game.launchPath == nil else { return }
+                let url = game.url
+                let installed = game.isInstalled
+                storedSize = await Task.detached(priority: .utility) {
+                    Game.storedSize(of: url, installed: installed)
+                }.value
+            }
             .confirmationDialog(
                 "Replace the save data?",
                 isPresented: Binding(get: { pendingRestore != nil },
