@@ -739,6 +739,9 @@ private:
     id<MTLCommandQueue> fx_queue = nil;
     id<MTLEvent> fx_event = nil;
     u64 fx_event_value{};
+    /// Signalled at the end of the interpolation's buffer; the game's next work waits for it.
+    id<MTLEvent> fx_done_event = nil;
+    u64 fx_done_value{};
     u32 fx_width{}, fx_height{};             ///< Size the interpolator works at
     u32 fx_layout_width{}, fx_layout_height{}; ///< Screen size it was made for
     f32 fx_scale{1.0f};
@@ -3315,6 +3318,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             if (fx_queue == nil) {
                 fx_queue = [instance.GetDevice() newCommandQueue];
                 fx_event = [instance.GetDevice() newEvent];
+                fx_done_event = [instance.GetDevice() newEvent];
             }
             // The game's depth, laid out like the picture the interpolator gets.
             EncodeFrameGenerationDepth(layout);
@@ -3679,6 +3683,16 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           failures->store(0, std::memory_order_relaxed);
           (*show)(true);
         }];
+        // The game's next frame starts on the GPU once the made frame is done. On two queues the
+        // two ran side by side and each took the other's time: in busy scenes a made frame that
+        // needs about 9 ms of the GPU was done only after 19 ms, past the half frame it has, and
+        // was dropped. One after the other the made frame is in time, and the game's frame, which
+        // has a whole frame's time, still is.
+        if (fx_done_event != nil) {
+            fx_done_value++;
+            [fx_buffer encodeSignalEvent:fx_done_event value:fx_done_value];
+            [scheduler.CommandBuffer() encodeWaitForEvent:fx_done_event value:fx_done_value];
+        }
         [fx_buffer commit];
     }
     [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
