@@ -227,6 +227,22 @@ private:
     std::unordered_map<void*, u64> target_fingerprints;
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
+    /// Each 2D draw over the picture, by what it shows and how many such draws came before it in
+    /// the frame. A HUD that is animated (Majora's Mask's beating hearts and pulsing buttons)
+    /// changes every frame and would stop frame generation for good: a draw that changed in every
+    /// frame for a while is left out of the overlay check until it holds still again.
+    struct OverlayDraw {
+        u64 hash = 0;
+        u64 last_frame = 0;
+        u32 changed_streak = 0; ///< Frames in a row it changed in
+        u32 stable_streak = 0;  ///< Frames in a row it stayed the same
+        bool seen = false;
+        bool animated = false;
+    };
+    std::unordered_map<u64, OverlayDraw> overlay_draws;
+    std::unordered_map<u64, u32> overlay_draw_counts;
+    u64 overlay_frame = 0;
+    u32 overlay_animated_logged = 0;
     /// Draws since the last EndOverlayFrame: the screens are shown at every refresh of the 3DS
     /// (60 times a second), a game at 30 FPS draws a new frame at every other one.
     u32 draws_this_frame = 0;

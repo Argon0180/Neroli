@@ -1407,7 +1407,36 @@ void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, const u8* data,
             hash = Common::HashCombine(hash, it->second);
         }
     }
-    overlay_hash = Common::HashCombine(overlay_hash, hash);
+    // The same draw in the frames before: what it shows, in which color buffer, and how many
+    // such draws came before it (more letters of a text box do not shift the others).
+    u64 key = Common::HashCombine(static_cast<u64>(regs.texturing.texture0.address.Value()),
+                                  reinterpret_cast<u64>((__bridge void*)color));
+    key = Common::HashCombine(key, overlay_draw_counts[key]++);
+    OverlayDraw& draw = overlay_draws[key];
+    const bool changed = !draw.seen || draw.hash != hash;
+    draw.seen = true;
+    draw.hash = hash;
+    draw.last_frame = overlay_frame;
+    if (changed) {
+        draw.stable_streak = 0;
+        draw.changed_streak = std::min(draw.changed_streak + 1, 1000u);
+    } else {
+        draw.changed_streak = 0;
+        ++draw.stable_streak;
+    }
+    // Three seconds of change in every frame is an animation (text appears for less, and stops
+    // at the end of each box); half a second unchanged and it counts again.
+    constexpr u32 ANIMATED_FRAMES = 90;
+    constexpr u32 STILL_FRAMES = 15;
+    if (draw.changed_streak >= ANIMATED_FRAMES) {
+        draw.animated = true;
+    } else if (draw.stable_streak >= STILL_FRAMES) {
+        draw.animated = false;
+    }
+    if (draw.animated) {
+        return;
+    }
+    overlay_hash = Common::HashCombine(overlay_hash, Common::HashCombine(key, hash));
 }
 
 id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& clear) {
@@ -1477,6 +1506,27 @@ bool RasterizerMetal::EndOverlayFrame() {
     overlay_hash = 0;
     target_fingerprints.clear();
     scene_targets.fill(nil);
+    overlay_draw_counts.clear();
+    overlay_frame++;
+    if (overlay_frame % 300 == 0) {
+        // Draws not seen for a while (another scene), and how many are left out as animations.
+        u32 animated = 0;
+        for (auto it = overlay_draws.begin(); it != overlay_draws.end();) {
+            if (it->second.last_frame + 300 < overlay_frame) {
+                it = overlay_draws.erase(it);
+                continue;
+            }
+            animated += it->second.animated ? 1 : 0;
+            ++it;
+        }
+        if (animated != overlay_animated_logged) {
+            LOG_INFO(Render,
+                     "Frame generation: {} 2D draws over the picture change in every frame "
+                     "(animations), left out of the check for text boxes and menus",
+                     animated);
+            overlay_animated_logged = animated;
+        }
+    }
     return changed;
 }
 
