@@ -1575,7 +1575,7 @@ id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& cle
     if (entry.texture == nil || entry.texture.width != color.width ||
         entry.texture.height != color.height) {
         MTLTextureDescriptor* desc =
-            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                                width:color.width
                                                               height:color.height
                                                            mipmapped:NO];
@@ -1881,9 +1881,9 @@ fragment float4 motion_merge_fs(float4 position [[position]],
                                 texture2d<float> scene [[texture(0)]],
                                 texture2d<float> marks [[texture(1)]]) {
     const uint2 pixel = uint2(position.xy);
-    const float2 mark = marks.read(pixel).rg;
+    const float4 mark = marks.read(pixel);
     // The 2D mark (MSL::MOTION_OVERLAY_MARK) where the 2D shows, the scene's motion elsewhere.
-    return float4(abs(mark.x) > 10000.0f ? mark : scene.read(pixel).rg, 0.0f, 0.0f);
+    return abs(mark.x) > 10000.0f ? float4(mark.xy, 0.0f, 0.0f) : scene.read(pixel);
 }
 )";
         id<MTLDevice> device = scene.device;
@@ -1895,7 +1895,7 @@ fragment float4 motion_merge_fs(float4 position [[position]],
             MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
             desc.vertexFunction = [library newFunctionWithName:@"motion_merge_vs"];
             desc.fragmentFunction = [library newFunctionWithName:@"motion_merge_fs"];
-            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
             motion_merge_pipeline = [device newRenderPipelineStateWithDescriptor:desc
                                                                            error:&error];
         }
@@ -2060,7 +2060,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 if (slot->motion == nil || slot->motion.width != motion_source.width ||
                     slot->motion.height != motion_source.height) {
                     MTLTextureDescriptor* desc = [MTLTextureDescriptor
-                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
                                                      width:motion_source.width
                                                     height:motion_source.height
                                                  mipmapped:NO];

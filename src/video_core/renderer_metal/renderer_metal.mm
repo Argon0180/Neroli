@@ -3145,7 +3145,10 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     // Around the top screen (borders, the bottom screen): as far as it gets. Without the game's
     // depth: the one value MetalFX got before.
-    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 1.0 : 0.5, 0, 0, 0);
+    // MetalFX takes nearer as larger (with nearer as smaller it put the wall behind Link in front
+    // of him, and tore his outline as the camera turned): around the top screen as far as it
+    // gets, 0.
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 0.0 : 0.5, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder =
         [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
     encoder.label = @"frame generation depth";
@@ -3166,10 +3169,17 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
                                                    : Layout::DisplayOrientation::Portrait;
         std::array<ScreenRectVertex, 4> vertices;
         if (MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+            // The depth of layers drawn over the picture without writing depth (a fairy), kept
+            // in the motion of the same picture (MetalFSConfig::motion_output 3).
+            const bool layers = screen->motion != nil &&
+                                screen->motion.width == screen->depth.width &&
+                                screen->motion.height == screen->depth.height &&
+                                screen->motion.pixelFormat == MTLPixelFormatRGBA16Float;
             const PresentUniforms uniforms = {
                 .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
-                .fill_color = {},
-                .use_fill = screen->depth_reversed ? 1 : 0,
+                .fill_color = {layers ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f},
+                // Turned around unless the game's nearer is already larger.
+                .use_fill = screen->depth_reversed ? 0 : 1,
             };
             [encoder setRenderPipelineState:depth_layout_pipeline];
             [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
@@ -3179,6 +3189,7 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
             [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
             [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
             [encoder setFragmentTexture:screen->depth atIndex:0];
+            [encoder setFragmentTexture:layers ? screen->motion : screen->depth atIndex:1];
             [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         }
     }

@@ -490,12 +490,21 @@ fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> re
 }
 
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation
-// (R32Float), with the screen's own vertices. MetalFX gets "nearer is smaller": a game whose
-// depth test keeps larger values (use_fill set here) has it turned around.
+// (R32Float), with the screen's own vertices. MetalFX takes "nearer is larger": a game whose
+// depth test keeps smaller values (use_fill set here) has it turned around. With fill_color.x,
+// where a layer over the picture drawn without writing depth (a fairy) wrote its own motion, its
+// depth from the motion of the same picture (z: 1 + its depth, MetalFSConfig::motion_output 3).
 fragment float depth_layout_fs(PresentVOut in [[stage_in]], texture2d<float> depth [[texture(0)]],
+                               texture2d<float> layers [[texture(1)]],
                                constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
-    const float d = depth.sample(nearest_sampler, in.tex_coord).r;
+    float d = depth.sample(nearest_sampler, in.tex_coord).r;
+    if (u.fill_color.x != 0.0f) {
+        const float layer = layers.sample(nearest_sampler, in.tex_coord).b;
+        if (layer >= 1.0f) {
+            d = layer - 1.0f;
+        }
+    }
     return u.use_fill != 0 ? 1.0f - d : d;
 }
 )";

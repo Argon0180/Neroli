@@ -556,14 +556,17 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
         result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
     }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
-        // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion.
-        result.motion = float4(motion_own, 0.0f, 1.0f);
+        // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion, and
+        // its depth (1 + depth: it writes none of its own into the depth buffer, and frame
+        // generation took it for the wall behind it).
+        result.motion = float4(motion_own, 1.0f + {}, 1.0f);
     }} else {{
         // See-through: the motion of what is behind it stays.
         result.motion = float4(0.0f);
     }}
 )",
-                               MOTION_OVERLAY_MARK);
+                               MOTION_OVERLAY_MARK,
+                               write_fragment_depth ? "result.depth" : "in.position.z");
         }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {

@@ -157,7 +157,9 @@ struct MetalFSConfig {
     /// per-pixel 2D mask of frame generation) where it shows, 3D writes its own motion where it
     /// is mostly opaque, and
     /// elsewhere the motion of what is behind it stays. The output is a float4 whose w (0 or 1)
-    /// the motion attachment blends with, so a pixel can leave it as it is.
+    /// the motion attachment blends with, so a pixel can leave it as it is. The attachment is
+    /// RGBA16Float: z is 1 + the depth of a layer where it wrote its own motion (it writes no
+    /// depth into the depth buffer; frame generation's depth takes it from there), else 0.
     u8 motion_output = 0;
     /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
     /// 0 its alpha (source alpha, and blending not otherwise known), 1 its brightest color
