@@ -38,6 +38,22 @@ using VideoCore::SurfaceType;
 using TextureType = Pica::TexturingRegs::TextureConfig::TextureType;
 
 constexpr u64 VERTEX_BUFFER_SIZE = 32_MiB;
+
+/// How far apart the float uniforms of two draws are (squared, values out of range left out).
+f32 UniformDistance(const std::array<Common::Vec4f, 96>& a,
+                    const std::array<Common::Vec4f, 96>& b) {
+    f32 sum = 0.0f;
+    for (std::size_t r = 0; r < a.size(); ++r) {
+        for (std::size_t c = 0; c < 4; ++c) {
+            const f32 x = a[r][c];
+            const f32 y = b[r][c];
+            if (x > -1.0e6f && x < 1.0e6f && y > -1.0e6f && y < 1.0e6f) {
+                sum += (x - y) * (x - y);
+            }
+        }
+    }
+    return sum;
+}
 constexpr u64 TEXTURE_BUFFER_SIZE = 2_MiB;
 
 /// Converts the PICA RGBA color write mask (bit 0 = red) to a MTLColorWriteMask.
@@ -845,6 +861,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                                     MTLResourceHazardTrackingModeUntracked];
             hw_motion_now.clear();
             hw_motion_before.clear();
+            hw_uniforms_now.clear();
+            hw_uniforms_before.clear();
             hw_motion_used = 0;
         }
         if (hw_motion_buffer != nil) {
@@ -855,6 +873,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 static_cast<u64>(regs.pipeline.num_vertices),
                 static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
             const u32 ordinal = motion_draw_counts[draw_key]++;
+            const u64 base_key = draw_key; ///< Without the count
             // The only draw of its kind in this frame so far and in the frame before: it cannot
             // have taken the positions of another one.
             const auto drawn_before = motion_draw_counts_before.find(draw_key);
@@ -895,6 +914,42 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion.count = count;
             auto before = hw_motion_before.find(draw_key);
             bool matched = before != hw_motion_before.end() && before->second.count == count;
+            // A mesh drawn several times (identical braziers around a room): when one of them is
+            // left out (out of view at some angles), the ones after it would take the positions
+            // of their neighbor, and one would flash across the screen in the made frame. The
+            // draw just before or after in the order of the frame before is taken instead, when
+            // its uniforms are much closer to this draw's than those of the one in its place.
+            // Only those two, and only by far: under a fast turn, things close together can
+            // move further than the distance between them (the matching by the nearest of all
+            // made the background jitter).
+            const auto& uniforms_now = vs_pica_data.f;
+            if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
+                const auto distance_to = [&](const HardwareMotionRange& range) {
+                    return range.uniforms < hw_uniforms_before.size()
+                               ? UniformDistance(uniforms_now, hw_uniforms_before[range.uniforms])
+                               : -1.0f;
+                };
+                const f32 same = matched ? distance_to(before->second) : -1.0f;
+                for (const s64 step : {-1, 1}) {
+                    const s64 other_ordinal = static_cast<s64>(ordinal) + step;
+                    if (other_ordinal < 0 ||
+                        other_ordinal >= static_cast<s64>(drawn_before->second)) {
+                        continue;
+                    }
+                    const auto other = hw_motion_before.find(
+                        Common::HashCombine(base_key, static_cast<u64>(other_ordinal)));
+                    if (other == hw_motion_before.end() || other->second.count != count) {
+                        continue;
+                    }
+                    const f32 distance = distance_to(other->second);
+                    if (distance >= 0.0f && same > 0.0f && distance < 0.25f * same) {
+                        before = other;
+                        matched = true;
+                        hw_motion_shifted++;
+                        break;
+                    }
+                }
+            }
             if (!matched && moved_key != 0) {
                 before = hw_motion_before.find(moved_key);
                 matched = before != hw_motion_before.end() && before->second.count == count;
@@ -931,12 +986,14 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 const u32 offset =
                     static_cast<u32>(motion_frame % 3) * hw_motion_capacity + hw_motion_used;
                 hw_motion_used += count;
-                hw_motion_now[draw_key] = {offset, count, data_hash};
+                const u32 uniforms_index = static_cast<u32>(hw_uniforms_now.size());
+                hw_uniforms_now.push_back(uniforms_now);
+                hw_motion_now[draw_key] = {offset, count, data_hash, uniforms_index};
                 if (moved_key != 0) {
-                    hw_motion_now[moved_key] = {offset, count, data_hash};
+                    hw_motion_now[moved_key] = {offset, count, data_hash, uniforms_index};
                 }
                 if (textured_key != 0) {
-                    hw_motion_now[textured_key] = {offset, count, data_hash};
+                    hw_motion_now[textured_key] = {offset, count, data_hash, uniforms_index};
                 }
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
@@ -1629,6 +1686,8 @@ bool RasterizerMetal::EndOverlayFrame() {
         std::swap(motion_before, motion_now);
         motion_now.clear();
         std::swap(hw_motion_before, hw_motion_now);
+        std::swap(hw_uniforms_before, hw_uniforms_now);
+        hw_uniforms_now.clear();
         hw_motion_now.clear();
         hw_motion_used = 0;
         if (hw_motion_full) {
@@ -1667,13 +1726,16 @@ bool RasterizerMetal::EndOverlayFrame() {
                      "address); {} draws of meshes drawn a different number of times than in "
                      "the frame before; {} layers over the picture with vertices written anew "
                      "kept the motion behind them, {} more were the only ones with their texture "
-                     "and kept their own",
+                     "and kept their own; {} draws took the positions of the one before or after "
+                     "them (one of their kind left out)",
                      hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
-                     motion_count_changes, hw_motion_rewritten, hw_motion_textured);
+                     motion_count_changes, hw_motion_rewritten, hw_motion_textured,
+                     hw_motion_shifted);
             hw_motion_matched = hw_motion_unmatched = 0;
             hw_motion_moved = 0;
             hw_motion_rewritten = 0;
             hw_motion_textured = 0;
+            hw_motion_shifted = 0;
             motion_count_changes = 0;
         }
         if (motion_frame % 600 == 0 &&
