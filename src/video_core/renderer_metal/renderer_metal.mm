@@ -753,6 +753,10 @@ private:
     u64 fx_event_value{};
     /// Signalled at the end of the interpolation's buffer; the game's next work waits for it.
     id<MTLEvent> fx_done_event = nil;
+    /// This frame's last command buffer with the game's own work (the one the interpolation
+    /// waits for), 0 if no frame was made: WaitForPreviousFrame waits for it, not for the buffer
+    /// after it, which waits for the made frame.
+    u64 fg_game_tick = 0;
     u64 fx_done_value{};
     u32 fx_width{}, fx_height{};             ///< Size the interpolator works at
     u32 fx_layout_width{}, fx_layout_height{}; ///< Screen size it was made for
@@ -3384,6 +3388,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             // its buffer, a wait at the start of the interpolation's).
             fx_event_value++;
             [scheduler.CommandBuffer() encodeSignalEvent:fx_event value:fx_event_value];
+            fg_game_tick = scheduler.CurrentTick();
             scheduler.Flush();
             fx_buffer = [fx_queue commandBuffer];
             fx_buffer.label = @"MetalFX frame interpolation";
@@ -4225,7 +4230,11 @@ void RendererMetal::WaitForPreviousFrame() {
     if (GetQualityOptions().wait_for_gpu && previous_frame_tick != 0) {
         scheduler.Wait(previous_frame_tick);
     }
-    previous_frame_tick = scheduler.CurrentTick() - 1;
+    // With a made frame, the game's work of this frame: the buffers after it wait on the GPU for
+    // the made frame, and waiting for those held the emulation back by the made frame too
+    // (Majora's Mask ran at 75% with 23 ms waits every other frame).
+    previous_frame_tick = fg_game_tick != 0 ? fg_game_tick : scheduler.CurrentTick() - 1;
+    fg_game_tick = 0;
 }
 
 void RendererMetal::SwapBuffers() {
