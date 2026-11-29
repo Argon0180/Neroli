@@ -25,15 +25,9 @@ struct Game: Identifiable, Hashable {
     /// The path the emulator is started with.
     var startPath: String { launchPath ?? url.path }
 
-    /// Bytes the game takes on this device: its file, or for an installed title its whole title
-    /// folder (.../title/<type>/<id>/, as deleting it removes). Nil for Artic (nothing stored
-    /// here) or when it cannot be read. Reads the file system: call it off the main thread.
-    func storedSize() -> Int64? {
-        guard launchPath == nil else { return nil }
-        return Game.storedSize(of: url, installed: isInstalled)
-    }
-
-    /// Game.storedSize for a game's file, with only what it needs (it runs in the background).
+    /// Bytes a game takes on this device: its file, or for an installed title its whole title
+    /// folder (.../title/<type>/<id>/, as deleting it removes). Nil when it cannot be read. Not for
+    /// Artic games (nothing is stored here). Reads the file system: call it off the main thread.
     static func storedSize(of url: URL, installed isInstalled: Bool) -> Int64? {
         let manager = FileManager.default
         if !isInstalled {

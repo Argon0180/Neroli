@@ -341,8 +341,8 @@ struct GameInfoView: View {
     @State private var backups: [URL] = []
     @State private var pendingRestore: URL?
     @State private var saveMessage: String?
-    /// Bytes the game takes (Game.storedSize), once read.
-    @State private var storedSize: Int64?
+    /// The size the game takes on the device (Game.storedSize), once read.
+    @State private var sizeText: String?
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -434,9 +434,8 @@ struct GameInfoView: View {
                     LabeledContent("File", value: game.url.lastPathComponent)
                     if game.launchPath == nil {
                         LabeledContent("Size") {
-                            if let storedSize {
-                                Text(ByteCountFormatter.string(fromByteCount: storedSize,
-                                                               countStyle: .file))
+                            if let sizeText {
+                                Text(sizeText)
                             } else {
                                 ProgressView()
                             }
@@ -451,9 +450,12 @@ struct GameInfoView: View {
                 guard game.launchPath == nil else { return }
                 let url = game.url
                 let installed = game.isInstalled
-                storedSize = await Task.detached(priority: .utility) {
+                let bytes = await Task.detached(priority: .utility) {
                     Game.storedSize(of: url, installed: installed)
                 }.value
+                sizeText = bytes.map {
+                    ByteCountFormatter.string(fromByteCount: $0, countStyle: .file)
+                } ?? "Unknown"
             }
             .confirmationDialog(
                 "Replace the save data?",
