@@ -503,10 +503,31 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     }
     // The game's motion vectors: the 3D scene's passes (color and depth; with MSAA through a
     // multisampled copy, see Scheduler::MotionMsaaFor) get a motion attachment. The draws write
-    // their motion (their vertex shaders take the positions of the frame before), 2D zero.
+    // their motion (their vertex shaders take the positions of the frame before), 2D over the
+    // picture the 2D mark (MSL::MOTION_OVERLAY_MARK).
     id<MTLTexture> motion_texture = nil;
     bool motion_clear = false;
     bool motion_pass = false;
+    bool over_scene = false; ///< Drawn after this frame's 3D scene into the same color buffer
+    if (GetQualityOptions().game_motion && has_color && !has_depth && overlay_draw &&
+        !shadow_rendering && pipeline_cache.MotionVertexShaderReady()) {
+        // 2D drawn over the picture in a pass of its own, without the depth buffer (text boxes
+        // and HUDs often are): the pass gets the motion attachment the 3D scene of this frame
+        // drew into, to mark it.
+        RenderTarget probe = framebuffer->Target();
+        if (probe.color != nil) {
+            const auto it = motion_textures.find((__bridge void*)probe.color);
+            if (it != motion_textures.end() && it->second.cleared_frame == motion_frame &&
+                it->second.scene_frame == motion_frame && !it->second.no_motion &&
+                it->second.texture != nil) {
+                motion_texture = it->second.texture;
+                probe.motion = motion_texture;
+                probe.motion_clear = false;
+                motion_pass = scheduler.PassHasMotion(probe);
+                over_scene = true;
+            }
+        }
+    }
     if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
         pipeline_cache.MotionVertexShaderReady()) {
         RenderTarget probe = framebuffer->Target();
@@ -532,6 +553,11 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             probe.motion = motion_texture;
             probe.motion_clear = motion_clear;
             motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
+            MotionTexture& entry = motion_textures[(__bridge void*)probe.color];
+            over_scene = entry.scene_frame == motion_frame;
+            if (write_depth_fb) {
+                entry.scene_frame = motion_frame;
+            }
         }
     }
     // Translucent drawing over the scene (glows, light shafts, shadows, text boxes drawn with the
@@ -546,11 +572,36 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         has_color && !write_depth_fb && !overlay_draw && output_merger.alphablend_enable != 0 &&
         !(blend_regs.factor_source_rgb.Value() == BlendFactor::One &&
           blend_regs.factor_dest_rgb.Value() == BlendFactor::Zero);
-    // 2D drawing does not move with the scene: a text box whose text changes would seem to move
-    // its letters from the old places to the new ones.
+    // 2D over the picture (drawn after the 3D scene: text boxes, menus, HUDs) does not move with
+    // the scene, and a text box whose text changes would seem to move its letters from the old
+    // places to the new ones: it writes the 2D mark, and frame generation shows the real frame
+    // there. Where blending leaves the picture as it is (no alpha), it marks nothing.
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
-    const u8 motion_output =
-        motion_pass ? (translucent_draw ? 0 : hw_without_motion || overlay_draw ? 2 : 1) : 0;
+    u8 motion_output = 0;
+    if (motion_pass) {
+        if (overlay_draw && over_scene) {
+            bool rgb_emulation = false;
+            bool alpha_emulation = false;
+            pipeline_cache.QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
+            using BlendEquation = Pica::FramebufferRegs::BlendEquation;
+            const bool alpha_blend =
+                output_merger.alphablend_enable != 0 && !rgb_emulation && !alpha_emulation &&
+                blend_regs.blend_equation_rgb.Value() == BlendEquation::Add &&
+                blend_regs.blend_equation_a.Value() == BlendEquation::Add &&
+                blend_regs.factor_source_rgb.Value() == BlendFactor::SourceAlpha &&
+                blend_regs.factor_dest_rgb.Value() == BlendFactor::OneMinusSourceAlpha &&
+                (blend_regs.factor_dest_a.Value() == BlendFactor::OneMinusSourceAlpha ||
+                 blend_regs.factor_dest_a.Value() == BlendFactor::One);
+            motion_output = alpha_blend ? 3 : 4;
+        } else if (translucent_draw) {
+            motion_output = 0;
+        } else if (hw_without_motion) {
+            motion_output = 2;
+        } else {
+            // A background drawn like 2D before the scene (a sky) moves with the camera.
+            motion_output = 1;
+        }
+    }
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);

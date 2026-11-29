@@ -309,7 +309,7 @@ int main(int argc, char** argv) {
         // Lit blended draws that throw away pixels without alpha before the lighting.
         metal_config.skip_transparent = (rng() % 2) == 0;
         // The game's motion vectors as a second output, from the vertex shader or zero.
-        metal_config.motion_output = static_cast<u8>(rng() % 3);
+        metal_config.motion_output = static_cast<u8>(rng() % 5);
 
         Write(out_dir, "fs_random_" + std::to_string(i) + ".metal",
               MSL::GenerateFragmentShader(config, user, profile, metal_config));

@@ -261,6 +261,10 @@ private:
         /// frame (so a pass does not change its mind halfway).
         u64 decided_frame = ~0ULL;
         bool no_motion = false;
+        /// The last frame the 3D scene (a draw writing depth) was drawn into it: 2D drawn after
+        /// that is over the picture (text, menus, HUDs) and gets the 2D mark, 2D drawn before it
+        /// is a background (a sky).
+        u64 scene_frame = ~0ULL;
     };
     std::unordered_map<void*, MotionTexture> motion_textures;
     u64 motion_frame = 0;

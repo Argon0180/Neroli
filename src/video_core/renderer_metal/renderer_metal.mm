@@ -717,8 +717,20 @@ private:
     id<MTLRenderPipelineState> made_fallback_pipeline = nil;
     /// Diagnostic: the game's motion vectors over a screen (QualityOptions::motion_view).
     id<MTLRenderPipelineState> motion_view_pipeline = nil;
-    /// Draws a screen's game motion vectors into the motion input of MetalFX.
+    /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
+    /// 2D mask into fx_overlay_mask.
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
+    id<MTLRenderPipelineState> made_overlay_pipeline = nil;
+    /// The per-pixel 2D mask (R8, the size of the motion input) of the last two real frames that
+    /// made a frame, and which real frame (fx_real_frame) each one is of.
+    std::array<id<MTLTexture>, 2> fx_overlay_mask{};
+    std::array<u64, 2> fx_overlay_mask_frame{~0ULL, ~0ULL};
+    u32 fx_overlay_index = 0;
+    bool fx_overlay_now = false; ///< This frame's mask was drawn (EncodeGameMotion)
+    u64 fx_real_frame = 0;
+    u32 fx_overlay_used = 0;     ///< Made frames with the 2D mask over them (log)
+    u32 fx_overlay_unused = 0;
     /// The top screen of this frame for frame generation (FrameGenerationTopScreen), and the
     /// layout it is in.
     const ScreenInfo* fx_top_screen = nullptr;
@@ -864,10 +876,23 @@ void RendererMetal::CompilePresentPipelines() {
         if (desc.fragmentFunction != nil) {
             motion_view_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
         }
+        desc.fragmentFunction = [library newFunctionWithName:@"made_overlay_fs"];
+        NSError* overlay_error = nil;
+        if (desc.fragmentFunction != nil) {
+            made_overlay_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                           error:&overlay_error];
+        }
+        if (made_overlay_pipeline == nil) {
+            LOG_WARNING(Render, "Frame generation: no 2D mask pipeline ({}), text boxes skip "
+                                "the made frame instead",
+                        overlay_error ? overlay_error.localizedDescription.UTF8String
+                                      : "no shader");
+        }
         MTLRenderPipelineDescriptor* motion_desc = [MTLRenderPipelineDescriptor new];
         motion_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
         motion_desc.fragmentFunction = [library newFunctionWithName:@"game_motion_layout_fs"];
         motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+        motion_desc.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
         if (motion_desc.fragmentFunction != nil) {
             game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
                                                                           error:nil];
@@ -3002,6 +3027,7 @@ bool RendererMetal::GameMotionCoversArea() const {
 void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
                                      const Layout::FramebufferLayout& layout, bool flow_ran) {
     fx_game_motion_area = {};
+    fx_overlay_now = false;
     if (fx_motion == nil || game_motion_pipeline == nil) {
         return;
     }
@@ -3040,12 +3066,33 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
         !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
         return;
     }
+    // The per-pixel 2D mask of this frame goes into the other of the two masks.
+    fx_overlay_index ^= 1;
+    id<MTLTexture>& mask = fx_overlay_mask[fx_overlay_index];
+    if (mask == nil || mask.width != fx_motion.width || mask.height != fx_motion.height) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                               width:fx_motion.width
+                                                              height:fx_motion.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        mask = [fx_motion.device newTextureWithDescriptor:desc];
+        fx_overlay_mask_frame = {~0ULL, ~0ULL};
+    }
+    if (mask == nil) {
+        return;
+    }
     // Over the optical flow's motion (which then stays around the top screen), or over no motion.
     MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
     pass.colorAttachments[0].texture = fx_motion;
     pass.colorAttachments[0].loadAction = flow ? MTLLoadActionLoad : MTLLoadActionClear;
     pass.colorAttachments[0].storeAction = MTLStoreActionStore;
     pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    pass.colorAttachments[1].texture = mask;
+    pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
     id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
     encoder.label = @"game motion vectors";
     const PresentUniforms uniforms = {
@@ -3062,6 +3109,8 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
     [encoder endEncoding];
     fx_motion_from_game = true;
     fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
+    fx_overlay_mask_frame[fx_overlay_index] = fx_real_frame;
+    fx_overlay_now = true;
 }
 
 void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
@@ -3281,10 +3330,16 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     upscale_pass = UpscalePass::Off;
 #endif
 
+    fx_real_frame++;
+    // The top screen of this frame and its layout, for the game's motion vectors and the 2D mask.
+    fx_top_screen = FrameGenerationTopScreen(layout);
+    fx_layout = layout;
     // A text box, menu or HUD changed since the frame before: no frame is made between the two
     // (MetalFX and VideoToolbox morph old text into new as scrambled pieces). The real frame
-    // shows twice as long instead, once.
-    if (fg_overlay_changed && fg_prev >= 0) {
+    // shows twice as long instead, once. Not with the per-pixel 2D mask, which shows the real
+    // frame just where the 2D is (MetalFX with the game's motion over the whole area).
+    const bool overlay_mask = fg_metalfx && made_overlay_pipeline != nil && GameMotionCoversArea();
+    if (fg_overlay_changed && fg_prev >= 0 && !overlay_mask) {
         fg_prev = -1;
         fg_overlay_skips++;
     }
@@ -3433,6 +3488,52 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose setFragmentTexture:fx_flow_misfit_final atIndex:1];
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
+                }
+                // The per-pixel 2D mask: where this real frame or the one before has text, a menu
+                // or a HUD over the picture, the real frame instead of the made one.
+                id<MTLTexture> mask_now = fx_overlay_mask[fx_overlay_index];
+                id<MTLTexture> mask_before = fx_overlay_mask[fx_overlay_index ^ 1];
+                if (fx_overlay_now && mask_now != nil && made_overlay_pipeline != nil) {
+                    const bool before_valid =
+                        mask_before != nil &&
+                        fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
+                    const std::array<ScreenRectVertex, 4> vertices{{
+                        ScreenRectVertex(fg_area_x, fg_area_y, 0.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y, 1.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x, fg_area_y + fg_area_height, 0.0f, 1.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y + fg_area_height,
+                                         1.0f, 1.0f),
+                    }};
+                    // fill_color: the area in the real picture (its texture coordinates).
+                    const PresentUniforms uniforms = {
+                        .o_resolution = {full_width, full_height, 1.0f / full_width,
+                                         1.0f / full_height},
+                        .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
+                                       fg_area_width / full_width, fg_area_height / full_height},
+                        .use_fill = before_valid ? 1 : 0,
+                    };
+                    [compose setRenderPipelineState:made_overlay_pipeline];
+                    [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
+                    [compose setVertexBytes:vertices.data()
+                                     length:sizeof(ScreenRectVertex) * vertices.size()
+                                    atIndex:0];
+                    [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    [compose setFragmentTexture:current atIndex:0];
+                    [compose setFragmentTexture:mask_now atIndex:1];
+                    [compose setFragmentTexture:before_valid ? mask_before : mask_now atIndex:2];
+                    [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
+                                vertexCount:4];
+                    fx_overlay_used++;
+                } else {
+                    fx_overlay_unused++;
+                }
+                if (fx_overlay_used + fx_overlay_unused >= 600) {
+                    LOG_INFO(Render,
+                             "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
+                             "from the real frame) was over {} of the last {} made frames",
+                             fx_overlay_used, fx_overlay_used + fx_overlay_unused);
+                    fx_overlay_used = fx_overlay_unused = 0;
                 }
                 [compose endEncoding];
             }

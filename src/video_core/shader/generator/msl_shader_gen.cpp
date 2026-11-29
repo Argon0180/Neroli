@@ -512,6 +512,14 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                    "in.motion_before.z - in.position.xy : float2(0.0f);\n";
         } else if (metal.motion_output == 2) {
             out += "    result.motion = float2(0.0f);\n";
+        } else if (metal.motion_output == 3 || metal.motion_output == 4) {
+            // The 2D mark, where the draw shows something (see MOTION_OVERLAY_MARK).
+            if (metal.motion_output == 3) {
+                out += "    if (result.color.a < 0.5f / 255.0f) {\n"
+                       "        discard_fragment();\n"
+                       "    }\n";
+            }
+            out += fmt::format("    result.motion = float2({:.1f}f, 0.0f);\n", MOTION_OVERLAY_MARK);
         }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {

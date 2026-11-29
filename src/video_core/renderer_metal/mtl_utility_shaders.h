@@ -404,8 +404,13 @@ fragment float4 made_fallback_fs(PresentVOut in [[stage_in]], texture2d<float> r
 // clear.
 fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 raw = motion.sample(nearest_sampler, in.tex_coord).rg;
+    if (abs(raw.x) > 10000.0f) {
+        // The 2D mark (MSL::MOTION_OVERLAY_MARK): white, frame generation shows the real frame.
+        return float4(1.0f, 1.0f, 1.0f, 0.55f);
+    }
     // In pixels of the render target: 16 of them is full color.
-    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg / 16.0f;
+    const float2 m = raw / 16.0f;
     const float strength = clamp(length(m), 0.0f, 1.0f);
     if (strength < 0.02f) {
         discard_fragment();
@@ -419,19 +424,69 @@ fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> mot
 // this quad maps the input's pixels to the render target's texture coordinates (rotated, maybe
 // flipped, cropped and scaled), and how they change from one pixel to the next (constant over
 // the quad) turns the one into the other.
-fragment float2 game_motion_layout_fs(PresentVOut in [[stage_in]],
-                                      texture2d<float> motion [[texture(0)]]) {
+// Also the per-pixel 2D mask (R8): where text, menus and HUDs were drawn over the picture (the 2D
+// mark, MSL::MOTION_OVERLAY_MARK, more than MSL::MOTION_OVERLAY_THRESHOLD). Those pixels get no
+// motion, and the made frame shows the real frame there (made_overlay_fs).
+struct GameMotionOut {
+    float2 motion [[color(0)]];
+    float mask [[color(1)]];
+};
+
+fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
+                                             texture2d<float> motion [[texture(0)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float2 jx = dfdx(in.tex_coord);
     const float2 jy = dfdy(in.tex_coord);
     const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
+    GameMotionOut out;
+    out.motion = float2(0.0f);
+    // Half a pixel of the input to each side as well, so thin strokes of letters are not missed
+    // when the input is smaller than the game's picture.
+    float mark = abs(m.x) > 10000.0f ? 1.0f : 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset = ((i & 1) != 0 ? 0.5f : -0.5f) * jx + ((i & 2) != 0 ? 0.5f : -0.5f) * jy;
+        mark = max(mark, abs(motion.sample(nearest_sampler, in.tex_coord + offset).r) > 10000.0f
+                             ? 1.0f
+                             : 0.0f);
+    }
+    out.mask = mark;
+    if (abs(m.x) > 10000.0f) {
+        return out;
+    }
     const float2 duv = m / float2(motion.get_width(), motion.get_height());
     // Solve jx * d.x + jy * d.y = duv for the move d in pixels of the input.
     const float det = jx.x * jy.y - jy.x * jx.y;
     if (abs(det) < 1e-12f) {
-        return float2(0.0f);
+        return out;
     }
-    return float2((duv.x * jy.y - jy.x * duv.y) / det, (jx.x * duv.y - duv.x * jx.y) / det);
+    out.motion =
+        float2((duv.x * jy.y - jy.x * duv.y) / det, (jx.x * duv.y - duv.x * jx.y) / det);
+    return out;
+}
+
+// The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
+// has text, a menu or a HUD (game_motion_layout_fs), the real frame after it is shown instead of
+// what MetalFX made. 2D changes at the game's own frame rate and is never scrambled; the 3D
+// picture around it keeps all made frames. use_fill: the mask of the frame before is valid.
+fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                                texture2d<float> mask_now [[texture(1)]],
+                                texture2d<float> mask_before [[texture(2)]],
+                                constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float2 step = 0.75f / float2(mask_now.get_width(), mask_now.get_height());
+    float m = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset = float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+        m = max(m, mask_now.sample(linear_sampler, in.tex_coord + offset).r);
+        if (u.use_fill != 0) {
+            m = max(m, mask_before.sample(linear_sampler, in.tex_coord + offset).r);
+        }
+    }
+    if (m < 0.01f) {
+        discard_fragment();
+    }
+    const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
+    return float4(real.sample(linear_sampler, uv).rgb, smoothstep(0.0f, 0.5f, m));
 }
 
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation

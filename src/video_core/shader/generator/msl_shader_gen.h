@@ -47,6 +47,13 @@ enum VSBuffer : u32 {
     VS_BUFFER_VERTEX_PREVIOUS = 17,
 };
 
+/// The motion a 2D draw over the picture writes instead of its own (MetalFSConfig::motion_output
+/// 3 and 4): far beyond any real motion, so frame generation tells it apart (more than
+/// MOTION_OVERLAY_THRESHOLD, also after MSAA averages it with the other samples of a pixel), and
+/// shows the real frame there.
+constexpr float MOTION_OVERLAY_MARK = 60000.0f;
+constexpr float MOTION_OVERLAY_THRESHOLD = 10000.0f;
+
 /// Fragment stage buffer indices.
 enum FSBuffer : u32 {
     FS_BUFFER_UNIFORMS = 0, ///< FSUniformData
@@ -144,7 +151,10 @@ struct MetalFSConfig {
     /// render target from the pixel to where it was), for frame
     /// generation: 0 none, 1 from the two positions the vertex shader passes on (the software
     /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
-    /// pass that has the output).
+    /// pass that has the output), 3 and 4 the 2D mark (MOTION_OVERLAY_MARK: text, menus and HUDs
+    /// over the picture, for the per-pixel 2D mask of frame generation). With 3 the fragments
+    /// that blending leaves out (alpha 0 with source alpha and one minus source alpha) are
+    /// discarded, so they mark nothing.
     u8 motion_output = 0;
 };
 
