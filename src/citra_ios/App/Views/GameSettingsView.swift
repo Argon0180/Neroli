@@ -120,6 +120,7 @@ struct GameSettingsView: View {
                                value: $overrides.frameGenerationFlow)
                 OverrideToggle("MetalFX: Game Depth (Experimental)",
                                value: $overrides.frameGenerationDepth)
+                OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
                 OverrideToggle("Sync Speed to Display", value: $overrides.syncSpeedToDisplay)
                 OverrideToggle("Sync to Display Refresh", value: $overrides.displaySync)
                 OverridePicker("Display Refresh Rate", value: $overrides.refreshRate,

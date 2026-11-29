@@ -769,6 +769,7 @@ struct GraphicsSettingsView: View {
             HelpItem("Pause When Behind", "Shows the game's own frames, at a steady rate, only while made frames are actually being lost (several a second) and no smaller size helps, and tries frame generation again after 5 seconds."),
             HelpItem("Frame Buffer", "Keeps one more frame waiting before showing them, so a frame that comes a little late still makes its refresh: steadier (most noticeable at 120 Hz) for one refresh more input latency."),
             HelpItem("Use MetalFX Interpolation (Experimental)", "Makes the in-between frames with MetalFX's frame interpolator instead of VideoToolbox's."),
+            HelpItem("Game Motion Vectors (Experimental)", "Work in progress. Records how every part of the 3D picture really moved from one frame to the next, from the game's own geometry, for frame generation. For now it only records them (see Show Game Motion under the diagnostics) and does not change the made frames yet. Needs Hardware Shaders off and MSAA off; takes effect the next time a game starts."),
             HelpItem("MetalFX: Game Depth (Experimental)", "Gives MetalFX the game's own depth for the top screen: how far away each pixel is. With it, MetalFX can tell what is in front of what, so things passing in front of each other and long surfaces such as stairs and floors are blended more cleanly. Neroli saves a copy of the depth when the game finishes each picture. Only with MetalFX interpolation and only for 3D scenes (2D screens and menus have no depth); with 3D side by side the screen gets none. If a game looks worse with it, turn it off for that game."),
             HelpItem("MetalFX: Optical Flow Motion (Experimental)", "MetalFX needs to know how things move between the two real frames. Without this, it gets no motion information and guesses from the colors alone, which can smear text and ghost fast objects. With it, Neroli measures the motion itself by comparing the two frames (about 1–2 ms of GPU time per frame) and hands it to MetalFX. Only with MetalFX interpolation; if the result looks worse in a game, turn it off for that game."),
             HelpItem("Top Screen Only", "Leaves the bottom screen at the game's own frame rate, which halves the work in most layouts."),
@@ -807,6 +808,7 @@ struct GraphicsSettingsView: View {
                 Toggle("MetalFX: Game Depth (Experimental)",
                        isOn: $settings.frameGenerationDepth)
                     .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
+                Toggle("Game Motion Vectors (Experimental)", isOn: $settings.gameMotion)
                 Toggle("Top Screen Only", isOn: $settings.frameGenerationTopOnly)
                     .disabled(settings.frameGeneration == 0)
                 Toggle("Display-Driven Pacing", isOn: $settings.frameGenerationDisplayPaced)
@@ -1302,6 +1304,8 @@ struct AboutView: View {
                     .disabled(!settings.loggingEnabled)
                 Toggle("GPU Cost Breakdown", isOn: $settings.gpuCostProbe)
                     .disabled(!settings.loggingEnabled)
+                Toggle("Show Game Motion", isOn: $settings.showGameMotion)
+                    .disabled(!settings.gameMotion)
                 Toggle("Save Shaders for Analysis", isOn: $settings.dumpShaders)
                 Button {
                     if let url = LogExporter.makeShareableLog() {
@@ -1317,6 +1321,7 @@ struct AboutView: View {
                     HelpList([
                         HelpItem("Share Log", "Shares the start and the end of the log and the last crash report, so the file stays small even when the full log is huge."),
                         HelpItem("Write Log", "Off, only critical errors are written and the statistics line and its counters stop, which saves a little work. Turn it on before you play a game you want a log of."),
+                        HelpItem("Show Game Motion", "With Game Motion Vectors on, colors the top screen by how each part of the 3D picture moved since the frame before: red to the right, green downwards, stronger the further it moved; still parts stay clear. A check that the motion is right: walking, the ground should color evenly; turning the camera, everything should; a swinging arm should color differently from the body."),
                         HelpItem("GPU Cost Breakdown", "A measurement for finding what makes a scene slow. While it is on, the game alternates every 2 seconds between drawing everything and leaving out a group of things (see-through cut-outs, blended effects, lit objects, then each of the most used shaders one by one) and writes to the log which. Parts of the picture disappear and come back while it runs; stand still in the slow spot, without touching the controls, for about a minute, then send the log. Turn it off afterwards. Needs Write Log, and GPU Pass Timing on too gives the most detail."),
                         HelpItem("GPU Pass Timing", "With Write Log on, adds the GPU time of every kind of render pass to the log. It costs GPU time and can cause stutter, so only turn it on to measure something."),
                         HelpItem("Save Shaders for Analysis", "Writes the game's most used shaders to Files › Neroli › shader_dump › (game ID) every 10 seconds or so, with an index.txt of how often each is used. Leave it off for playing."),

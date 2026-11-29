@@ -393,6 +393,20 @@ fragment float4 made_fallback_fs(PresentVOut in [[stage_in]], texture2d<float> r
     return float4(real.sample(linear_sampler, uv).rgb, show);
 }
 
+// Diagnostic: the game's motion vectors over the screen. Red to the right, green downwards (by
+// where the pixel was in the frame before), stronger the further it moved; still pixels stay
+// clear.
+fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg * 30.0f;
+    const float strength = clamp(length(m), 0.0f, 1.0f);
+    if (strength < 0.02f) {
+        discard_fragment();
+    }
+    return float4(0.5f + 0.5f * clamp(m.x, -1.0f, 1.0f), 0.5f + 0.5f * clamp(m.y, -1.0f, 1.0f),
+                  1.0f - 0.5f * strength, 0.75f * strength);
+}
+
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation
 // (R32Float), with the screen's own vertices. MetalFX gets "nearer is smaller": a game whose
 // depth test keeps larger values (use_fill set here) has it turned around.

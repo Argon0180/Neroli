@@ -42,6 +42,10 @@ struct ScreenInfo {
     id<MTLTexture> depth = nil;
     Common::Rectangle<f32> depth_texcoords{0.f, 0.f, 1.f, 1.f};
     bool depth_reversed = false;
+    /// The game's motion vectors of the screen's picture (RG16Float, from the pixel to where it
+    /// was in the frame before, in normalized device coordinates of the buffer it was drawn in),
+    /// laid out like `depth` (`depth_texcoords`); nil when not known.
+    id<MTLTexture> motion = nil;
 };
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
@@ -195,6 +199,8 @@ private:
         bool flip = false;
         bool reversed = false;
         u32 draws = 0;
+        id<MTLTexture> motion = nil; ///< Copy of the motion vectors, when the game's are on
+        bool has_motion = false;
     };
     std::array<DepthSnapshot, 4> depth_snapshots{};
     u32 depth_snapshot_next = 0;
@@ -213,6 +219,23 @@ private:
     void NoteOverlayDraw(id<MTLTexture> color, const u8* data, std::size_t bytes, bool hardware);
     u64 overlay_hash = 0;
     u64 overlay_hash_before = 0;
+
+    // The game's motion vectors (QualityOptions::game_motion), software vertex path.
+    /// The motion texture of a color buffer (RG16Float, its size), cleared once a frame.
+    id<MTLTexture> MotionTextureFor(id<MTLTexture> color, bool& clear);
+    struct MotionTexture {
+        id<MTLTexture> texture = nil;
+        u64 cleared_frame = ~0ULL;
+    };
+    std::unordered_map<void*, MotionTexture> motion_textures;
+    u64 motion_frame = 0;
+    /// The clip positions of each software vertex draw of this frame and of the frame before, by
+    /// a key of where its vertices come from (and how many such draws came before in the frame).
+    std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
+    std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
+    std::unordered_map<u64, u32> motion_draw_counts;
+    u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
+    u32 motion_unmatched = 0; ///< and that did not
     std::array<id<MTLTexture>, 4> scene_targets{};
 
     /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
@@ -226,6 +249,8 @@ private:
         std::vector<std::pair<u64, u32>> top;
     } cost_probe;
     void SnapshotDepth(const Pica::DisplayTransferConfig& config);
+    /// Whether depth or motion vectors are saved at the display transfers.
+    bool SnapshotsWanted() const;
     /// Draws a depth buffer into an R32Float texture of any size (the whole of it).
     bool EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target);
     id<MTLRenderPipelineState> depth_copy_pipeline = nil;

@@ -745,6 +745,8 @@ const char* ThermalStateName() {
     quality.frame_generation_metalfx = configuration.frameGenerationMetalFX;
     quality.frame_generation_flow = configuration.frameGenerationFlow;
     quality.frame_generation_depth = configuration.frameGenerationDepth;
+    quality.game_motion = configuration.gameMotion;
+    quality.motion_view = configuration.gameMotion && configuration.showGameMotion;
     quality.shader_wait_us = static_cast<u32>(std::clamp<NSInteger>(configuration.shaderWaitMs, 0, 16)) * 1000;
     quality.max_anisotropy = static_cast<int>(configuration.anisotropy);
     Metal::SetQualityOptions(quality);

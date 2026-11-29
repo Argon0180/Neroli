@@ -227,6 +227,11 @@ struct QualityOptions {
     /// MetalFX interpolation gets the game's depth buffer for the top screen (saved when the game
     /// copies its picture out) instead of a texture of one value.
     bool frame_generation_depth = false;
+    /// The game's motion vectors: the 3D scene's passes get a motion attachment that the software
+    /// vertex path (Hardware Shaders off) writes from the positions of the frame before.
+    bool game_motion = false;
+    /// Diagnostic: the game's motion vectors drawn over the top screen as colors.
+    bool motion_view = false;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.

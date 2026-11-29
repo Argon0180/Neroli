@@ -89,6 +89,10 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL frameGenerationFlow;
 /// With MetalFX interpolation: the game's depth buffer of the top screen as its depth input.
 @property(nonatomic) BOOL frameGenerationDepth;
+/// The game's own motion vectors (software vertex path), see QualityOptions::game_motion.
+@property(nonatomic) BOOL gameMotion;
+/// Diagnostic: the game's motion vectors drawn over the top screen.
+@property(nonatomic) BOOL showGameMotion;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).
 @property(nonatomic) NSInteger displayRefreshRate;
 /// Milliseconds a draw waits for its shader to build before it is skipped (0 never waits).

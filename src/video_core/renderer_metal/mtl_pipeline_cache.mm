@@ -182,6 +182,25 @@ PipelineCache::PipelineCache(const Instance& instance_, MTLVertexDescriptor* ver
     CompileShader(*trivial_vertex_shader);
     ASSERT_MSG(!trivial_vertex_shader->failed, "Failed to compile the Metal vertex shader");
 
+    // The software vertex path with the game's motion vectors: the positions of the frame before
+    // come from a buffer of their own, one float4 per vertex.
+    trivial_motion_vertex_shader = MakeShader(
+        1, true,
+        MSL::GenerateTrivialVertexShader(GetProfile().has_clip_planes,
+                                         GetQualityOptions().half_interpolants, true));
+    CompileShader(*trivial_motion_vertex_shader);
+    if (trivial_motion_vertex_shader->failed) {
+        LOG_WARNING(Render, "The vertex shader for the game's motion vectors failed to compile");
+    }
+    vertex_shaders.try_emplace(1, trivial_motion_vertex_shader);
+    motion_vertex_descriptor = [vertex_descriptor copy];
+    motion_vertex_descriptor.attributes[8].format = MTLVertexFormatFloat4;
+    motion_vertex_descriptor.attributes[8].offset = 0;
+    motion_vertex_descriptor.attributes[8].bufferIndex = MSL::VS_BUFFER_VERTEX_PREVIOUS;
+    motion_vertex_descriptor.layouts[MSL::VS_BUFFER_VERTEX_PREVIOUS].stride = 16;
+    motion_vertex_descriptor.layouts[MSL::VS_BUFFER_VERTEX_PREVIOUS].stepFunction =
+        MTLVertexStepFunctionPerVertex;
+
     // Leave a core for the emulated CPU and one for the GPU thread.
     const u32 cores = std::max(std::thread::hardware_concurrency(), 2u);
     const std::size_t num_workers = std::clamp<u32>(cores - 2, 1, 4);
@@ -461,9 +480,13 @@ u8 PipelineCache::ConservativeWDepth(const Pica::RegsInternal& regs,
 PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
                                                              const Pica::Shader::UserConfig& user,
                                                              bool has_color_attachment,
-                                                             bool has_depth_attachment) {
+                                                             bool has_depth_attachment,
+                                                             u8 motion_output) {
     const Pica::Shader::FSConfig fs_config{regs};
     MSL::MetalFSConfig metal_config{};
+    // The game's motion vectors only go with a color attachment (and not into shadow maps).
+    metal_config.motion_output =
+        has_color_attachment && !regs.framebuffer.IsShadowRendering() ? motion_output : 0;
     metal_config.has_color_attachment = has_color_attachment;
     metal_config.has_depth_attachment = has_depth_attachment;
     metal_config.fast_lighting = GetQualityOptions().fast_lighting && fs_config.lighting.enable;
@@ -547,6 +570,9 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
         if (metal_config.skip_transparent) {
             hash = Common::HashCombine(hash, 0x7A2E'0000'0000'0012ULL);
         }
+    }
+    if (metal_config.motion_output != 0) {
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0015ULL + metal_config.motion_output);
     }
     // An explicit level in the shader turns off anisotropic filtering, see hardware_lod.
     metal_config.hardware_lod = GetQualityOptions().max_anisotropy > 1;
@@ -643,6 +669,8 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             desc.vertexFunction = pipeline.vertex->function;
             if (key.vs_hash == 0) {
                 desc.vertexDescriptor = vertex_descriptor;
+            } else if (key.vs_hash == 1) {
+                desc.vertexDescriptor = motion_vertex_descriptor;
             }
             // Hardware vertex shaders fetch their inputs themselves.
             desc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
@@ -660,6 +688,12 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             color.destinationAlphaBlendFactor = static_cast<MTLBlendFactor>(key.dst_alpha);
             desc.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
             desc.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.stencil_format);
+            if (key.motion != 0) {
+                MTLRenderPipelineColorAttachmentDescriptor* motion = desc.colorAttachments[1];
+                motion.pixelFormat = MTLPixelFormatRG16Float;
+                motion.writeMask = key.motion == 1 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+                motion.blendingEnabled = NO;
+            }
 
             Common::FrameCost::Scope frame_cost{Common::FrameCost::Kind::ShaderBuild};
             id<MTLDevice> device = instance.GetDevice();

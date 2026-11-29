@@ -51,6 +51,7 @@ struct GameOverrides: Codable, Equatable {
     var frameGenerationMetalFX: Bool?
     var frameGenerationFlow: Bool?
     var frameGenerationDepth: Bool?
+    var gameMotion: Bool?
     var syncSpeedToDisplay: Bool?
     var pacingBufferMs: Int?
     var displaySync: Bool?
@@ -148,6 +149,7 @@ struct GameOverrides: Codable, Equatable {
         if let frameGenerationMetalFX { config.frameGenerationMetalFX = frameGenerationMetalFX }
         if let frameGenerationFlow { config.frameGenerationFlow = frameGenerationFlow }
         if let frameGenerationDepth { config.frameGenerationDepth = frameGenerationDepth }
+        if let gameMotion { config.gameMotion = gameMotion }
         if let syncSpeedToDisplay { config.syncSpeedToDisplay = syncSpeedToDisplay }
         if let pacingBufferMs { config.pacingBufferMs = pacingBufferMs }
         if let displaySync { config.displaySync = displaySync }

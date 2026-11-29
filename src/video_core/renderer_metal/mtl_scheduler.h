@@ -152,6 +152,11 @@ struct RenderTarget {
     u32 samples = 1;
     /// A stencil view of `depth`, to refresh its multisampled copy (MSAA only).
     id<MTLTexture> stencil_view = nil;
+    /// The game's motion vectors as a second color attachment (RG16Float, the size of `color`),
+    /// see QualityOptions::game_motion; `motion_clear` clears it at the start of the pass. Not part
+    /// of the comparison: whether a pass really has it is the scheduler's call (PassHasMotion).
+    id<MTLTexture> motion = nil;
+    bool motion_clear = false;
 
     bool operator==(const RenderTarget& other) const noexcept {
         return color == other.color && color_level == other.color_level &&
@@ -250,6 +255,11 @@ public:
     bool IsRenderingTo(const RenderTarget& target) const {
         return render_encoder != nil && has_render_target && current_target == target;
     }
+
+    /// Whether the pass the target is drawn in (the current one, or the one BeginRendering would
+    /// begin) has the motion attachment: the target asks for it, and the pass does not start with
+    /// partial clears (drawn with pipelines that have one color attachment).
+    bool PassHasMotion(const RenderTarget& target) const;
 
     /// Incremented every time a new render encoder begins. Used to rebind encoder state.
     u64 EncoderGeneration() const {

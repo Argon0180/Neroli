@@ -715,6 +715,8 @@ private:
     bool fx_misfit_valid = false;
     /// Draws the real frame over the made one where no motion explains the change.
     id<MTLRenderPipelineState> made_fallback_pipeline = nil;
+    /// Diagnostic: the game's motion vectors over a screen (QualityOptions::motion_view).
+    id<MTLRenderPipelineState> motion_view_pipeline = nil;
     bool fx_flow_failed{false};
     u32 fx_flow_frames{};
     /// The interpolation runs on a queue of its own, after the real picture (an event), so the
@@ -741,6 +743,9 @@ private:
     void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
                              id<MTLTexture> previous, bool zero);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
+    void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
+                        float x, float y, float w, float h,
+                        Layout::DisplayOrientation orientation);
     bool EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> color, id<MTLTexture> previous,
                        id<MTLTexture> output, double delta_time);
     /// Display-driven pacing: a CAMetalDisplayLink on a thread of its own shows the frames.
@@ -830,6 +835,10 @@ void RendererMetal::CompilePresentPipelines() {
             LOG_WARNING(Render, "Frame generation: no fallback pipeline ({})",
                         fallback_error ? fallback_error.localizedDescription.UTF8String
                                        : "no shader");
+        }
+        desc.fragmentFunction = [library newFunctionWithName:@"motion_view_fs"];
+        if (desc.fragmentFunction != nil) {
+            motion_view_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
         }
     }
     {
@@ -1017,6 +1026,7 @@ void RendererMetal::DrawSingleScreen(id<MTLRenderCommandEncoder> encoder, u32 sc
             const UpscaleJob& job = upscale_jobs[upscale_cursor++];
             if (job.ready) {
                 DrawUpscaled(encoder, job, x, y, w, h);
+                DrawMotionView(encoder, screen_info, x, y, w, h, orientation);
                 return;
             }
         }
@@ -1046,6 +1056,34 @@ void RendererMetal::DrawSingleScreen(id<MTLRenderCommandEncoder> encoder, u32 sc
         .pad1 = 0,
     };
     DrawQuad(encoder, vertices, screen_info.texture, uniforms);
+    DrawMotionView(encoder, screen_info, x, y, w, h, orientation);
+}
+
+void RendererMetal::DrawMotionView(id<MTLRenderCommandEncoder> encoder,
+                                   const ScreenInfo& screen_info, float x, float y, float w,
+                                   float h, Layout::DisplayOrientation orientation) {
+    if (!GetQualityOptions().motion_view || screen_info.motion == nil ||
+        motion_view_pipeline == nil) {
+        return;
+    }
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!MakeScreenVertices(vertices, screen_info.depth_texcoords, x, y, w, h, orientation)) {
+        return;
+    }
+    const PresentUniforms uniforms = {
+        .o_resolution = o_resolution,
+    };
+    [encoder setRenderPipelineState:motion_view_pipeline];
+    [encoder setVertexBytes:vertices.data()
+                     length:sizeof(ScreenRectVertex) * vertices.size()
+                    atIndex:0];
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentTexture:screen_info.motion atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    // The other screens use the screen pipeline again (DrawQuad does not set one).
+    [encoder setRenderPipelineState:custom_post_pipeline != nil ? custom_post_pipeline
+                                                                : present_pipeline];
 }
 
 void RendererMetal::DrawSingleScreenStereo(id<MTLRenderCommandEncoder> encoder, u32 screen_id_l,

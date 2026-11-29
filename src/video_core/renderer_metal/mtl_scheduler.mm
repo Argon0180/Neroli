@@ -1006,10 +1006,37 @@ id<MTLBlitCommandEncoder> Scheduler::BlitEncoder() {
     return blit_encoder;
 }
 
+bool Scheduler::PassHasMotion(const RenderTarget& target) const {
+    if (IsRenderingTo(target) && pending_clears.empty()) {
+        return current_target.motion != nil;
+    }
+    if (target.motion == nil || target.samples > 1) {
+        return false;
+    }
+    for (const PendingClear& clear : pending_clears) {
+        if (!clear.partial) {
+            continue;
+        }
+        const bool color_match = !clear.is_depth && target.color != nil &&
+                                 clear.texture == target.color &&
+                                 clear.level == target.color_level &&
+                                 clear.slice == target.color_slice;
+        const bool depth_match = clear.is_depth && target.depth != nil &&
+                                 clear.texture == target.depth &&
+                                 clear.level == target.depth_level;
+        if (color_match || depth_match) {
+            return false;
+        }
+    }
+    return true;
+}
+
 id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target) {
     if (IsRenderingTo(target) && pending_clears.empty()) {
         return render_encoder;
     }
+    // Whether this pass has the motion attachment, decided before the clears are taken.
+    const bool with_motion = PassHasMotion(target);
     end_reason = "another target";
     EndEncoding();
     end_reason = nullptr;
@@ -1086,6 +1113,13 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
     }
 
     MTLRenderPassDescriptor* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (with_motion) {
+        MTLRenderPassColorAttachmentDescriptor* motion = descriptor.colorAttachments[1];
+        motion.texture = target.motion;
+        motion.loadAction = target.motion_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        motion.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        motion.storeAction = MTLStoreActionStore;
+    }
     if (target.color != nil) {
         MTLRenderPassColorAttachmentDescriptor* color = descriptor.colorAttachments[0];
         color.texture = target.color;
@@ -1174,6 +1208,9 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
                       std::max(target.width, 1u), std::max(target.height, 1u));
     }
     current_target = target;
+    if (!with_motion) {
+        current_target.motion = nil;
+    }
     has_render_target = true;
     encoder_generation++;
     return render_encoder;

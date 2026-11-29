@@ -504,11 +504,29 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                       test && (func == CompareFunc::LessThan ||
                                func == CompareFunc::LessThanOrEqual));
     }
-    const auto fragment =
-        pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth);
+    // The game's motion vectors: the 3D scene's passes (color and depth, without MSAA) get a
+    // motion attachment. Software vertex draws write their motion (the vertex shader takes the
+    // positions of the frame before), the others zero.
+    id<MTLTexture> motion_texture = nil;
+    bool motion_clear = false;
+    bool motion_pass = false;
+    if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
+        !pipeline_cache.TrivialVertexShader(true)->failed) {
+        RenderTarget probe = framebuffer->Target();
+        if (probe.samples <= 1 && probe.color != nil) {
+            motion_texture = MotionTextureFor(probe.color, motion_clear);
+            probe.motion = motion_texture;
+            probe.motion_clear = motion_clear;
+            motion_pass = motion_texture != nil && scheduler.PassHasMotion(probe);
+        }
+    }
+    const u8 motion_output = motion_pass ? (hw_draw != nullptr ? 2 : 1) : 0;
+    const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
+                                                           motion_output);
     const bool vertex_depth = pipeline_cache.UsesVertexDepth(regs, has_depth);
     const bool conservative_depth = pipeline_cache.ConservativeWDepth(regs, has_depth) != 0;
-    const auto& vertex = hw_draw ? hw_draw->vertex : pipeline_cache.TrivialVertexShader();
+    const auto& vertex =
+        hw_draw ? hw_draw->vertex : pipeline_cache.TrivialVertexShader(motion_output == 1);
 
     // Sync the LUTs within the texture buffers
     SyncAndUploadLUTs();
@@ -521,6 +539,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // active pass instead, with color writes off. Not for textured draws: a texture could be
     // the color buffer of the pass, which the feedback handling above did not see.
     RenderTarget target = framebuffer->Target();
+    if (motion_texture != nil) {
+        target.motion = motion_texture;
+        target.motion_clear = motion_clear;
+    }
     bool in_color_pass = false;
     const auto& tex_config = regs.texturing.main_config;
     const bool textured = tex_config.texture0_enable || tex_config.texture1_enable ||
@@ -544,6 +566,13 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         key.blend_enable = 0;
     }
     key.samples = target.samples > 1 ? static_cast<u8>(target.samples) : 0;
+    // The pipeline declares the pass's motion attachment, written only by the shaders that have
+    // the output (and the pass decides the same way the shader was chosen).
+    if (scheduler.PassHasMotion(target)) {
+        key.motion = motion_output != 0 && !in_color_pass ? 1 : 2;
+    } else {
+        key.motion = 0;
+    }
     key.vs_hash = PipelineCache::HashOf(vertex);
 
     // A draw that writes no color (stencil shadow volumes, depth pre-passes) needs its fragment
@@ -602,6 +631,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         key.fs_hash = 0;
         key.blend_enable = 0;
         fragment_used = nullptr;
+        if (key.motion == 1) {
+            key.motion = 2; // Nothing writes the motion attachment without a fragment function
+        }
     }
     // With async shader compilation a draw whose pipeline is still being built is skipped, but
     // small draws (fullscreen passes, UI quads) wait: skipping them is much more visible.
@@ -644,6 +676,35 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         vertex_buffer.Commit(vertex_size);
         vertex_offset = offset;
     }
+    // The positions these vertices had in the frame before: the same draw (where its vertices
+    // come from, and how many such draws came before it in the frame) with as many vertices.
+    // Without one the vertices did not move.
+    u32 previous_offset = 0;
+    // The motion vertex shader reads them, whatever the pass then does with its output.
+    const bool uses_previous = hw_draw == nullptr && motion_output == 1;
+    if (uses_previous) {
+        const auto& attributes = regs.pipeline.vertex_attributes;
+        u64 draw_key = Common::HashCombine(
+            static_cast<u64>(attributes.GetPhysicalBaseAddress()),
+            static_cast<u64>(regs.pipeline.index_array.offset.Value()),
+            static_cast<u64>(regs.pipeline.num_vertices),
+            static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(vertex_count));
+        draw_key = Common::HashCombine(draw_key, motion_draw_counts[draw_key]++);
+        std::vector<Common::Vec4f>& now = motion_now[draw_key];
+        now.resize(vertex_count);
+        for (u32 i = 0; i < vertex_count; ++i) {
+            now[i] = vertex_batch[i].position;
+        }
+        const auto before = motion_before.find(draw_key);
+        const bool matched = before != motion_before.end() && before->second.size() == vertex_count;
+        (matched ? motion_matched : motion_unmatched)++;
+        const std::vector<Common::Vec4f>& source = matched ? before->second : now;
+        const u32 size = vertex_count * static_cast<u32>(sizeof(Common::Vec4f));
+        const auto [previous_data, offset, _] = vertex_buffer.Map(size, 16);
+        std::memcpy(previous_data, source.data(), size);
+        vertex_buffer.Commit(size);
+        previous_offset = offset;
+    }
 
     // Clamp the scissor to the render area.
     u32 scissor_x = std::min(draw_rect.left, target.width);
@@ -671,7 +732,27 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         return true;
     }
 
+    // The pass only gets the motion attachment when the pipeline was made with it.
+    if (key.motion == 0) {
+        target.motion = nil;
+    }
     id<MTLRenderCommandEncoder> encoder = scheduler.BeginRendering(target);
+    {
+        // The pass and the pipeline must agree on the attachments. They are decided the same way,
+        // but uploading the vertices can submit the command buffer and end the pass, and the one
+        // begun again may decide otherwise (partial clears at its start): that draw is left out.
+        const RenderTarget* active = scheduler.ActiveTarget();
+        const bool pass_motion = active != nullptr && active->motion != nil;
+        if (pass_motion != (key.motion != 0)) {
+            Stats().skipped.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+    }
+    if (motion_clear && motion_texture != nil && scheduler.ActiveTarget() != nullptr &&
+        scheduler.ActiveTarget()->motion == motion_texture) {
+        motion_textures[(__bridge void*)framebuffer->Attachment(SurfaceType::Color)]
+            .cleared_frame = motion_frame;
+    }
     if (scheduler.EncoderGeneration() != bound_generation) {
         bound_generation = scheduler.EncoderGeneration();
         encoder_cache = {};
@@ -828,6 +909,11 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
     } else {
         [encoder setVertexBufferOffset:vertex_offset atIndex:MSL::VS_BUFFER_VERTEX_BASE];
+        if (uses_previous) {
+            [encoder setVertexBuffer:vertex_buffer.Handle()
+                              offset:previous_offset
+                             atIndex:MSL::VS_BUFFER_VERTEX_PREVIOUS];
+        }
     }
     if (hw_draw) {
         NoteHardwareDraw(hw_draw->direct ? 0 : (regs.lighting.disable.Value() == 0 ? 1 : 2),
@@ -1191,7 +1277,42 @@ void RasterizerMetal::NoteOverlayDraw(id<MTLTexture> color, const u8* data, std:
     overlay_hash = Common::HashCombine(overlay_hash, hash);
 }
 
+id<MTLTexture> RasterizerMetal::MotionTextureFor(id<MTLTexture> color, bool& clear) {
+    MotionTexture& entry = motion_textures[(__bridge void*)color];
+    if (entry.texture == nil || entry.texture.width != color.width ||
+        entry.texture.height != color.height) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                               width:color.width
+                                                              height:color.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        entry.texture = [color.device newTextureWithDescriptor:desc];
+        entry.cleared_frame = ~0ULL;
+    }
+    clear = entry.cleared_frame != motion_frame;
+    return entry.texture;
+}
+
 bool RasterizerMetal::EndOverlayFrame() {
+    // The game's motion vectors: this frame's positions are the next one's frame before.
+    if (GetQualityOptions().game_motion) {
+        std::swap(motion_before, motion_now);
+        motion_now.clear();
+        motion_draw_counts.clear();
+        motion_frame++;
+        if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
+            LOG_INFO(Render,
+                     "Game motion vectors: {} of {} software vertex draws found their positions "
+                     "of the frame before",
+                     motion_matched, motion_matched + motion_unmatched);
+            motion_matched = motion_unmatched = 0;
+        }
+        if (motion_textures.size() > 32) {
+            motion_textures.clear(); // Old color buffers; the ones in use are made again
+        }
+    }
     const bool changed = overlay_hash != overlay_hash_before;
     overlay_hash_before = overlay_hash;
     overlay_hash = 0;
@@ -1270,7 +1391,7 @@ bool RasterizerMetal::CostProbeSkips(u64 fragment_hash, bool alpha_test, bool bl
 
 void RasterizerMetal::NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater,
                                     bool less) {
-    if (!GetQualityOptions().frame_generation_depth || !FrameGenerationDepthInUse()) {
+    if (!SnapshotsWanted()) {
         return;
     }
     DepthCandidate* slot = nullptr;
@@ -1306,6 +1427,11 @@ bool SameAspect(u64 width_a, u64 height_a, u64 width_b, u64 height_b) {
     return (a > b ? a - b : b - a) * 100 <= std::max(a, b);
 }
 } // Anonymous namespace
+
+bool RasterizerMetal::SnapshotsWanted() const {
+    return (GetQualityOptions().frame_generation_depth && FrameGenerationDepthInUse()) ||
+           GetQualityOptions().game_motion;
+}
 
 bool RasterizerMetal::EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target) {
     if (depth_copy_pipeline == nil) {
@@ -1367,7 +1493,7 @@ fragment float depth_copy_fs(DepthCopyOut in [[stage_in]], depth2d<float> depth 
 }
 
 void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
-    if (!GetQualityOptions().frame_generation_depth || !FrameGenerationDepthInUse()) {
+    if (!SnapshotsWanted()) {
         return;
     }
     // The picture copied out is the one most draws went into since the last transfer, with the
@@ -1486,6 +1612,35 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->reversed = copy.reversed;
                 slot->draws = copy.draws;
             }
+            // The motion vectors of the same picture, copied as they are.
+            id<MTLTexture> motion_source = nil;
+            if (best != nullptr) {
+                const auto it = motion_textures.find((__bridge void*)best->color);
+                if (it != motion_textures.end() && it->second.cleared_frame == motion_frame) {
+                    motion_source = it->second.texture;
+                }
+            } else if (again->has_motion) {
+                motion_source = again->motion;
+            }
+            slot->has_motion = false;
+            if (motion_source != nil && GetQualityOptions().game_motion) {
+                if (slot->motion == nil || slot->motion.width != motion_source.width ||
+                    slot->motion.height != motion_source.height) {
+                    MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRG16Float
+                                                     width:motion_source.width
+                                                    height:motion_source.height
+                                                 mipmapped:NO];
+                    desc.usage = MTLTextureUsageShaderRead;
+                    desc.storageMode = MTLStorageModePrivate;
+                    slot->motion = [motion_source.device newTextureWithDescriptor:desc];
+                }
+                if (slot->motion != nil) {
+                    [scheduler.BlitEncoder() copyFromTexture:motion_source
+                                                   toTexture:slot->motion];
+                    slot->has_motion = true;
+                }
+            }
             slot->output = output;
             slot->input = input;
         } else {
@@ -1505,7 +1660,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
 void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer_addr,
                                       bool covers_surface) {
     screen_info.depth = nil;
-    if (!GetQualityOptions().frame_generation_depth || !FrameGenerationDepthInUse()) {
+    screen_info.motion = nil;
+    if (!SnapshotsWanted()) {
         return;
     }
     id<MTLTexture> shown = screen_info.texture;
@@ -1523,6 +1679,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
         if (snapshot.output == framebuffer_addr && snapshot.texture != nil && covers_surface &&
             SameAspect(snapshot.out_width, snapshot.out_height, shown.width, shown.height)) {
             depth = snapshot.texture;
+            screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
             flip = snapshot.flip;
             part_x = snapshot.part_x;
             part_y = snapshot.part_y;
