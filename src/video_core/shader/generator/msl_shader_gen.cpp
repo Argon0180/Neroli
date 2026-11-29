@@ -153,9 +153,10 @@ struct VSOutput {
     float3 view [[user(view)]];
     float w_depth [[user(w_depth)]]; // Exact W-buffer depth of the vertex, for the conservative depth
 #ifdef MOTION_OUTPUT
-    // Where the vertex is and was in the frame before (clip space), for the motion vectors.
-    float4 motion_now [[user(motion_now)]];
-    float4 motion_before [[user(motion_before)]];
+    // Where the vertex was in the frame before, in pixels of the render target times its w (so
+    // the interpolation is perspective-correct), and that w. The fragment shader takes its own
+    // pixel position from [[position]].
+    float3 motion_before [[user(motion_before)]];
 #endif
 #ifdef USE_CLIP_PLANES
     float clip_distance [[clip_distance]] [3];
@@ -174,8 +175,7 @@ struct FSInput {
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
 #ifdef MOTION_INPUT
-    float4 motion_now [[user(motion_now)]];
-    float4 motion_before [[user(motion_before)]];
+    float3 motion_before [[user(motion_before)]];
 #endif
 };
 )";
@@ -484,16 +484,6 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Before any branch: it takes derivatives.
             out += "    const float4 normquat = FixQuaternion(in.normquat, in.barycentric);\n";
         }
-        if (metal.motion_output == 1) {
-            // How far one pixel of the render target is in normalized device coordinates (the
-            // viewport), measured here so the motion is stored in pixels of the render target.
-            // Before any branch: it takes derivatives.
-            out += "    const float2 motion_now_ndc = in.motion_now.xy / in.motion_now.w;\n"
-                   "    float2 motion_per_pixel = float2(dfdx(motion_now_ndc.x), "
-                   "dfdy(motion_now_ndc.y));\n"
-                   "    motion_per_pixel = select(motion_per_pixel, float2(1.0f), "
-                   "abs(motion_per_pixel) < float2(1e-7f));\n";
-        }
         out += "    FSMain m(";
         for (std::size_t i = 0; i < ctor_members.size(); i++) {
             const auto& name = ctor_members[i].second;
@@ -517,8 +507,9 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // coordinates (the positions are interpolated with perspective correction).
             // In pixels of the render target (x to the right, y down its rows), from this pixel to
             // where it was in the frame before.
-            out += "    result.motion = (in.motion_before.xy / in.motion_before.w - "
-                   "motion_now_ndc) / motion_per_pixel;\n";
+            // A vertex behind the camera in the frame before has no position on the screen there.
+            out += "    result.motion = in.motion_before.z > 1e-6f ? in.motion_before.xy / "
+                   "in.motion_before.z - in.position.xy : float2(0.0f);\n";
         } else if (metal.motion_output == 2) {
             out += "    result.motion = float2(0.0f);\n";
         }
@@ -2234,7 +2225,11 @@ struct VSInput {
 
     out += fmt::format(R"(
 vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})]],
-                    constant VSDepth& vs_depth [[buffer({})]]) {{
+                    constant VSDepth& vs_depth [[buffer({})]]
+#ifdef MOTION_OUTPUT
+                    , constant float4& motion_viewport [[buffer({})]]
+#endif
+                    ) {{
     VSOutput out;
     out.primary_color = interp_color_t(in.color);
     out.texcoord0 = in.texcoord0;
@@ -2277,8 +2272,11 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     float4 prev_clip = float4(prev_pos.x, prev_pos.y, -prev_pos.z, prev_pos.w);
 #endif
     prev_clip.y = -prev_clip.y;
-    out.motion_now = clip_pos;
-    out.motion_before = prev_clip;
+    // To pixels of the render target as the viewport maps it (x right, y down its rows), kept
+    // multiplied by w: motion_viewport holds half the size and the center of the viewport.
+    out.motion_before = float3(prev_clip.x * motion_viewport.x + prev_clip.w * motion_viewport.z,
+                               prev_clip.w * motion_viewport.w - prev_clip.y * motion_viewport.y,
+                               prev_clip.w);
 #endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
@@ -2288,7 +2286,8 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     return out;
 }}
 )",
-                       VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_DEPTH);
+                       VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_DEPTH,
+                       +VS_BUFFER_MOTION_VIEWPORT);
     return out;
 }
 

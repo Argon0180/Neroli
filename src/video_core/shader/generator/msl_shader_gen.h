@@ -34,6 +34,9 @@ enum VSBuffer : u32 {
     VS_BUFFER_VERTEX_LAYOUT = 2, ///< VSVertexLayout (hardware vertex shaders)
     VS_BUFFER_VERTEX_DATA = 3,   ///< Raw PICA vertex and index data (hardware vertex shaders)
     VS_BUFFER_DEPTH = 4,         ///< VSDepthData
+    /// float4: half the viewport's width and height and its center, in pixels of the render
+    /// target (the motion vertex shader of the game's motion vectors).
+    VS_BUFFER_MOTION_VIEWPORT = 5,
     /// Vertex buffers are placed after the uniform buffers in the argument table.
     VS_BUFFER_VERTEX_BASE = 16,
     /// The clip positions the vertices of a software vertex draw had in the frame before

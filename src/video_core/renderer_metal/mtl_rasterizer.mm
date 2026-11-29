@@ -509,7 +509,24 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     if (GetQualityOptions().game_motion && has_color && has_depth && !shadow_rendering &&
         pipeline_cache.MotionVertexShaderReady()) {
         RenderTarget probe = framebuffer->Target();
-        if (probe.samples <= 1 && probe.color != nil) {
+        // With hardware vertex shaders the scene's draws have no motion (their vertices are
+        // only known on the GPU): zero motion over the screen would tell the interpolation that
+        // nothing moved, and leave out the optical flow. A frame with such draws has no game
+        // motion, and the next frames none of the attachment's work either.
+        bool hardware_scene = false;
+        if (probe.color != nil) {
+            MotionTexture& entry = motion_textures[(__bridge void*)probe.color];
+            if (entry.decided_frame != motion_frame) {
+                entry.decided_frame = motion_frame;
+                entry.no_motion = entry.hardware_seen && entry.hardware_frame + 1 == motion_frame;
+            }
+            if (hw_draw != nullptr && write_depth_fb) {
+                entry.hardware_seen = true;
+                entry.hardware_frame = motion_frame;
+            }
+            hardware_scene = entry.no_motion;
+        }
+        if (probe.samples <= 1 && probe.color != nil && !hardware_scene) {
             motion_texture = MotionTextureFor(probe.color, motion_clear);
             probe.motion = motion_texture;
             probe.motion_clear = motion_clear;
@@ -934,6 +951,17 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             [encoder setVertexBuffer:vertex_buffer.Handle()
                               offset:previous_offset
                              atIndex:MSL::VS_BUFFER_VERTEX_PREVIOUS];
+            // Half the viewport's size and its center: the motion vertex shader turns the
+            // positions of the frame before into pixels of the render target with it, and the
+            // fragment shader takes the difference to its own pixel position.
+            const std::array<f32, 4> motion_viewport{
+                static_cast<f32>(mtl_viewport.width * 0.5),
+                static_cast<f32>(mtl_viewport.height * 0.5),
+                static_cast<f32>(mtl_viewport.originX + mtl_viewport.width * 0.5),
+                static_cast<f32>(mtl_viewport.originY + mtl_viewport.height * 0.5)};
+            [encoder setVertexBytes:motion_viewport.data()
+                             length:sizeof(motion_viewport)
+                            atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
         }
     }
     if (hw_draw) {
@@ -1662,7 +1690,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
             id<MTLTexture> motion_source = nil;
             if (best != nullptr) {
                 const auto it = motion_textures.find((__bridge void*)best->color);
-                if (it != motion_textures.end() && it->second.cleared_frame == motion_frame) {
+                if (it != motion_textures.end() && it->second.cleared_frame == motion_frame &&
+                    !(it->second.hardware_seen && it->second.hardware_frame == motion_frame)) {
                     motion_source = it->second.texture;
                 }
             } else if (again->has_motion) {

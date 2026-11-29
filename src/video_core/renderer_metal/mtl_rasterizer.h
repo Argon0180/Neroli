@@ -234,6 +234,14 @@ private:
     struct MotionTexture {
         id<MTLTexture> texture = nil;
         u64 cleared_frame = ~0ULL;
+        /// The last frame with a hardware vertex shader draw of the 3D scene into this color
+        /// buffer (those draws have no motion of their own, only zero), if any.
+        bool hardware_seen = false;
+        u64 hardware_frame = 0;
+        /// Whether this frame's draws into it get no motion, decided at its first draw of the
+        /// frame (so a pass does not change its mind halfway).
+        u64 decided_frame = ~0ULL;
+        bool no_motion = false;
     };
     std::unordered_map<void*, MotionTexture> motion_textures;
     u64 motion_frame = 0;
