@@ -706,6 +706,7 @@ private:
     u64 taa_frame = ~0ULL;          ///< RasterizerMetal::MotionFrame of it
     u32 taa_frames = 0;             ///< Frames anti-aliased since the last log
     u32 taa_skipped = 0;            ///< and not (no depth or motion of the picture)
+    bool taa_jitter_reversed_logged = false;
     id<MTLTexture> fx_motion = nil;
     // Optical flow for the motion texture (QualityOptions::frame_generation_flow).
     id<MTLComputePipelineState> fx_flow_down = nil;
@@ -3487,8 +3488,14 @@ void RendererMetal::ApplyTemporalAA() {
     }
     SetFX(taa_scaler, @"inputContentWidth", @(color.width));
     SetFX(taa_scaler, @"inputContentHeight", @(color.height));
-    SetFX(taa_scaler, @"jitterOffsetX", @(jitter_x));
-    SetFX(taa_scaler, @"jitterOffsetY", @(jitter_y));
+    const f32 jitter_sign = options.temporal_aa_jitter_reversed ? -1.0f : 1.0f;
+    if (options.temporal_aa_jitter_reversed != taa_jitter_reversed_logged) {
+        taa_jitter_reversed_logged = options.temporal_aa_jitter_reversed;
+        LOG_INFO(Render, "Temporal anti-aliasing: MetalFX gets the jitter {}",
+                 taa_jitter_reversed_logged ? "turned around" : "as the picture moved");
+    }
+    SetFX(taa_scaler, @"jitterOffsetX", @(jitter_sign * jitter_x));
+    SetFX(taa_scaler, @"jitterOffsetY", @(jitter_sign * jitter_y));
     SetFX(taa_scaler, @"motionVectorScaleX", @(1.0f));
     SetFX(taa_scaler, @"motionVectorScaleY", @(1.0f));
     if ([taa_scaler respondsToSelector:NSSelectorFromString(@"setDepthReversed:")]) {

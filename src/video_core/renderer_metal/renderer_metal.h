@@ -239,6 +239,9 @@ struct QualityOptions {
     /// Temporal anti-aliasing of the top screen with a MetalFX temporal scaler at 1:1, from the
     /// jittered picture, the game's depth and motion (needs game_motion and temporal_jitter).
     bool temporal_aa = false;
+    /// Diagnostic: temporal anti-aliasing gives MetalFX the jitter turned around (where the
+    /// sample point moved in the picture instead of how far the picture moved).
+    bool temporal_aa_jitter_reversed = false;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.
