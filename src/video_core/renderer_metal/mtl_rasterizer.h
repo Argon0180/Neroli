@@ -256,6 +256,12 @@ public:
     }
     void ClearJitterTargets() {
         jitter_targets = {};
+        jitter_exclude = nil;
+    }
+    /// The color buffer the bottom screen's 3D is drawn in (ScreenInfo::scene_color), which gets
+    /// no jitter: temporal anti-aliasing covers only the top screen.
+    void SetJitterExclude(id<MTLTexture> color) {
+        jitter_exclude = color;
     }
 
 private:
@@ -367,6 +373,7 @@ private:
     std::array<f32, 2> temporal_jitter{};
     std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
     std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
+    id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame
     u32 jitter_index = 0;

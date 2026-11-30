@@ -658,17 +658,25 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             scene_now |= scene_targets[i] != nil && scene_targets[i] == color;
             scene_before |= scene_targets_before[i] != nil && scene_targets_before[i] == color;
         }
-        // With temporal anti-aliasing only the color buffer of the top screen's picture
-        // (SetJitterTargets): the bottom screen's 3D (a map) gets none, and would tremble.
         bool known = false;
         bool into_target = false;
         for (const auto& target : jitter_targets) {
             known |= target != nil;
             into_target |= target != nil && target == color;
         }
-        const bool eligible = known ? into_target : (scene_now || scene_before);
-        // 2D over the scene: no depth test, no depth writes, after the scene's draws.
-        jitter = eligible && !(overlay_draw && scene_now);
+        if (known) {
+            // With temporal anti-aliasing (the top screen's color buffer is known,
+            // SetJitterTarget): all of the top screen's picture, its 2D too (the scaler turns the
+            // jitter back over the whole picture, and moved 2D the other way: a trembling HUD),
+            // and the 3D of other color buffers (a game drawing its 3D in a buffer of its own and
+            // pasting it into the picture), but not the bottom screen's 3D (SetJitterExclude),
+            // nor a draw pasting a whole rendered picture (it has the jitter already).
+            const bool bottom = jitter_exclude != nil && jitter_exclude == color;
+            jitter = (into_target || ((scene_now || scene_before) && !bottom)) && !samples_scene;
+        } else {
+            // 2D over the scene: no depth test, no depth writes, after the scene's draws.
+            jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
+        }
     }
     if (has_color && !shadow_rendering) {
         // A new picture of the top screen's 3D this frame (EndOverlayFrame).

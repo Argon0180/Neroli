@@ -3358,8 +3358,11 @@ void RendererMetal::ApplyTemporalAA() {
         rasterizer.ClearJitterTargets();
         return;
     }
-    // The jitter goes only to the color buffer this picture was drawn in.
+    // The jitter goes to the color buffer this picture was drawn in, not to the bottom screen's.
     rasterizer.SetJitterTarget(screen.scene_color);
+    if (screen_infos[2].scene_color != nil && screen_infos[2].scene_color != screen.scene_color) {
+        rasterizer.SetJitterExclude(screen_infos[2].scene_color);
+    }
     id<MTLTexture> color = screen.texture;
     if (color == nil) {
         return;
