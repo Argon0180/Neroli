@@ -3315,7 +3315,7 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color) {
                     width, height);
         return false;
     }
-    const auto usage_of = [&](NSString* key) {
+    const auto usage_of = [&](NSString* key) -> MTLTextureUsage {
         @try {
             return static_cast<MTLTextureUsage>([[scaler valueForKey:key] unsignedLongValue]);
         } @catch (NSException*) {
