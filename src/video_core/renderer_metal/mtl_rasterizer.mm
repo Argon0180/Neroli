@@ -700,8 +700,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
         }
     }
-    if (jitter) {
-        // Pictures drawn with the jitter this frame (samples_jittered).
+    if ((jitter || samples_jittered) && has_color && !shadow_rendering) {
+        // Pictures with the jitter in them this frame (samples_jittered): drawn with it, or made
+        // from such a picture (a bloom: the scene shrunk and blurred, pasted back over it, which
+        // with the jitter again had it twice, a glow trembling over the whole picture).
         id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
         for (auto& target : jittered_now) {
             if (target == color) {
@@ -2224,7 +2226,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         }
     }
     // The top screen's picture copied out from its color buffer, drawn since the last copy:
-    // the picture is done (the jitter of the next one, PictureFrame).
+    // the picture is done, with the jitter it was drawn with, and the next one gets the next.
+    const std::array<f32, 2> copied_jitter = temporal_jitter;
     if (best != nullptr) {
         for (const auto& target : jitter_targets) {
             if (target != nil && target == best->color) {
@@ -2325,6 +2328,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->reversed = best->greater > best->less;
                 slot->draws = best->draws;
                 slot->scene_color = best->color;
+                slot->jitter = copied_jitter;
+                slot->picture = ++pictures_copied;
             } else {
                 const DepthSnapshot copy = *again;
                 slot->out_width = copy.out_width;
@@ -2335,6 +2340,8 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->reversed = copy.reversed;
                 slot->draws = copy.draws;
                 slot->scene_color = copy.scene_color;
+                slot->jitter = copy.jitter;
+                slot->picture = copy.picture;
             }
             // The motion vectors of the same picture, copied as they are.
             id<MTLTexture> motion_source = nil;
@@ -2407,6 +2414,8 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
     screen_info.depth = nil;
     screen_info.motion = nil;
     screen_info.scene_color = nil;
+    screen_info.jitter = {};
+    screen_info.picture = 0;
     if (!SnapshotsWanted()) {
         return;
     }
@@ -2427,6 +2436,8 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
             depth = snapshot.texture;
             screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
             screen_info.scene_color = snapshot.scene_color;
+            screen_info.jitter = snapshot.jitter;
+            screen_info.picture = snapshot.picture;
             flip = snapshot.flip;
             part_x = snapshot.part_x;
             part_y = snapshot.part_y;

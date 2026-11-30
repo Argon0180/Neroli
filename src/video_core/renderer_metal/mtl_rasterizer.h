@@ -49,6 +49,11 @@ struct ScreenInfo {
     /// The color buffer the game drew the screen's 3D picture in (with `depth`), nil when not
     /// known: temporal anti-aliasing jitters only the draws into it.
     id<MTLTexture> scene_color = nil;
+    /// The temporal jitter the picture was drawn with (pixels of `depth`'s buffer), and a number
+    /// that changes with each new picture copied out (0 when not known): a game drawing two
+    /// pictures a frame through the same buffer (the two eyes of 3D) draws each with its own.
+    std::array<f32, 2> jitter{};
+    u64 picture = 0;
 };
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
@@ -208,6 +213,8 @@ private:
         id<MTLTexture> motion = nil; ///< Copy of the motion vectors, when the game's are on
         bool has_motion = false;
         id<MTLTexture> scene_color = nil; ///< The color buffer the picture was drawn in
+        std::array<f32, 2> jitter{}; ///< The temporal jitter it was drawn with
+        u64 picture = 0;             ///< Which picture it is (a new number at each fresh copy)
     };
     std::array<DepthSnapshot, 4> depth_snapshots{};
     u32 depth_snapshot_next = 0;
@@ -266,6 +273,7 @@ public:
     /// A picture of the top screen is done: its jitter is FrameJitter, the next one gets the next
     /// of the sequence.
     void EndPicture();
+    u64 pictures_copied = 0; ///< Fresh copies at display transfers (DepthSnapshot::picture)
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
@@ -387,8 +395,8 @@ private:
     /// (jittered_now / _before), or any rendered picture.
     bool samples_jittered = false;
     bool samples_rendered = false;
-    std::array<id<MTLTexture>, 8> jittered_now{};
-    std::array<id<MTLTexture>, 8> jittered_before{};
+    std::array<id<MTLTexture>, 16> jittered_now{};
+    std::array<id<MTLTexture>, 16> jittered_before{};
     /// What went into the top screen's picture with temporal anti-aliasing, for the log: [0] its
     /// buffer, [1] the others (and the sizes of those that got the jitter).
     struct JitterStats {

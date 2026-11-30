@@ -3373,7 +3373,7 @@ void RendererMetal::ApplyTemporalAA() {
     }
     // The same picture shown again (no new frame of the top screen's 3D, maybe of the bottom
     // screen's): the output made from it.
-    const u64 frame = rasterizer.PictureFrame();
+    const u64 frame = screen.picture != 0 ? screen.picture : rasterizer.PictureFrame();
     // (A picture copied out again, to another framebuffer shown after it, is the same one: once
     // more through the scaler it showed two outputs in turn, a shimmer over the whole picture.)
     if (frame == taa_frame && taa_output != nil) {
@@ -3485,7 +3485,8 @@ void RendererMetal::ApplyTemporalAA() {
     }
     // The jitter the frame was drawn with, from pixels of its render target to pixels of the
     // picture (the same shares as the texture coordinates, a flip turns it around).
-    const auto jitter = rasterizer.FrameJitter();
+    // The jitter this picture was drawn with (kept with it when it was copied out).
+    const auto jitter = screen.picture != 0 ? screen.jitter : rasterizer.FrameJitter();
     const f32 jitter_x = jitter[0] * su == 0.0f
                              ? 0.0f
                              : jitter[0] / static_cast<f32>(screen.depth.width) / su * width;
