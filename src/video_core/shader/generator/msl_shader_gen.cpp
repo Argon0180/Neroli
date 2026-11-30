@@ -69,6 +69,7 @@ struct VSDepth {
     float offset;
     uint enabled;
     uint w_buffer; // VSDepthData::w_buffer
+    float2 jitter; // VSDepthData::jitter_x, jitter_y
 };
 
 struct VSUniforms {
@@ -2312,6 +2313,7 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
         }}
     }}
     out.position = clip_pos;
+    out.position.xy += vs_depth.jitter * clip_pos.w; // Temporal jitter, see VSDepthData
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
@@ -2332,6 +2334,10 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     out.motion_before = float3(prev_clip.x * motion_viewport.x + prev_clip.w * motion_viewport.z,
                                prev_clip.w * motion_viewport.w - prev_clip.y * motion_viewport.y,
                                prev_clip.w);
+    // The fragment's position has the temporal jitter in it: the position of the frame before
+    // gets as much, so the motion leaves it out.
+    out.motion_before.xy += float2(vs_depth.jitter.x * motion_viewport.x,
+                                   -vs_depth.jitter.y * motion_viewport.y) * prev_clip.w;
 #endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
@@ -2691,6 +2697,7 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
         }
     }
     out.position = clip_pos;
+    out.position.xy += vs_depth.jitter * clip_pos.w; // Temporal jitter, see VSDepthData
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
@@ -2712,6 +2719,9 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     out.motion_before = float3(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
                                prev_clip.w * motion.viewport.w - prev_clip.y * motion.viewport.y,
                                prev_clip.w);
+    // Without the temporal jitter of the fragment's position, see GenerateTrivialVertexShader.
+    out.motion_before.xy += float2(vs_depth.jitter.x * motion.viewport.x,
+                                   -vs_depth.jitter.y * motion.viewport.y) * prev_clip.w;
     if ((motion.flags & 4u) != 0u) {
         // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
         out.motion_before = float3(0.0f);

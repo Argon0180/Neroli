@@ -232,6 +232,10 @@ struct QualityOptions {
     bool game_motion = false;
     /// Diagnostic: the game's motion vectors drawn over the top screen as colors.
     bool motion_view = false;
+    /// Temporal jitter: the 3D picture shifts by less than a pixel each frame (another place of
+    /// a sequence of 8), as a temporal scaler needs it. The game's motion vectors leave it out.
+    /// Alone it makes the picture tremble; a test until the temporal scaler uses it.
+    bool temporal_jitter = false;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.

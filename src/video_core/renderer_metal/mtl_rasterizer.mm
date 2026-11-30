@@ -481,7 +481,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // Sync and compile the fragment shader
     const bool has_color = framebuffer->Attachment(SurfaceType::Color) != nil && !shadow_rendering;
     const bool has_depth = framebuffer->Attachment(SurfaceType::Depth) != nil && !shadow_rendering;
-    if (GetQualityOptions().frame_generation > 0 && has_color) {
+    if ((GetQualityOptions().frame_generation > 0 || GetQualityOptions().temporal_jitter) &&
+        has_color) {
         id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
         if (has_depth && write_depth_fb) {
             // The 3D scene is drawn into this color buffer.
@@ -643,6 +644,22 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // A background drawn like 2D before the scene (a sky) moves with the camera.
             motion_output = 1;
         }
+    }
+    // Temporal jitter (QualityOptions::temporal_jitter): every draw of the 3D picture, the same
+    // shift (also those without the game's motion: an equal depth test of a decal must meet its
+    // surface). Not 2D drawn over the picture (text, menus, HUDs), which would shimmer, nor shadow
+    // maps and other pictures that are not the 3D scene's color buffer of this or the last frame.
+    bool jitter = false;
+    if (GetQualityOptions().temporal_jitter && has_color && !shadow_rendering) {
+        id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
+        bool scene_now = false;    // The 3D scene was drawn into it this frame already
+        bool scene_before = false; // or in the frame before
+        for (std::size_t i = 0; i < scene_targets.size(); ++i) {
+            scene_now |= scene_targets[i] != nil && scene_targets[i] == color;
+            scene_before |= scene_targets_before[i] != nil && scene_targets_before[i] == color;
+        }
+        // 2D over the scene: no depth test, no depth writes, after the scene's draws.
+        jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
     }
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
@@ -1146,11 +1163,18 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // distances of the vertex shader keep the PICA clip volume. With the conservative W-buffer
     // depth the vertices go to their exact W-buffer depth (the fragment shader writes the depth).
     const bool depth_in_vs = vertex_depth || conservative_depth;
+    // The temporal jitter in pixels of the render target, to normalized device coordinates (as
+    // the motion vertex shader maps them back: half the viewport, y down the rows).
+    const f32 half_width = static_cast<f32>(mtl_viewport.width * 0.5);
+    const f32 half_height = static_cast<f32>(mtl_viewport.height * 0.5);
+    const bool jittered = jitter && half_width > 0.0f && half_height > 0.0f;
     const MSL::VSDepthData depth_data{
         .scale = depth_in_vs ? fs_data.depth_scale : 0.0f,
         .offset = depth_in_vs ? fs_data.depth_offset : 0.0f,
         .enabled = depth_in_vs ? 1u : 0u,
         .w_buffer = conservative_depth ? 1u : 0u,
+        .jitter_x = jittered ? temporal_jitter[0] / half_width : 0.0f,
+        .jitter_y = jittered ? -temporal_jitter[1] / half_height : 0.0f,
     };
     if (!cache.depth_valid || cache.depth.enabled != depth_data.enabled) {
         [encoder setDepthClipMode:depth_in_vs ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
@@ -1703,6 +1727,22 @@ bool RasterizerMetal::EndOverlayFrame() {
         return false;
     }
     draws_this_frame = 0;
+    // The next temporal jitter: the Halton (2, 3) sequence over 8 frames, centered on the pixel.
+    if (GetQualityOptions().temporal_jitter) {
+        const auto halton = [](u32 index, u32 base) {
+            f32 result = 0.0f;
+            f32 fraction = 1.0f / static_cast<f32>(base);
+            for (u32 i = index; i > 0; i /= base) {
+                result += static_cast<f32>(i % base) * fraction;
+                fraction /= static_cast<f32>(base);
+            }
+            return result;
+        };
+        jitter_index = jitter_index % 8 + 1;
+        temporal_jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
+    } else {
+        temporal_jitter = {0.0f, 0.0f};
+    }
     // Nothing of the 3D picture moved (FrameStill).
     frame_still = frame_still_draws > 0 && frame_moved_draws == 0;
     frame_still_draws = frame_moved_draws = 0;
@@ -1785,6 +1825,7 @@ bool RasterizerMetal::EndOverlayFrame() {
     overlay_hash_before = overlay_hash;
     overlay_hash = 0;
     target_fingerprints.clear();
+    scene_targets_before = scene_targets;
     scene_targets.fill(nil);
     overlay_draw_counts.clear();
     overlay_frame++;

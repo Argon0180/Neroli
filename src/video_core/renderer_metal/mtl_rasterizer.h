@@ -222,6 +222,10 @@ public:
     bool FrameStill() const {
         return frame_still;
     }
+    /// The temporal jitter of the frame drawn next (temporal_jitter).
+    std::array<f32, 2> TemporalJitter() const {
+        return temporal_jitter;
+    }
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
@@ -326,6 +330,11 @@ private:
     u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
     u32 motion_unmatched = 0; ///< and that did not
     std::array<id<MTLTexture>, 4> scene_targets{};
+    std::array<id<MTLTexture>, 4> scene_targets_before{}; ///< Those of the frame before
+    /// The temporal jitter of this frame's 3D picture in pixels of its render target (x right, y
+    /// down, -0.5 to 0.5; QualityOptions::temporal_jitter), and its place in the sequence.
+    std::array<f32, 2> temporal_jitter{};
+    u32 jitter_index = 0;
     /// The draw samples one of scene_targets, or another rendered picture the size of its color
     /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
     bool samples_scene = false;

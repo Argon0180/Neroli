@@ -141,6 +141,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL gpuPassTiming;
 /// Diagnostic: leaves out one group of draws after another and logs which (QualityOptions).
 @property(nonatomic) BOOL gpuCostProbe;
+/// Diagnostic: the 3D picture shifts by less than a pixel each frame, see
+/// QualityOptions::temporal_jitter.
+@property(nonatomic) BOOL temporalJitter;
 /// Writes the most used shaders of the game to Neroli/shader_dump (diagnostic).
 @property(nonatomic) BOOL dumpShaders;
 /// GPU memory compression of textures: 0 off, 1 lossless, 2 lossy (next game).

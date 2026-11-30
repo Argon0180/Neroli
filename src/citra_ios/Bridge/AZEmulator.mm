@@ -721,6 +721,7 @@ const char* ThermalStateName() {
     quality.wait_for_gpu = configuration.waitForGPU;
     quality.gpu_pass_timing = configuration.gpuPassTiming;
     quality.cost_probe = configuration.gpuCostProbe;
+    quality.temporal_jitter = configuration.temporalJitter;
     quality.dump_shaders = configuration.dumpShaders;
     quality.texture_compression = static_cast<Metal::TextureCompression>(
         std::clamp<NSInteger>(configuration.textureCompression, 0, 2));

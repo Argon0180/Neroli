@@ -349,6 +349,8 @@ final class AppSettings: ObservableObject {
     @Published var gpuPassTiming: Bool { didSet { save(gpuPassTiming, "gpuPassTiming") } }
     /// Diagnostic: leaves out one group of draws after another, see AZConfiguration.
     @Published var gpuCostProbe: Bool { didSet { save(gpuCostProbe, "gpuCostProbe") } }
+    /// Diagnostic: the 3D picture shifts by less than a pixel each frame (for a temporal scaler).
+    @Published var temporalJitter: Bool { didSet { save(temporalJitter, "temporalJitter") } }
     /// Writes the most used shaders to Neroli/shader_dump (diagnostic).
     @Published var dumpShaders: Bool { didSet { save(dumpShaders, "dumpShaders") } }
     @Published var hiddenSurfaceRemoval: Bool {
@@ -584,6 +586,7 @@ final class AppSettings: ObservableObject {
         waitForGPU = value("waitForGPU", true)
         gpuPassTiming = value("gpuPassTiming", false)
         gpuCostProbe = value("gpuCostProbe", false)
+        temporalJitter = value("temporalJitter", false)
         dumpShaders = value("dumpShaders", false)
         textureCompression = TextureCompressionOption(rawValue: value("textureCompression", 0)) ?? .off
         anisotropy = value("anisotropy", 1)
@@ -774,6 +777,7 @@ final class AppSettings: ObservableObject {
         config.waitForGPU = waitForGPU
         config.gpuPassTiming = gpuPassTiming
         config.gpuCostProbe = gpuCostProbe
+        config.temporalJitter = temporalJitter
         config.dumpShaders = dumpShaders
         config.textureCompression = textureCompression.rawValue
         config.anisotropy = anisotropy

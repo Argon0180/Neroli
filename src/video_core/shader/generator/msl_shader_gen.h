@@ -189,7 +189,14 @@ struct VSDepthData {
     /// W-buffering (MetalFSConfig::conservative_w_depth): the clip space Z is that depth times w,
     /// so the rasterized depth is the W-buffer depth at each vertex.
     u32 w_buffer;
+    /// Temporal jitter: a shift of less than a pixel of the whole 3D picture, another each frame,
+    /// in normalized device coordinates (x right, y up), added to the clip position times w. The
+    /// positions kept for the game's motion vectors stay without it, and the motion the fragment
+    /// shader writes leaves it out (the vertex shader shifts motion_before by as much).
+    float jitter_x;
+    float jitter_y;
 };
+static_assert(sizeof(VSDepthData) == 24, "VSDepthData must match VSDepth in the generated MSL");
 
 /**
  * Where the hardware vertex shader finds one PICA vertex shader input register. The vertex data is
