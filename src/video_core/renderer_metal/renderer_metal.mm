@@ -572,6 +572,9 @@ private:
     bool fx_depth_real = false;
     /// The 2D overlay of the frame being shown changed (RasterizerMetal::EndOverlayFrame).
     bool fg_overlay_changed = false;
+    /// Nothing of the 3D picture of the frame being shown moved (RasterizerMetal::FrameStill).
+    bool fg_frame_still = false;
+    u32 fg_still_skips = 0; ///< Frames with no frame made before them for it, since the last log
     u32 fg_overlay_frames = 0;
     u32 fg_overlay_skips = 0;
     /// Made frames with and without the game's depth since the last log line.
@@ -1021,6 +1024,7 @@ void RendererMetal::AcquireLayer() {
 void RendererMetal::PrepareRendertarget() {
     // Every draw of the frame was seen: did its 2D overlay (text boxes, menus) change?
     fg_overlay_changed = rasterizer.EndOverlayFrame();
+    fg_frame_still = rasterizer.FrameStill();
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
     for (u32 i = 0; i < 3; i++) {
@@ -3462,13 +3466,27 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         fg_prev = -1;
         fg_overlay_skips++;
     }
+    // Nothing moved since the frame before (standing still, a menu over a still picture): the
+    // frame made between the two would be the same picture, and MetalFX's GPU time (about 6 ms a
+    // frame) would only make the device warmer. The real frame shows twice as long instead. Only
+    // where the game's motion covers the whole area, so that it knows about all of it; with the
+    // 2D mask, as text and menus change only in the real frames anyway.
+    if (fg_frame_still && fg_prev >= 0 && fg_metalfx && GameMotionCoversArea()) {
+        fg_prev = -1;
+        fg_still_skips++;
+    }
     if (++fg_overlay_frames >= 600) {
         if (fg_overlay_skips > 0) {
             LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
                              "them (the 2D overlay changed: text box, menu)",
                      fg_overlay_skips, fg_overlay_frames);
         }
-        fg_overlay_frames = fg_overlay_skips = 0;
+        if (fg_still_skips > 0) {
+            LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
+                             "them (nothing moved)",
+                     fg_still_skips, fg_overlay_frames);
+        }
+        fg_overlay_frames = fg_overlay_skips = fg_still_skips = 0;
     }
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
     const bool make_between = fg_prev >= 0;

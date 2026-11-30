@@ -215,6 +215,13 @@ public:
     /// the 2D drawing over the 3D picture differs from the frame before: a text box, a menu or a
     /// HUD changed, which frame generation must not morph between.
     bool EndOverlayFrame();
+    /// Nothing of the 3D picture of the frame EndOverlayFrame ended moved since the frame before:
+    /// each of its draws with the game's motion vectors had the same vertex data and uniforms (or
+    /// positions) as its draw of the frame before. A frame made between the two would be the same
+    /// picture.
+    bool FrameStill() const {
+        return frame_still;
+    }
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
@@ -303,6 +310,9 @@ private:
     std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_now;
     std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_before;
     u32 hw_motion_shifted = 0; ///< Draws matched to the one before or after them in that order
+    u32 frame_still_draws = 0; ///< Draws of this frame that did not move (FrameStill)
+    u32 frame_moved_draws = 0; ///< and that did, or have no draw of the frame before
+    bool frame_still = false;
     std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
     std::unordered_map<u64, HardwareMotionRange> hw_motion_before;
     /// Three slots of hw_motion_capacity float4s: a frame writes one, reads the one of the frame

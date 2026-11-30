@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstddef>
+#include <cstring>
 #include "common/alignment.h"
 #include "common/hash.h"
 #include "common/literals.h"
@@ -840,6 +841,10 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         const auto before = motion_before.find(draw_key);
         const bool matched = before != motion_before.end() && before->second.size() == vertex_count;
         (matched ? motion_matched : motion_unmatched)++;
+        // Still: the same positions as in the frame before (FrameStill).
+        const bool same = matched && std::memcmp(before->second.data(), now.data(),
+                                                 vertex_count * sizeof(Common::Vec4f)) == 0;
+        (same ? frame_still_draws : frame_moved_draws)++;
         const std::vector<Common::Vec4f>& source = matched ? before->second : now;
         const u32 size = vertex_count * static_cast<u32>(sizeof(Common::Vec4f));
         const auto [previous_data, offset, _] = vertex_buffer.Map(size, 16);
@@ -961,6 +966,14 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 hw_motion_moved += matched ? 1 : 0;
             }
             (matched ? hw_motion_matched : hw_motion_unmatched)++;
+            // Still: the same vertex data and uniforms as the draw of the frame before, so the
+            // same positions (FrameStill).
+            const bool same =
+                matched && data_hash != 0 && before->second.data_hash == data_hash &&
+                before->second.uniforms < hw_uniforms_before.size() &&
+                std::memcmp(hw_uniforms_before[before->second.uniforms].data(),
+                            uniforms_now.data(), sizeof(uniforms_now)) == 0;
+            (same ? frame_still_draws : frame_moved_draws)++;
             if (matched) {
                 hw_motion.read_offset = before->second.offset;
                 hw_motion.flags |= VS_MOTION_READ;
@@ -1690,6 +1703,9 @@ bool RasterizerMetal::EndOverlayFrame() {
         return false;
     }
     draws_this_frame = 0;
+    // Nothing of the 3D picture moved (FrameStill).
+    frame_still = frame_still_draws > 0 && frame_moved_draws == 0;
+    frame_still_draws = frame_moved_draws = 0;
     // The game's motion vectors: this frame's positions are the next one's frame before.
     if (GetQualityOptions().game_motion) {
         std::swap(motion_before, motion_now);
