@@ -380,6 +380,24 @@ private:
     /// The draw samples one of scene_targets, or another rendered picture the size of its color
     /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
     bool samples_scene = false;
+    /// The draw samples a picture drawn with the temporal jitter this frame or the one before
+    /// (jittered_now / _before), or any rendered picture.
+    bool samples_jittered = false;
+    bool samples_rendered = false;
+    std::array<id<MTLTexture>, 8> jittered_now{};
+    std::array<id<MTLTexture>, 8> jittered_before{};
+    /// What went into the top screen's picture with temporal anti-aliasing, for the log: [0] its
+    /// buffer, [1] the others (and the sizes of those that got the jitter).
+    struct JitterStats {
+        u32 draws = 0;
+        u32 jittered = 0;
+        u32 depth = 0;
+        u32 pastes = 0;
+        u32 pastes_of_jittered = 0;
+    };
+    std::array<JitterStats, 2> jitter_stats{};
+    std::array<std::array<u32, 2>, 4> jitter_other_sizes{};
+    u32 jitter_stats_frames = 0;
     /// Draws over the picture since the last log: without and with the depth test, made from the
     /// 3D picture, and without depth into a color buffer that has no motion this frame.
     std::array<u32, 4> layer_counts{};

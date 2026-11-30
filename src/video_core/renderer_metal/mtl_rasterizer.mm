@@ -669,13 +669,47 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // SetJitterTarget): all of the top screen's picture, its 2D too (the scaler turns the
             // jitter back over the whole picture, and moved 2D the other way: a trembling HUD),
             // and the 3D of other color buffers (a game drawing its 3D in a buffer of its own and
-            // pasting it into the picture), but not the bottom screen's 3D (SetJitterExclude),
-            // nor a draw pasting a whole rendered picture (it has the jitter already).
+            // pasting it into the picture), but not the bottom screen's 3D (SetJitterExclude).
+            // A draw pasting a picture drawn with the jitter gets none (it would have it twice);
+            // one pasting 2D drawn without it (a HUD drawn in a texture of its own) does.
             const bool bottom = jitter_exclude != nil && jitter_exclude == color;
-            jitter = (into_target || ((scene_now || scene_before) && !bottom)) && !samples_scene;
+            jitter = (into_target || ((scene_now || scene_before) && !bottom)) && !samples_jittered;
+            // What goes into the top screen's picture, for the log (EndOverlayFrame).
+            JitterStats& stats = into_target ? jitter_stats[0] : jitter_stats[1];
+            stats.draws++;
+            stats.jittered += jitter ? 1 : 0;
+            stats.depth += write_depth_fb ? 1 : 0;
+            stats.pastes += samples_rendered ? 1 : 0;
+            stats.pastes_of_jittered += samples_jittered ? 1 : 0;
+            if (!into_target && jitter) {
+                const std::array<u32, 2> size{static_cast<u32>(color.width),
+                                              static_cast<u32>(color.height)};
+                for (auto& other : jitter_other_sizes) {
+                    if (other == size) {
+                        break;
+                    }
+                    if (other[0] == 0) {
+                        other = size;
+                        break;
+                    }
+                }
+            }
         } else {
             // 2D over the scene: no depth test, no depth writes, after the scene's draws.
             jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
+        }
+    }
+    if (jitter) {
+        // Pictures drawn with the jitter this frame (samples_jittered).
+        id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
+        for (auto& target : jittered_now) {
+            if (target == color) {
+                break;
+            }
+            if (target == nil) {
+                target = color;
+                break;
+            }
         }
     }
     if (has_color && !shadow_rendering) {
@@ -1359,6 +1393,8 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
 
     texture_bindings = {};
     samples_scene = false;
+    samples_jittered = false;
+    samples_rendered = false;
 
     const auto bind_2d = [&](u32 slot, const Pica::TexturingRegs::FullTextureConfig& texture) {
         if (!texture.enabled) {
@@ -1378,6 +1414,12 @@ void RasterizerMetal::SyncTextureUnits(const Framebuffer& framebuffer) {
                              True(surface.flags & VideoCore::SurfaceFlagBits::RenderTarget) &&
                              view.width == color_attachment.width &&
                              view.height == color_attachment.height;
+            // A picture drawn with the temporal jitter (this frame or the one before).
+            for (std::size_t i = 0; i < jittered_now.size(); ++i) {
+                samples_jittered |= (jittered_now[i] != nil && jittered_now[i] == view) ||
+                                    (jittered_before[i] != nil && jittered_before[i] == view);
+            }
+            samples_rendered |= True(surface.flags & VideoCore::SurfaceFlagBits::RenderTarget);
         }
         if (view == nil) {
             view = null_texture;
@@ -1765,6 +1807,29 @@ bool RasterizerMetal::EndOverlayFrame() {
     }
     const bool new_picture = known_target ? drew_jitter_target : any_scene;
     drew_jitter_target = false;
+    jittered_before = jittered_now;
+    jittered_now = {};
+    if (known_target && new_picture && ++jitter_stats_frames >= 600) {
+        const auto& top = jitter_stats[0];
+        const auto& other = jitter_stats[1];
+        std::string sizes;
+        for (const auto& size : jitter_other_sizes) {
+            if (size[0] != 0) {
+                sizes += fmt::format(" {}x{}", size[0], size[1]);
+            }
+        }
+        LOG_INFO(Render,
+                 "Temporal jitter over {} pictures: the top screen's buffer {} draws ({} jittered, "
+                 "{} with depth, {} pasting a rendered picture, {} of them one with the jitter); "
+                 "other buffers {} draws ({} jittered, {} with depth, {} pasting, {} of jittered "
+                 "ones), jittered ones:{}",
+                 jitter_stats_frames, top.draws, top.jittered, top.depth, top.pastes,
+                 top.pastes_of_jittered, other.draws, other.jittered, other.depth, other.pastes,
+                 other.pastes_of_jittered, sizes.empty() ? " none" : sizes);
+        jitter_stats = {};
+        jitter_other_sizes = {};
+        jitter_stats_frames = 0;
+    }
     if (new_picture) {
         frame_jitter = temporal_jitter;
         picture_frame++;
