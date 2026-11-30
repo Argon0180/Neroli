@@ -658,8 +658,24 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             scene_now |= scene_targets[i] != nil && scene_targets[i] == color;
             scene_before |= scene_targets_before[i] != nil && scene_targets_before[i] == color;
         }
+        // With temporal anti-aliasing only the color buffer of the top screen's picture
+        // (SetJitterTargets): the bottom screen's 3D (a map) gets none, and would tremble.
+        bool known = false;
+        bool into_target = false;
+        for (const auto& target : jitter_targets) {
+            known |= target != nil;
+            into_target |= target != nil && target == color;
+        }
+        const bool eligible = known ? into_target : (scene_now || scene_before);
         // 2D over the scene: no depth test, no depth writes, after the scene's draws.
-        jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
+        jitter = eligible && !(overlay_draw && scene_now);
+    }
+    if (has_color && !shadow_rendering) {
+        // A new picture of the top screen's 3D this frame (EndOverlayFrame).
+        id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
+        for (const auto& target : jitter_targets) {
+            drew_jitter_target |= target != nil && target == color && has_depth;
+        }
     }
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,
                                                            motion_output);
@@ -1728,20 +1744,37 @@ bool RasterizerMetal::EndOverlayFrame() {
     }
     draws_this_frame = 0;
     // The next temporal jitter: the Halton (2, 3) sequence over 8 frames, centered on the pixel.
-    frame_jitter = temporal_jitter;
-    if (GetQualityOptions().temporal_jitter) {
-        const auto halton = [](u32 index, u32 base) {
-            f32 result = 0.0f;
-            f32 fraction = 1.0f / static_cast<f32>(base);
-            for (u32 i = index; i > 0; i /= base) {
-                result += static_cast<f32>(i % base) * fraction;
-                fraction /= static_cast<f32>(base);
-            }
-            return result;
-        };
-        jitter_index = jitter_index % 8 + 1;
-        temporal_jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
-    } else {
+    // Only after a frame that drew the top screen's 3D (or, while its color buffer is not known,
+    // any 3D): a frame that only drew the bottom screen keeps the jitter, so the picture and the
+    // jitter it was drawn with stay together.
+    bool known_target = false;
+    for (const auto& target : jitter_targets) {
+        known_target |= target != nil;
+    }
+    bool any_scene = false;
+    for (const auto& target : scene_targets) {
+        any_scene |= target != nil;
+    }
+    const bool new_picture = known_target ? drew_jitter_target : any_scene;
+    drew_jitter_target = false;
+    if (new_picture) {
+        frame_jitter = temporal_jitter;
+        picture_frame++;
+        if (GetQualityOptions().temporal_jitter) {
+            const auto halton = [](u32 index, u32 base) {
+                f32 result = 0.0f;
+                f32 fraction = 1.0f / static_cast<f32>(base);
+                for (u32 i = index; i > 0; i /= base) {
+                    result += static_cast<f32>(i % base) * fraction;
+                    fraction /= static_cast<f32>(base);
+                }
+                return result;
+            };
+            jitter_index = jitter_index % 8 + 1;
+            temporal_jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
+        }
+    }
+    if (!GetQualityOptions().temporal_jitter) {
         temporal_jitter = {0.0f, 0.0f};
     }
     // Nothing of the 3D picture moved (FrameStill).
@@ -2196,6 +2229,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->flip = (src_tiled != dst_tiled) != (config.flip_vertically != 0);
                 slot->reversed = best->greater > best->less;
                 slot->draws = best->draws;
+                slot->scene_color = best->color;
             } else {
                 const DepthSnapshot copy = *again;
                 slot->out_width = copy.out_width;
@@ -2205,6 +2239,7 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
                 slot->flip = copy.flip;
                 slot->reversed = copy.reversed;
                 slot->draws = copy.draws;
+                slot->scene_color = copy.scene_color;
             }
             // The motion vectors of the same picture, copied as they are.
             id<MTLTexture> motion_source = nil;
@@ -2276,6 +2311,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
                                       bool covers_surface) {
     screen_info.depth = nil;
     screen_info.motion = nil;
+    screen_info.scene_color = nil;
     if (!SnapshotsWanted()) {
         return;
     }
@@ -2295,6 +2331,7 @@ void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer
             SameAspect(snapshot.out_width, snapshot.out_height, shown.width, shown.height)) {
             depth = snapshot.texture;
             screen_info.motion = snapshot.has_motion ? snapshot.motion : nil;
+            screen_info.scene_color = snapshot.scene_color;
             flip = snapshot.flip;
             part_x = snapshot.part_x;
             part_y = snapshot.part_y;

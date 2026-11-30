@@ -3355,14 +3355,18 @@ void RendererMetal::ApplyTemporalAA() {
     if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
         taa_reset = true;
         taa_failed = false;
+        rasterizer.ClearJitterTargets();
         return;
     }
+    // The jitter goes only to the color buffer this picture was drawn in.
+    rasterizer.SetJitterTarget(screen.scene_color);
     id<MTLTexture> color = screen.texture;
     if (color == nil) {
         return;
     }
-    // The same picture shown again (no new frame of the game): the output made from it.
-    const u64 frame = rasterizer.MotionFrame();
+    // The same picture shown again (no new frame of the top screen's 3D, maybe of the bottom
+    // screen's): the output made from it.
+    const u64 frame = rasterizer.PictureFrame();
     if (frame == taa_frame && color == taa_source && taa_output != nil) {
         screen.texture = taa_output;
         return;

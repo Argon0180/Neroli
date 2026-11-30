@@ -46,6 +46,9 @@ struct ScreenInfo {
     /// was in the frame before, in normalized device coordinates of the buffer it was drawn in),
     /// laid out like `depth` (`depth_texcoords`); nil when not known.
     id<MTLTexture> motion = nil;
+    /// The color buffer the game drew the screen's 3D picture in (with `depth`), nil when not
+    /// known: temporal anti-aliasing jitters only the draws into it.
+    id<MTLTexture> scene_color = nil;
 };
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
@@ -204,6 +207,7 @@ private:
         u32 draws = 0;
         id<MTLTexture> motion = nil; ///< Copy of the motion vectors, when the game's are on
         bool has_motion = false;
+        id<MTLTexture> scene_color = nil; ///< The color buffer the picture was drawn in
     };
     std::array<DepthSnapshot, 4> depth_snapshots{};
     u32 depth_snapshot_next = 0;
@@ -234,6 +238,24 @@ public:
     /// ended a frame with draws).
     u64 MotionFrame() const {
         return motion_frame;
+    }
+    /// Frames that drew the top screen's 3D (the jitter targets, or any 3D while they are not
+    /// known): a new picture for temporal anti-aliasing.
+    u64 PictureFrame() const {
+        return picture_frame;
+    }
+    /// The color buffer the top screen's 3D picture is drawn in (ScreenInfo::scene_color): with
+    /// temporal anti-aliasing only draws into it get the jitter. Keeps the last two (a game may
+    /// draw in two in turn).
+    void SetJitterTarget(id<MTLTexture> color) {
+        if (color == nil || color == jitter_targets[0]) {
+            return;
+        }
+        jitter_targets[1] = jitter_targets[0];
+        jitter_targets[0] = color;
+    }
+    void ClearJitterTargets() {
+        jitter_targets = {};
     }
 
 private:
@@ -343,7 +365,10 @@ private:
     /// The temporal jitter of this frame's 3D picture in pixels of its render target (x right, y
     /// down, -0.5 to 0.5; QualityOptions::temporal_jitter), and its place in the sequence.
     std::array<f32, 2> temporal_jitter{};
-    std::array<f32, 2> frame_jitter{}; ///< That of the frame EndOverlayFrame ended
+    std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
+    std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
+    bool drew_jitter_target = false;                 ///< This frame drew into one of them
+    u64 picture_frame = 0;                           ///< PictureFrame
     u32 jitter_index = 0;
     /// The draw samples one of scene_targets, or another rendered picture the size of its color
     /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
