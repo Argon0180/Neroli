@@ -263,6 +263,9 @@ public:
     void SetJitterExclude(id<MTLTexture> color) {
         jitter_exclude = color;
     }
+    /// A picture of the top screen is done: its jitter is FrameJitter, the next one gets the next
+    /// of the sequence.
+    void EndPicture();
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or

@@ -1831,22 +1831,12 @@ bool RasterizerMetal::EndOverlayFrame() {
         jitter_other_sizes = {};
         jitter_stats_frames = 0;
     }
-    if (new_picture) {
-        frame_jitter = temporal_jitter;
-        picture_frame++;
-        if (GetQualityOptions().temporal_jitter) {
-            const auto halton = [](u32 index, u32 base) {
-                f32 result = 0.0f;
-                f32 fraction = 1.0f / static_cast<f32>(base);
-                for (u32 i = index; i > 0; i /= base) {
-                    result += static_cast<f32>(i % base) * fraction;
-                    fraction /= static_cast<f32>(base);
-                }
-                return result;
-            };
-            jitter_index = jitter_index % 8 + 1;
-            temporal_jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
-        }
+    // With the top screen's color buffer known, a picture ends when it is copied out (EndPicture
+    // from SnapshotDepth), not at the refresh: a game at 30 FPS may spread a picture's draws over
+    // two refreshes, and half of it was drawn with another jitter (Dragon Quest VIII trembled at
+    // any share of the jitter).
+    if (new_picture && !known_target) {
+        EndPicture();
     }
     if (!GetQualityOptions().temporal_jitter) {
         temporal_jitter = {0.0f, 0.0f};
@@ -2192,6 +2182,27 @@ fragment float4 motion_merge_fs(float4 position [[position]],
     return true;
 }
 
+void RasterizerMetal::EndPicture() {
+    frame_jitter = temporal_jitter;
+    picture_frame++;
+    if (!GetQualityOptions().temporal_jitter) {
+        temporal_jitter = {0.0f, 0.0f};
+        return;
+    }
+    // The next temporal jitter: the Halton (2, 3) sequence over 8 pictures, centered on the pixel.
+    const auto halton = [](u32 index, u32 base) {
+        f32 result = 0.0f;
+        f32 fraction = 1.0f / static_cast<f32>(base);
+        for (u32 i = index; i > 0; i /= base) {
+            result += static_cast<f32>(i % base) * fraction;
+            fraction /= static_cast<f32>(base);
+        }
+        return result;
+    };
+    jitter_index = jitter_index % 8 + 1;
+    temporal_jitter = {halton(jitter_index, 2) - 0.5f, halton(jitter_index, 3) - 0.5f};
+}
+
 void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     if (!SnapshotsWanted()) {
         return;
@@ -2210,6 +2221,16 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         }
         if (best == nullptr || candidate.draws > best->draws) {
             best = &candidate;
+        }
+    }
+    // The top screen's picture copied out from its color buffer, drawn since the last copy:
+    // the picture is done (the jitter of the next one, PictureFrame).
+    if (best != nullptr) {
+        for (const auto& target : jitter_targets) {
+            if (target != nil && target == best->color) {
+                EndPicture();
+                break;
+            }
         }
     }
     const PAddr output = config.GetPhysicalOutputAddress();
