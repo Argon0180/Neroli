@@ -122,7 +122,7 @@ struct GameSettingsView: View {
                                value: $overrides.frameGenerationDepth)
                 OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
                 OverridePicker("TAA Jitter Strength (Test)", value: $overrides.taaJitterPercent,
-                               options: [0, 25, 40, 50, 100, 200, 250, 300]) {
+                               options: [0, 50, 100, 150, 200, 250, 275, 300, 325, 350, 400, 450, 500]) {
                     $0 == 0 ? "Off" : "\($0)%"
                 }
                 OverrideToggle("Sync Speed to Display", value: $overrides.syncSpeedToDisplay)
