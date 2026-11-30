@@ -793,6 +793,9 @@ private:
     void EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage);
     bool fx_time_stages = false; ///< This made frame's stages are timed (EndFxStage)
     std::shared_ptr<std::atomic<double>> fx_frame_start; ///< When its GPU work began
+    /// When the last stage timed so far ended: a stage's command buffer starts on the GPU before
+    /// the one before it is done (it waits there for its results), so each stage counts from then.
+    std::shared_ptr<std::atomic<double>> fx_stage_end;
     bool EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLTexture> color,
                        id<MTLTexture> previous,
                        id<MTLTexture> output, double delta_time);
@@ -3260,9 +3263,14 @@ void RendererMetal::EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage)
     }
     const bool first = stage == 0;
     const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+    const std::shared_ptr<std::atomic<double>> stage_end = fx_stage_end;
     [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
       double start = done.GPUStartTime;
       const double end = done.GPUEndTime;
+      if (stage_end) {
+          start = std::max(start, stage_end->load(std::memory_order_relaxed));
+          stage_end->store(end, std::memory_order_relaxed);
+      }
       if (first) {
           // The first buffer starts by waiting for the game's frame.
           const double game_end = Stats().game_end.load(std::memory_order_relaxed);
@@ -3503,6 +3511,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             fx_time_stages = StatisticsEnabled() && GetQualityOptions().gpu_pass_timing;
             fx_frame_start =
                 fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
+            fx_stage_end = fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
             id<MTLTexture> made = fg_made[(fg_made_index + 1) % FG_MADE];
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
@@ -3564,26 +3573,41 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [fx_buffer renderCommandEncoderWithDescriptor:pass];
                 const f32 full_width = static_cast<f32>(layout.width);
                 const f32 full_height = static_cast<f32>(layout.height);
-                EncodeFullscreen(compose, present_pipeline, present_samplers[0], current,
-                                 full_width, full_height);
                 // With the game's motion over the top screen, only that part of the made frame:
                 // around it (the gap, a strip of the bottom screen inside the area) nothing moves
                 // with the game, and the real frame is shown as it is.
                 // (When the game's motion covers the area: otherwise the optical flow moves the
                 // rest, a bottom screen in the same area.)
                 const auto& game_area = fx_game_motion_area;
+                f32 made_x = fg_area_x;
+                f32 made_y = fg_area_y;
+                f32 made_w = fg_area_width;
+                f32 made_h = fg_area_height;
+                std::array<f32, 4> made_uv{0.0f, 0.0f, 1.0f, 1.0f};
                 if (game_area[2] > 0.0f && game_area[3] > 0.0f && GameMotionCoversArea()) {
-                    EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
-                               full_width, full_height, fg_area_x + game_area[0] * fg_area_width,
-                               fg_area_y + game_area[1] * fg_area_height,
-                               game_area[2] * fg_area_width, game_area[3] * fg_area_height,
-                               game_area[0], game_area[1], game_area[0] + game_area[2],
-                               game_area[1] + game_area[3], MadeFrameSharpness());
-                } else {
-                    EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
-                               full_width, full_height, fg_area_x, fg_area_y, fg_area_width,
-                               fg_area_height, 0.0f, 0.0f, 1.0f, 1.0f, MadeFrameSharpness());
+                    made_x = fg_area_x + game_area[0] * fg_area_width;
+                    made_y = fg_area_y + game_area[1] * fg_area_height;
+                    made_w = game_area[2] * fg_area_width;
+                    made_h = game_area[3] * fg_area_height;
+                    made_uv = {game_area[0], game_area[1], game_area[0] + game_area[2],
+                               game_area[1] + game_area[3]};
                 }
+                // The real frame only around the made one (it replaces what is under it): drawing
+                // all of it first wrote most of the screen twice.
+                const auto real_part = [&](f32 x, f32 y, f32 w, f32 h) {
+                    if (w > 0.0f && h > 0.0f) {
+                        EncodeRect(compose, present_pipeline, present_samplers[0], current,
+                                   full_width, full_height, x, y, w, h, x / full_width,
+                                   y / full_height, (x + w) / full_width, (y + h) / full_height);
+                    }
+                };
+                real_part(0.0f, 0.0f, full_width, made_y);
+                real_part(0.0f, made_y + made_h, full_width, full_height - made_y - made_h);
+                real_part(0.0f, made_y, made_x, made_h);
+                real_part(made_x + made_w, made_y, full_width - made_x - made_w, made_h);
+                EncodeRect(compose, present_pipeline, present_samplers[0], made_source, full_width,
+                           full_height, made_x, made_y, made_w, made_h, made_uv[0], made_uv[1],
+                           made_uv[2], made_uv[3], MadeFrameSharpness());
                 // Where no motion explains what changed between the two real frames (a text box
                 // opening or closing, letters appearing, a cut), MetalFX morphs one picture into
                 // the other and shows scrambled halves. The newer real frame goes over those
@@ -3921,6 +3945,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     if (use_fx) {
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
         const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+        const std::shared_ptr<std::atomic<double>> stage_end = fx_stage_end;
         const bool time_stages = fx_time_stages;
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
           // From when its own work began: the buffer starts by waiting for the game's frame
@@ -3928,9 +3953,12 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           const double end = done.GPUEndTime;
           double start = done.GPUStartTime;
           if (time_stages) {
-              // The last of the stages (EndFxStage): putting the frame together.
-              if (end > start) {
-                  g_fx_stage_ns[4].fetch_add(static_cast<u64>((end - start) * 1e9),
+              // The last of the stages (EndFxStage): putting the frame together, from the end of
+              // the stage before.
+              const double from =
+                  std::max(start, stage_end ? stage_end->load(std::memory_order_relaxed) : 0.0);
+              if (end > from) {
+                  g_fx_stage_ns[4].fetch_add(static_cast<u64>((end - from) * 1e9),
                                              std::memory_order_relaxed);
               }
               g_fx_stage_frames.fetch_add(1, std::memory_order_relaxed);
