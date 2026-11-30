@@ -666,14 +666,15 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
         if (known) {
             // With temporal anti-aliasing (the top screen's color buffer is known,
-            // SetJitterTarget): all of the top screen's picture, its 2D too (the scaler turns the
-            // jitter back over the whole picture, and moved 2D the other way: a trembling HUD),
-            // and the 3D of other color buffers (a game drawing its 3D in a buffer of its own and
-            // pasting it into the picture), but not the bottom screen's 3D (SetJitterExclude).
+            // SetJitterTarget): the top screen's picture and the 3D of other color buffers (a
+            // game drawing its 3D in a buffer of its own and pasting it into the picture), but
+            // not the bottom screen's 3D (SetJitterExclude).
             // A draw pasting a picture drawn with the jitter gets none (it would have it twice);
             // one pasting 2D drawn without it (a HUD drawn in a texture of its own) does.
             const bool bottom = jitter_exclude != nil && jitter_exclude == color;
-            jitter = (into_target || ((scene_now || scene_before) && !bottom)) && !samples_jittered;
+            // 2D over the scene gets none: it is put back over the scaler's output as drawn.
+            jitter = (into_target || ((scene_now || scene_before) && !bottom)) &&
+                     !samples_jittered && !(overlay_draw && scene_now);
             // What goes into the top screen's picture, for the log (EndOverlayFrame).
             JitterStats& stats = into_target ? jitter_stats[0] : jitter_stats[1];
             stats.draws++;
@@ -716,7 +717,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         // A new picture of the top screen's 3D this frame (EndOverlayFrame).
         id<MTLTexture> color = framebuffer->Attachment(SurfaceType::Color);
         for (const auto& target : jitter_targets) {
-            drew_jitter_target |= target != nil && target == color && has_depth;
+            drew_jitter_target |= target != nil && target == color;
         }
     }
     const auto fragment = pipeline_cache.UseFragmentShader(regs, user_config, has_color, has_depth,

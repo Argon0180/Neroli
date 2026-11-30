@@ -489,6 +489,27 @@ fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> re
     return float4(real.sample(linear_sampler, uv).rgb, smoothstep(0.0f, 0.5f, m));
 }
 
+// Temporal anti-aliasing: where the picture has text, menus or HUDs (the 2D mask, half a pixel of
+// the picture around it as well), the picture as the game drew it over the scaler's output. 2D
+// is drawn without the jitter, and the scaler, which turns the jitter back over the whole
+// picture, moved it the other way; fine pixel art (a time-of-day bar) also changes its shape
+// with each shift, which history-less pixels (the reactive mask) cannot steady.
+fragment float4 taa_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                               texture2d<float> mask [[texture(1)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 step = 0.75f / float2(mask.get_width(), mask.get_height());
+    float m = mask.sample(nearest_sampler, in.tex_coord).r;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset =
+            float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+        m = max(m, mask.sample(nearest_sampler, in.tex_coord + offset).r);
+    }
+    if (m < 0.5f) {
+        discard_fragment();
+    }
+    return float4(real.sample(nearest_sampler, in.tex_coord).rgb, 1.0f);
+}
+
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation
 // (R32Float), with the screen's own vertices. MetalFX takes "nearer is larger": a game whose
 // depth test keeps smaller values (use_fill set here) has it turned around. With fill_color.x,

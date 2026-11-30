@@ -695,6 +695,9 @@ private:
     /// scaler at 1:1 over its picture, with the game's depth and motion laid out like the picture
     /// and the 2D mask as its reactive mask (ApplyTemporalAA).
     id taa_scaler = nil;
+    id<MTLLibrary> present_library = nil;          ///< Shaders::PRESENT
+    id<MTLRenderPipelineState> taa_overlay_pipeline = nil; ///< taa_overlay_fs, output format
+    MTLPixelFormat taa_overlay_format = MTLPixelFormatInvalid;
     id<MTLTexture> taa_output = nil;
     id<MTLTexture> taa_depth = nil;
     id<MTLTexture> taa_motion = nil;
@@ -863,6 +866,7 @@ void RendererMetal::CompilePresentPipelines() {
                                                     error:&error];
     ASSERT_MSG(library, "Failed to compile Metal present shaders: {}",
                error ? [error.localizedDescription UTF8String] : "unknown error");
+    present_library = library;
 
     const auto make_pipeline = [&](MTLPixelFormat format, NSString* fragment = @"present_fs") {
         MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
@@ -3370,7 +3374,9 @@ void RendererMetal::ApplyTemporalAA() {
     // The same picture shown again (no new frame of the top screen's 3D, maybe of the bottom
     // screen's): the output made from it.
     const u64 frame = rasterizer.PictureFrame();
-    if (frame == taa_frame && color == taa_source && taa_output != nil) {
+    // (A picture copied out again, to another framebuffer shown after it, is the same one: once
+    // more through the scaler it showed two outputs in turn, a shimmer over the whole picture.)
+    if (frame == taa_frame && taa_output != nil) {
         screen.texture = taa_output;
         return;
     }
@@ -3516,6 +3522,45 @@ void RendererMetal::ApplyTemporalAA() {
     }
     ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, buffer);
     taa_reset = false;
+    // 2D over the output as the game drew it (taa_overlay_fs).
+    if (taa_overlay_format != taa_output.pixelFormat && present_library != nil) {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [present_library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [present_library newFunctionWithName:@"taa_overlay_fs"];
+        desc.colorAttachments[0].pixelFormat = taa_output.pixelFormat;
+        taa_overlay_pipeline = desc.fragmentFunction != nil
+                                   ? [instance.GetDevice() newRenderPipelineStateWithDescriptor:desc
+                                                                                          error:nil]
+                                   : nil;
+        taa_overlay_format = taa_output.pixelFormat;
+    }
+    if (taa_overlay_pipeline != nil) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_output;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing 2D";
+        const std::array<ScreenRectVertex, 4> quad{{
+            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+            ScreenRectVertex(width, 0.0f, 1.0f, 0.0f),
+            ScreenRectVertex(0.0f, height, 0.0f, 1.0f),
+            ScreenRectVertex(width, height, 1.0f, 1.0f),
+        }};
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+        };
+        [encoder setRenderPipelineState:taa_overlay_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:quad.data()
+                         length:sizeof(ScreenRectVertex) * quad.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:color atIndex:0];
+        [encoder setFragmentTexture:taa_mask atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
     taa_source = color;
     taa_frame = frame;
     screen.texture = taa_output;
