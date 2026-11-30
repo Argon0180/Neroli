@@ -236,6 +236,9 @@ struct QualityOptions {
     /// a sequence of 8), as a temporal scaler needs it. The game's motion vectors leave it out.
     /// Alone it makes the picture tremble; a test until the temporal scaler uses it.
     bool temporal_jitter = false;
+    /// Temporal anti-aliasing of the top screen with a MetalFX temporal scaler at 1:1, from the
+    /// jittered picture, the game's depth and motion (needs game_motion and temporal_jitter).
+    bool temporal_aa = false;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.

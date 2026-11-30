@@ -91,6 +91,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL frameGenerationDepth;
 /// The game's own motion vectors (software vertex path), see QualityOptions::game_motion.
 @property(nonatomic) BOOL gameMotion;
+/// Temporal anti-aliasing of the top screen with MetalFX, see QualityOptions::temporal_aa.
+@property(nonatomic) BOOL temporalAA;
 /// Diagnostic: the game's motion vectors drawn over the top screen.
 @property(nonatomic) BOOL showGameMotion;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).

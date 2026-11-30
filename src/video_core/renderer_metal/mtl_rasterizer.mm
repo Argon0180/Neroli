@@ -1728,6 +1728,7 @@ bool RasterizerMetal::EndOverlayFrame() {
     }
     draws_this_frame = 0;
     // The next temporal jitter: the Halton (2, 3) sequence over 8 frames, centered on the pixel.
+    frame_jitter = temporal_jitter;
     if (GetQualityOptions().temporal_jitter) {
         const auto halton = [](u32 index, u32 base) {
             f32 result = 0.0f;

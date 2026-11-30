@@ -691,6 +691,21 @@ private:
     id fx_scaler = nil; ///< A temporal scaler at 1:1, only when the interpolator wants one
     std::array<id<MTLTexture>, 2> fx_scaled{};
     id<MTLTexture> fx_depth = nil;
+    /// Temporal anti-aliasing of the top screen (QualityOptions::temporal_aa): a MetalFX temporal
+    /// scaler at 1:1 over its picture, with the game's depth and motion laid out like the picture
+    /// and the 2D mask as its reactive mask (ApplyTemporalAA).
+    id taa_scaler = nil;
+    id<MTLTexture> taa_output = nil;
+    id<MTLTexture> taa_depth = nil;
+    id<MTLTexture> taa_motion = nil;
+    id<MTLTexture> taa_mask = nil;
+    bool taa_reactive = false;      ///< The scaler takes the 2D mask as its reactive mask
+    bool taa_reset = true;          ///< Its history starts over at the next frame
+    bool taa_failed = false;        ///< The system made no scaler for this picture
+    id<MTLTexture> taa_source = nil; ///< The picture the output was made from
+    u64 taa_frame = ~0ULL;          ///< RasterizerMetal::MotionFrame of it
+    u32 taa_frames = 0;             ///< Frames anti-aliased since the last log
+    u32 taa_skipped = 0;            ///< and not (no depth or motion of the picture)
     id<MTLTexture> fx_motion = nil;
     // Optical flow for the motion texture (QualityOptions::frame_generation_flow).
     id<MTLComputePipelineState> fx_flow_down = nil;
@@ -782,6 +797,10 @@ private:
     void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
                              id<MTLTexture> previous, bool zero);
     void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
+    /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
+    /// texture becomes the scaler's output.
+    void ApplyTemporalAA();
+    bool CreateTemporalAA(id<MTLTexture> color);
     const ScreenInfo* FrameGenerationTopScreen(const Layout::FramebufferLayout& layout) const;
     bool TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w, f32 target_h, f32& x,
                        f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
@@ -1041,6 +1060,7 @@ void RendererMetal::PrepareRendertarget() {
         use_fill[i] = false;
         LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1);
     }
+    ApplyTemporalAA();
 }
 
 void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer,
@@ -3250,6 +3270,247 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
         }
     }
     [encoder endEncoding];
+}
+
+bool RendererMetal::CreateTemporalAA(id<MTLTexture> color) {
+    taa_scaler = nil;
+    taa_output = taa_depth = taa_motion = taa_mask = nil;
+    Class descriptor_class = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    if (descriptor_class == Nil) {
+        LOG_WARNING(Render, "Temporal anti-aliasing: MetalFX temporal scaling is not available");
+        return false;
+    }
+    id<MTLDevice> device = instance.GetDevice();
+    const NSUInteger width = color.width;
+    const NSUInteger height = color.height;
+    const auto make = [&](bool reactive) {
+        id descriptor = [[descriptor_class alloc] init];
+        SetFX(descriptor, @"inputWidth", @(width));
+        SetFX(descriptor, @"inputHeight", @(height));
+        SetFX(descriptor, @"outputWidth", @(width));
+        SetFX(descriptor, @"outputHeight", @(height));
+        SetFX(descriptor, @"colorTextureFormat", PixelFormatNumber(color.pixelFormat));
+        SetFX(descriptor, @"depthTextureFormat", PixelFormatNumber(MTLPixelFormatR32Float));
+        SetFX(descriptor, @"motionTextureFormat", PixelFormatNumber(MTLPixelFormatRG16Float));
+        SetFX(descriptor, @"outputTextureFormat", PixelFormatNumber(color.pixelFormat));
+        if (reactive) {
+            SetFX(descriptor, @"reactiveMaskTextureEnabled", @YES);
+            SetFX(descriptor, @"reactiveMaskTextureFormat",
+                  PixelFormatNumber(MTLPixelFormatR8Unorm));
+        }
+        return NewFX(descriptor, @"newTemporalScalerWithDevice:", device);
+    };
+    // With the 2D mask as the reactive mask where the system has one (text and HUDs take no
+    // history), else without.
+    id probe = [[descriptor_class alloc] init];
+    taa_reactive =
+        [probe respondsToSelector:NSSelectorFromString(@"setReactiveMaskTextureEnabled:")];
+    id scaler = taa_reactive ? make(true) : nil;
+    if (scaler == nil) {
+        taa_reactive = false;
+        scaler = make(false);
+    }
+    if (scaler == nil) {
+        LOG_WARNING(Render, "Temporal anti-aliasing: the system made no temporal scaler for {}x{}",
+                    width, height);
+        return false;
+    }
+    const auto usage_of = [&](NSString* key) {
+        @try {
+            return static_cast<MTLTextureUsage>([[scaler valueForKey:key] unsignedLongValue]);
+        } @catch (NSException*) {
+            return MTLTextureUsageShaderRead;
+        }
+    };
+    const auto texture = [&](MTLPixelFormat format, MTLTextureUsage usage) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                               width:width
+                                                              height:height
+                                                           mipmapped:NO];
+        desc.usage = usage | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        return [device newTextureWithDescriptor:desc];
+    };
+    taa_output = texture(color.pixelFormat,
+                         usage_of(@"outputTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_depth = texture(MTLPixelFormatR32Float,
+                        usage_of(@"depthTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_motion = texture(MTLPixelFormatRG16Float,
+                         usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
+    if (taa_output == nil || taa_depth == nil || taa_motion == nil || taa_mask == nil) {
+        return false;
+    }
+    taa_scaler = scaler;
+    LOG_INFO(Render, "Temporal anti-aliasing ready for {}x{} ({} reactive mask)", width, height,
+             taa_reactive ? "with the 2D mask as its" : "without a");
+    return true;
+}
+
+void RendererMetal::ApplyTemporalAA() {
+    const QualityOptions& options = GetQualityOptions();
+    ScreenInfo& screen = screen_infos[0];
+    if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
+        taa_reset = true;
+        taa_failed = false;
+        return;
+    }
+    id<MTLTexture> color = screen.texture;
+    if (color == nil) {
+        return;
+    }
+    // The same picture shown again (no new frame of the game): the output made from it.
+    const u64 frame = rasterizer.MotionFrame();
+    if (frame == taa_frame && color == taa_source && taa_output != nil) {
+        screen.texture = taa_output;
+        return;
+    }
+    if (screen.depth == nil || screen.motion == nil || game_motion_pipeline == nil ||
+        depth_layout_pipeline == nil) {
+        // Without the game's depth and motion of this picture: as it is, and the history starts
+        // over once they are back.
+        taa_reset = true;
+        taa_skipped++;
+        return;
+    }
+    if (taa_output == nil || taa_output.width != color.width ||
+        taa_output.height != color.height || taa_output.pixelFormat != color.pixelFormat) {
+        if (taa_failed) {
+            return;
+        }
+        if (!CreateTemporalAA(color)) {
+            taa_failed = true;
+            return;
+        }
+        taa_reset = true;
+    }
+
+    // The game's depth and motion laid out like the picture. Its texture coordinates and those
+    // of the depth (and motion) map the same quad on the screen (MakeScreenVertices: u from
+    // top/bottom, v from left/right), so a point of the picture is at the same share of the
+    // depth's part.
+    const auto& t = screen.texcoords;
+    const auto& d = screen.depth_texcoords;
+    if (t.bottom == t.top || t.right == t.left) {
+        return;
+    }
+    const f32 su = (d.bottom - d.top) / (t.bottom - t.top);
+    const f32 sv = (d.right - d.left) / (t.right - t.left);
+    const auto depth_uv = [&](f32 u, f32 v) {
+        return std::array<f32, 2>{d.top + (u - t.top) * su, d.left + (v - t.left) * sv};
+    };
+    const f32 width = static_cast<f32>(color.width);
+    const f32 height = static_cast<f32>(color.height);
+    const auto uv00 = depth_uv(0.0f, 0.0f);
+    const auto uv10 = depth_uv(1.0f, 0.0f);
+    const auto uv01 = depth_uv(0.0f, 1.0f);
+    const auto uv11 = depth_uv(1.0f, 1.0f);
+    const std::array<ScreenRectVertex, 4> vertices{{
+        ScreenRectVertex(0.0f, 0.0f, uv00[0], uv00[1]),
+        ScreenRectVertex(width, 0.0f, uv10[0], uv10[1]),
+        ScreenRectVertex(0.0f, height, uv01[0], uv01[1]),
+        ScreenRectVertex(width, height, uv11[0], uv11[1]),
+    }};
+    scheduler.EndEncoding();
+    id<MTLCommandBuffer> buffer = scheduler.CommandBuffer();
+    {
+        // Motion (and the 2D mask) as for frame generation's input.
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_motion;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        pass.colorAttachments[1].texture = taa_mask;
+        pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing motion";
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+        };
+        [encoder setRenderPipelineState:game_motion_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:screen.motion atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    {
+        // Depth with nearer larger, with the depth of layers (depth_layout_fs).
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_depth;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing depth";
+        const bool layers = screen.motion.width == screen.depth.width &&
+                            screen.motion.height == screen.depth.height &&
+                            screen.motion.pixelFormat == MTLPixelFormatRGBA16Float;
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+            .fill_color = {layers ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f},
+            .use_fill = screen.depth_reversed ? 0 : 1,
+        };
+        [encoder setRenderPipelineState:depth_layout_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:screen.depth atIndex:0];
+        [encoder setFragmentTexture:layers ? screen.motion : screen.depth atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    // The jitter the frame was drawn with, from pixels of its render target to pixels of the
+    // picture (the same shares as the texture coordinates, a flip turns it around).
+    const auto jitter = rasterizer.FrameJitter();
+    const f32 jitter_x = jitter[0] * su == 0.0f
+                             ? 0.0f
+                             : jitter[0] / static_cast<f32>(screen.depth.width) / su * width;
+    const f32 jitter_y = jitter[1] * sv == 0.0f
+                             ? 0.0f
+                             : jitter[1] / static_cast<f32>(screen.depth.height) / sv * height;
+    SetFX(taa_scaler, @"colorTexture", color);
+    SetFX(taa_scaler, @"depthTexture", taa_depth);
+    SetFX(taa_scaler, @"motionTexture", taa_motion);
+    SetFX(taa_scaler, @"outputTexture", taa_output);
+    if (taa_reactive) {
+        SetFX(taa_scaler, @"reactiveMaskTexture", taa_mask);
+    }
+    SetFX(taa_scaler, @"inputContentWidth", @(color.width));
+    SetFX(taa_scaler, @"inputContentHeight", @(color.height));
+    SetFX(taa_scaler, @"jitterOffsetX", @(jitter_x));
+    SetFX(taa_scaler, @"jitterOffsetY", @(jitter_y));
+    SetFX(taa_scaler, @"motionVectorScaleX", @(1.0f));
+    SetFX(taa_scaler, @"motionVectorScaleY", @(1.0f));
+    if ([taa_scaler respondsToSelector:NSSelectorFromString(@"setDepthReversed:")]) {
+        SetFX(taa_scaler, @"depthReversed", @YES); // Nearer is larger (depth_layout_fs)
+    }
+    SetFX(taa_scaler, @"reset", @(taa_reset));
+    SEL encode = NSSelectorFromString(@"encodeToCommandBuffer:");
+    if (![taa_scaler respondsToSelector:encode]) {
+        taa_failed = true;
+        return;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, buffer);
+    taa_reset = false;
+    taa_source = color;
+    taa_frame = frame;
+    screen.texture = taa_output;
+    if (++taa_frames + taa_skipped >= 600) {
+        LOG_INFO(Render, "Temporal anti-aliasing: {} of the last {} frames (the others had no "
+                         "depth or motion of the game)",
+                 taa_frames, taa_frames + taa_skipped);
+        taa_frames = taa_skipped = 0;
+    }
 }
 
 namespace {

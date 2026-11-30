@@ -226,6 +226,15 @@ public:
     std::array<f32, 2> TemporalJitter() const {
         return temporal_jitter;
     }
+    /// The temporal jitter the frame EndOverlayFrame ended was drawn with.
+    std::array<f32, 2> FrameJitter() const {
+        return frame_jitter;
+    }
+    /// Frames ended with the game's motion vectors on (a new one at each EndOverlayFrame that
+    /// ended a frame with draws).
+    u64 MotionFrame() const {
+        return motion_frame;
+    }
 
 private:
     /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
@@ -334,6 +343,7 @@ private:
     /// The temporal jitter of this frame's 3D picture in pixels of its render target (x right, y
     /// down, -0.5 to 0.5; QualityOptions::temporal_jitter), and its place in the sequence.
     std::array<f32, 2> temporal_jitter{};
+    std::array<f32, 2> frame_jitter{}; ///< That of the frame EndOverlayFrame ended
     u32 jitter_index = 0;
     /// The draw samples one of scene_targets, or another rendered picture the size of its color
     /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
