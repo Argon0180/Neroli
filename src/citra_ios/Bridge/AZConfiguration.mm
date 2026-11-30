@@ -60,7 +60,7 @@
     config.gpuPassTiming = NO;
     config.gpuCostProbe = NO;
     config.temporalJitter = NO;
-    config.reverseTAAJitter = NO;
+    config.taaJitterPercent = 100;
     config.dumpShaders = NO;
     config.textureCompression = 0;
     config.fastDepthReadback = YES;

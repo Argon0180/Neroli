@@ -724,7 +724,7 @@ const char* ThermalStateName() {
     // Temporal anti-aliasing takes the jittered picture and the game's motion.
     quality.temporal_aa = configuration.temporalAA && configuration.gameMotion;
     quality.temporal_jitter = configuration.temporalJitter || quality.temporal_aa;
-    quality.temporal_aa_jitter_reversed = configuration.reverseTAAJitter;
+    quality.temporal_aa_jitter_percent = static_cast<int>(configuration.taaJitterPercent);
     quality.dump_shaders = configuration.dumpShaders;
     quality.texture_compression = static_cast<Metal::TextureCompression>(
         std::clamp<NSInteger>(configuration.textureCompression, 0, 2));

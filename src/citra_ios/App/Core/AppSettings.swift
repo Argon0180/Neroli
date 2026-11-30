@@ -353,10 +353,6 @@ final class AppSettings: ObservableObject {
     @Published var gpuCostProbe: Bool { didSet { save(gpuCostProbe, "gpuCostProbe") } }
     /// Diagnostic: the 3D picture shifts by less than a pixel each frame (for a temporal scaler).
     @Published var temporalJitter: Bool { didSet { save(temporalJitter, "temporalJitter") } }
-    /// Diagnostic: temporal anti-aliasing gives MetalFX the jitter turned around.
-    @Published var reverseTAAJitter: Bool {
-        didSet { save(reverseTAAJitter, "reverseTAAJitter") }
-    }
     /// Writes the most used shaders to Neroli/shader_dump (diagnostic).
     @Published var dumpShaders: Bool { didSet { save(dumpShaders, "dumpShaders") } }
     @Published var hiddenSurfaceRemoval: Bool {
@@ -594,7 +590,6 @@ final class AppSettings: ObservableObject {
         gpuPassTiming = value("gpuPassTiming", false)
         gpuCostProbe = value("gpuCostProbe", false)
         temporalJitter = value("temporalJitter", false)
-        reverseTAAJitter = value("reverseTAAJitter", false)
         dumpShaders = value("dumpShaders", false)
         textureCompression = TextureCompressionOption(rawValue: value("textureCompression", 0)) ?? .off
         anisotropy = value("anisotropy", 1)
@@ -787,7 +782,6 @@ final class AppSettings: ObservableObject {
         config.gpuPassTiming = gpuPassTiming
         config.gpuCostProbe = gpuCostProbe
         config.temporalJitter = temporalJitter
-        config.reverseTAAJitter = reverseTAAJitter
         config.dumpShaders = dumpShaders
         config.textureCompression = textureCompression.rawValue
         config.anisotropy = anisotropy

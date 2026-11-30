@@ -121,6 +121,10 @@ struct GameSettingsView: View {
                 OverrideToggle("MetalFX: Game Depth (Experimental)",
                                value: $overrides.frameGenerationDepth)
                 OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
+                OverridePicker("TAA Jitter Strength (Test)", value: $overrides.taaJitterPercent,
+                               options: [0, 25, 40, 50, 100, 200, 250, 300]) {
+                    $0 == 0 ? "Off" : "\($0)%"
+                }
                 OverrideToggle("Sync Speed to Display", value: $overrides.syncSpeedToDisplay)
                 OverrideToggle("Sync to Display Refresh", value: $overrides.displaySync)
                 OverridePicker("Display Refresh Rate", value: $overrides.refreshRate,
