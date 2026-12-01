@@ -3186,6 +3186,7 @@ void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
                      length:sizeof(ScreenRectVertex) * vertices.size()
                     atIndex:0];
     [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1]; // use_fill 0: 2D only
     [encoder setFragmentTexture:screen->motion atIndex:0];
     [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
     [encoder endEncoding];
@@ -3446,8 +3447,11 @@ void RendererMetal::ApplyTemporalAA() {
         pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
         id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
         encoder.label = @"temporal anti-aliasing motion";
+        // use_fill: layers with their own motion get half the reactive mask.
         const PresentUniforms uniforms = {
             .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+            .fill_color = {},
+            .use_fill = 1,
         };
         [encoder setRenderPipelineState:game_motion_pipeline];
         [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
@@ -3455,6 +3459,7 @@ void RendererMetal::ApplyTemporalAA() {
                          length:sizeof(ScreenRectVertex) * vertices.size()
                         atIndex:0];
         [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
         [encoder setFragmentTexture:screen.motion atIndex:0];
         [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
         [encoder endEncoding];
