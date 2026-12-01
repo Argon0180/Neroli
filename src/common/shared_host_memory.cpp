@@ -8,7 +8,6 @@
 
 #if defined(__APPLE__)
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <unistd.h>
 #elif defined(__linux__) || defined(__ANDROID__)
 #include <fcntl.h>
@@ -33,11 +32,12 @@ std::size_t HostMappingGranularity() {
 
 // Like Dolphin's MemArenaDarwin: a named memory entry made from an allocation, every view of it
 // (the first one included) mapped from that entry with vm_map, so that all of them share its
-// pages instead of copying them.
+// pages instead of copying them. The vm_* calls, not mach_vm_*: the iOS SDK leaves out
+// mach_vm.h, and on 64-bit systems the two take the same 64-bit addresses and sizes.
 
 SharedHostMemory::~SharedHostMemory() {
     if (base != nullptr) {
-        mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(base), size);
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(base), size);
     }
     if (entry != 0) {
         mach_port_deallocate(mach_task_self(), entry);
@@ -45,9 +45,8 @@ SharedHostMemory::~SharedHostMemory() {
 }
 
 bool SharedHostMemory::Create(std::size_t size_) {
-    mach_vm_address_t allocation = 0;
-    if (mach_vm_allocate(mach_task_self(), &allocation, size_, VM_FLAGS_ANYWHERE) !=
-        KERN_SUCCESS) {
+    vm_address_t allocation = 0;
+    if (vm_allocate(mach_task_self(), &allocation, size_, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
         return false;
     }
     memory_object_size_t entry_size = size_;
@@ -56,17 +55,17 @@ bool SharedHostMemory::Create(std::size_t size_) {
         mach_make_memory_entry_64(mach_task_self(), &entry_size, allocation,
                                   VM_PROT_READ | VM_PROT_WRITE, &new_entry, MACH_PORT_NULL);
     // The entry keeps the memory; the allocation it was made from is not used as a view.
-    mach_vm_deallocate(mach_task_self(), allocation, size_);
+    vm_deallocate(mach_task_self(), allocation, size_);
     if (made != KERN_SUCCESS || entry_size < size_) {
         if (new_entry != MACH_PORT_NULL) {
             mach_port_deallocate(mach_task_self(), new_entry);
         }
         return false;
     }
-    mach_vm_address_t view = 0;
-    if (mach_vm_map(mach_task_self(), &view, size_, 0, VM_FLAGS_ANYWHERE, new_entry, 0, FALSE,
-                    VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
-                    VM_INHERIT_NONE) != KERN_SUCCESS) {
+    vm_address_t view = 0;
+    if (vm_map(mach_task_self(), &view, size_, 0, VM_FLAGS_ANYWHERE, new_entry, 0, FALSE,
+               VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE,
+               VM_INHERIT_NONE) != KERN_SUCCESS) {
         mach_port_deallocate(mach_task_self(), new_entry);
         return false;
     }
@@ -80,23 +79,23 @@ bool SharedHostMemory::MapView(void* address, std::size_t offset, std::size_t le
     if (entry == 0 || offset + length > size) {
         return false;
     }
-    mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
-    return mach_vm_map(mach_task_self(), &target, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                       entry, offset, FALSE, VM_PROT_READ | VM_PROT_WRITE,
-                       VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) == KERN_SUCCESS &&
-           target == reinterpret_cast<mach_vm_address_t>(address);
+    vm_address_t target = reinterpret_cast<vm_address_t>(address);
+    return vm_map(mach_task_self(), &target, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                  entry, offset, FALSE, VM_PROT_READ | VM_PROT_WRITE,
+                  VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE) == KERN_SUCCESS &&
+           target == reinterpret_cast<vm_address_t>(address);
 }
 
 AddressReservation::~AddressReservation() {
     if (base != nullptr) {
-        mach_vm_deallocate(mach_task_self(), reinterpret_cast<mach_vm_address_t>(base), size);
+        vm_deallocate(mach_task_self(), reinterpret_cast<vm_address_t>(base), size);
     }
 }
 
 bool AddressReservation::Reserve(std::size_t size_) {
-    mach_vm_address_t address = 0;
-    if (mach_vm_map(mach_task_self(), &address, size_, 0, VM_FLAGS_ANYWHERE, MACH_PORT_NULL, 0,
-                    FALSE, VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE) != KERN_SUCCESS) {
+    vm_address_t address = 0;
+    if (vm_map(mach_task_self(), &address, size_, 0, VM_FLAGS_ANYWHERE, MACH_PORT_NULL, 0, FALSE,
+               VM_PROT_NONE, VM_PROT_NONE, VM_INHERIT_NONE) != KERN_SUCCESS) {
         return false;
     }
     base = reinterpret_cast<u8*>(address);
@@ -105,10 +104,10 @@ bool AddressReservation::Reserve(std::size_t size_) {
 }
 
 bool AddressReservation::Unmap(void* address, std::size_t length) {
-    mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
-    return mach_vm_map(mach_task_self(), &target, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                       MACH_PORT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_NONE,
-                       VM_INHERIT_NONE) == KERN_SUCCESS;
+    vm_address_t target = reinterpret_cast<vm_address_t>(address);
+    return vm_map(mach_task_self(), &target, length, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
+                  MACH_PORT_NULL, 0, FALSE, VM_PROT_NONE, VM_PROT_NONE,
+                  VM_INHERIT_NONE) == KERN_SUCCESS;
 }
 
 #elif defined(__linux__) || defined(__ANDROID__)
