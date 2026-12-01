@@ -445,8 +445,9 @@ MemorySystem::Impl::Impl(Core::System& system_)
         if (shared_ram.Create(RAM_SIZE)) {
             ram = shared_ram.Base();
         } else {
-            LOG_WARNING(HW_Memory, "Fastmem: the console's RAM could not be made mappable, it "
-                                   "stays off");
+            LOG_WARNING(HW_Memory,
+                        "Fastmem: the console's RAM could not be made mappable ({}), it stays off",
+                        shared_ram.Error());
             fastmem_wanted = false;
         }
     }

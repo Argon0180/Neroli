@@ -98,32 +98,32 @@ void FastmemArena::Sync(u8* const* raw) {
         }
         u8* const address = arena.Base() + static_cast<std::size_t>(first) * piece_size;
         const std::size_t length = static_cast<std::size_t>(count) * piece_size;
-        bool ok;
-        if (target != 0) {
-            ok = ram.MapView(address, static_cast<std::size_t>(target - 1) * piece_size, length);
-        } else {
-            ok = arena.Unmap(address, length);
-        }
-        if (ok) {
+        const auto set_range = [&](u32 to) {
             for (u32 k = 0; k < count; ++k) {
                 const u32 piece = first + k;
-                mapped_count += (target != 0 ? 1 : 0) - (mapped[piece] != 0 ? 1 : 0);
-                mapped[piece] = target != 0 ? target + k : 0;
+                mapped_count += (to != 0 ? 1 : 0) - (mapped[piece] != 0 ? 1 : 0);
+                mapped[piece] = to != 0 ? to + k : 0;
             }
-        } else {
-            // Left as it was: a piece that could not be unmapped would show stale memory, so
-            // the whole arena is given up (the JIT then faults on everything and takes the page
-            // table path); one that could not be mapped just stays slow.
-            if (target == 0) {
-                LOG_CRITICAL(HW_Memory, "Fastmem: could not unmap {:#x} bytes at guest {:#010x}",
-                             length, static_cast<u64>(first) * piece_size);
-                arena.Unmap(arena.Base(), static_cast<std::size_t>(GUEST_SPACE));
-                std::fill(mapped.begin(), mapped.end(), 0);
-                mapped_count = 0;
-            } else if (failures++ < 8) {
+        };
+        if (target != 0 &&
+            ram.MapView(address, static_cast<std::size_t>(target - 1) * piece_size, length)) {
+            set_range(target);
+        } else if (arena.Unmap(address, length)) {
+            // Unmapped as asked, or after a mapping that failed (perhaps part way): the range
+            // shows nothing and stays on the slow path.
+            if (target != 0 && failures++ < 8) {
                 LOG_WARNING(HW_Memory, "Fastmem: could not map {:#x} bytes at guest {:#010x}",
                             length, static_cast<u64>(first) * piece_size);
             }
+            set_range(0);
+        } else {
+            // A piece that can not be unmapped could show stale memory: the whole arena is given
+            // up (the JIT then faults on everything and takes the page table path).
+            LOG_CRITICAL(HW_Memory, "Fastmem: could not unmap {:#x} bytes at guest {:#010x}",
+                         length, static_cast<u64>(first) * piece_size);
+            arena.Unmap(arena.Base(), static_cast<std::size_t>(GUEST_SPACE));
+            std::fill(mapped.begin(), mapped.end(), 0);
+            mapped_count = 0;
         }
         i += count;
     }

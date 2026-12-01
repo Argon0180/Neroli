@@ -5,6 +5,8 @@
 #pragma once
 
 #include <cstddef>
+#include <string>
+#include <vector>
 #include "common/common_types.h"
 
 namespace Common {
@@ -28,8 +30,12 @@ public:
     SharedHostMemory(const SharedHostMemory&) = delete;
     SharedHostMemory& operator=(const SharedHostMemory&) = delete;
 
-    /// Allocates `size` bytes (zeroed) and maps the first view. False when the host can not.
+    /// Allocates `size` bytes (zeroed) and maps the first view. False when the host can not
+    /// (Error() says why).
     bool Create(std::size_t size);
+    const std::string& Error() const {
+        return error;
+    }
     bool Valid() const {
         return base != nullptr;
     }
@@ -51,8 +57,12 @@ public:
 private:
     u8* base = nullptr;
     std::size_t size = 0;
+    std::string error;
 #ifdef __APPLE__
-    unsigned int entry = 0; ///< mach_port_t of the memory entry the views are mapped from
+    /// mach_port_t of the memory entries the views are mapped from, one per CHUNK bytes: a
+    /// memory entry covers only one VM object, and iOS splits large allocations into objects
+    /// of 128 MiB at most (one entry over all of the RAM came back short).
+    std::vector<unsigned int> entries;
 #else
     int fd = -1;
 #endif
