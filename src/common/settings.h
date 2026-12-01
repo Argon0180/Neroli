@@ -517,6 +517,8 @@ struct Values {
     // Core
     Setting<bool> use_cpu_jit{true, Keys::use_cpu_jit};
     Setting<bool> use_fastinterp{true, Keys::use_fastinterp};
+    /// The CPU JIT reaches guest memory directly at its own addresses (Memory::FastmemArena).
+    Setting<bool> use_fastmem{false, Keys::use_fastmem};
     SwitchableSetting<s32, true> cpu_clock_percentage{100, 5, 400, Keys::cpu_clock_percentage};
     SwitchableSetting<bool> is_new_3ds{true, Keys::is_new_3ds};
     SwitchableSetting<bool> lle_applets{true, Keys::lle_applets};

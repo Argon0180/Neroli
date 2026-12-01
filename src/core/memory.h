@@ -5,6 +5,7 @@
 #pragma once
 #include <array>
 #include <cstddef>
+#include <memory>
 #include <optional>
 #include <string>
 #include <boost/serialization/array.hpp>
@@ -26,6 +27,11 @@ class DspInterface;
 }
 
 namespace Memory {
+
+class FastmemArena;
+/// FastmemArena::MarkDirty and MarkAllDirty, for the page table (memory.h does not include it).
+void FastmemMarkDirty(FastmemArena* arena, u32 page);
+void FastmemMarkAllDirty(FastmemArena* arena);
 
 /**
  * Page size used by the ARM architecture. This is the smallest granularity with which memory can
@@ -74,6 +80,9 @@ struct PageTable {
             Entry& operator=(MemoryRef value) {
                 pointers.raw[idx] = value.GetPtr();
                 pointers.refs[idx] = std::move(value);
+                if (pointers.fastmem != nullptr) {
+                    FastmemMarkDirty(pointers.fastmem, idx);
+                }
                 return *this;
             }
 
@@ -98,6 +107,10 @@ struct PageTable {
         std::array<u8*, PAGE_TABLE_NUM_ENTRIES> raw;
         std::array<MemoryRef, PAGE_TABLE_NUM_ENTRIES> refs;
         friend struct PageTable;
+
+    public:
+        /// The fastmem arena mirroring `raw`, if there is one (MemorySystem::GetFastmemArena).
+        FastmemArena* fastmem = nullptr;
     };
 
     Pointers pointers;
@@ -128,6 +141,9 @@ struct PageTable {
     // while debugging and performance is not a priority in such cases.
     std::unordered_map<VAddr, WatchpointPageInfo> watchpoint_pages_map{};
 
+    /// Fastmem for this address space (MemorySystem::GetFastmemArena), not saved.
+    std::shared_ptr<FastmemArena> fastmem_arena;
+
     void Clear();
 
 private:
@@ -138,6 +154,9 @@ private:
         ar & watchpoint_pages_map;
         for (std::size_t i = 0; i < PAGE_TABLE_NUM_ENTRIES; i++) {
             pointers.raw[i] = pointers.refs[i].GetPtr();
+        }
+        if (pointers.fastmem != nullptr) {
+            FastmemMarkAllDirty(pointers.fastmem);
         }
     }
     friend class boost::serialization::access;
@@ -689,6 +708,17 @@ public:
 
     /// Registers page table for rasterizer cache marking
     void RegisterPageTable(std::shared_ptr<PageTable> page_table);
+
+    /**
+     * The fastmem arena of an address space, made the first time it is asked for (when the CPU
+     * JIT for it is made). nullptr when fastmem is off (Settings::values.use_fastmem at the
+     * start of emulation) or the host can not have it.
+     */
+    FastmemArena* GetFastmemArena(PageTable& page_table);
+    /// Applies the page table's changes to its fastmem arena (before the JIT runs).
+    void SyncFastmem(PageTable& page_table);
+    /// The size of the pieces fastmem maps memory in when it is on, else 0.
+    u32 FastmemPieceSize() const;
 
     /// Unregisters page table for rasterizer cache marking
     void UnregisterPageTable(std::shared_ptr<PageTable> page_table);

@@ -49,6 +49,9 @@ namespace Dynarmic {
 /// Defined by externals/patches/dynarmic-ios-jit-timing.patch.
 extern void (*g_block_compile_hook)(std::uint64_t descriptor, std::uint64_t nanoseconds);
 extern void (*g_cache_clear_hook)(int full, std::uint64_t used, std::uint64_t size);
+/// Defined by externals/patches/dynarmic-ios-fastmem.patch: 1 the exception handler fastmem
+/// needs runs, -1 it could not be set up, -2 the build has none, 0 not set up yet.
+extern int g_fastmem_handler_state;
 } // namespace Dynarmic
 #endif
 #include "core/core.h"
@@ -686,6 +689,7 @@ const char* ThermalStateName() {
     values.use_cpu_jit = configuration.useCPUJIT && jit;
     values.use_shader_jit = configuration.useShaderJIT && jit;
     _jitFallback = configuration.useCPUJIT && !jit;
+    values.use_fastmem = configuration.fastmem && values.use_cpu_jit.GetValue();
     values.cpu_clock_percentage = static_cast<s32>(configuration.cpuClockPercentage);
 
     values.resolution_factor = static_cast<u32>(configuration.resolutionFactor);
@@ -1360,6 +1364,7 @@ const char* ThermalStateName() {
     // them once per second of wall time and publish the result.
     using StatsClock = std::chrono::steady_clock;
     auto last_stats_time = StatsClock::now();
+    bool fastmem_reported = false;
     while (!_stopRequested) {
         if (_settingsDirty.exchange(false)) {
             system.ApplySettings();
@@ -1459,6 +1464,21 @@ const char* ThermalStateName() {
             const double window = std::chrono::duration<double>(now - last_stats_time).count();
             last_stats_time = now;
             JitWarmup::Tick();
+#if defined(__aarch64__)
+            // Once: whether fastmem works (the arena is in the log of the memory system).
+            if (Settings::values.use_fastmem.GetValue() && !fastmem_reported &&
+                Dynarmic::g_fastmem_handler_state != 0) {
+                fastmem_reported = true;
+                const int state = Dynarmic::g_fastmem_handler_state;
+                if (state == 1) {
+                    LOG_INFO(Frontend, "Fastmem: on (the JIT catches its faults)");
+                } else {
+                    LOG_WARNING(Frontend, "Fastmem: off, {}",
+                                state == -1 ? "the exception handler could not be set up"
+                                            : "this build has no exception handler for it");
+                }
+            }
+#endif
             const auto stats = system.GetAndResetPerfStats();
             _speed = stats.emulation_speed * 100.0;
             _fps = stats.game_fps;

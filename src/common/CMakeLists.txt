@@ -76,6 +76,8 @@ add_library(citra_common STATIC EXCLUDE_FROM_ALL
     scope_exit.h
     setting_keys.h
     settings.cpp
+    shared_host_memory.cpp
+    shared_host_memory.h
     settings.h
     slot_vector.h
     serialization/atomic.h

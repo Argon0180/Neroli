@@ -15,10 +15,12 @@
 #include "common/logging/log.h"
 #include "common/optional_helper.h"
 #include "common/settings.h"
+#include "common/shared_host_memory.h"
 #include "common/swap.h"
 #include "core/arm/arm_interface.h"
 #include "core/arm/exception_handler.h"
 #include "core/core.h"
+#include "core/fastmem_arena.h"
 #ifdef ENABLE_GDBSTUB
 #include "core/gdbstub/gdbstub.h"
 #endif
@@ -48,7 +50,39 @@ void PageTable::Clear() {
     pointers.raw.fill(nullptr);
     pointers.refs.fill(MemoryRef());
     attributes.fill(PageType::Unmapped);
+    if (pointers.fastmem != nullptr) {
+        pointers.fastmem->MarkAllDirty();
+    }
 }
+
+void FastmemMarkDirty(FastmemArena* arena, u32 page) {
+    arena->MarkDirty(page);
+}
+
+void FastmemMarkAllDirty(FastmemArena* arena) {
+    arena->MarkAllDirty();
+}
+
+namespace {
+/// Where each part of the console's RAM is in the shared memory of fastmem: each one starts on a
+/// multiple of 64 KiB (more than any host's mapping granularity), so that guest pages and host
+/// pieces of memory line up.
+constexpr std::size_t RAM_FCRAM_OFFSET = 0;
+constexpr std::size_t RAM_VRAM_OFFSET = RAM_FCRAM_OFFSET + FCRAM_N3DS_SIZE;
+constexpr std::size_t RAM_N3DS_OFFSET = RAM_VRAM_OFFSET + VRAM_SIZE;
+constexpr std::size_t RAM_DSP_OFFSET = RAM_N3DS_OFFSET + N3DS_EXTRA_RAM_SIZE;
+constexpr std::size_t RAM_SIZE = (RAM_DSP_OFFSET + DSP_RAM_SIZE + 0xFFFF) & ~std::size_t{0xFFFF};
+static_assert(RAM_VRAM_OFFSET % 0x10000 == 0 && RAM_N3DS_OFFSET % 0x10000 == 0 &&
+              RAM_DSP_OFFSET % 0x10000 == 0);
+
+/// A part of the console's RAM; `get()` like the unique_ptr it replaces.
+struct RamPart {
+    u8* pointer = nullptr;
+    u8* get() const {
+        return pointer;
+    }
+};
+} // Anonymous namespace
 
 class RasterizerCacheMarker {
 public:
@@ -100,12 +134,16 @@ private:
 
 class MemorySystem::Impl {
 public:
-    // Visual Studio would try to allocate these on compile time
-    // if they are std::array which would exceed the memory limit.
-    std::unique_ptr<u8[]> fcram = std::make_unique<u8[]>(Memory::FCRAM_N3DS_SIZE);
-    std::unique_ptr<u8[]> vram = std::make_unique<u8[]>(Memory::VRAM_SIZE);
-    std::unique_ptr<u8[]> n3ds_extra_ram = std::make_unique<u8[]>(Memory::N3DS_EXTRA_RAM_SIZE);
-    std::unique_ptr<u8[]> dsp_ram = std::make_unique<u8[]>(Memory::DSP_RAM_SIZE);
+    // The console's RAM, in one allocation. With fastmem it is memory that can also be mapped
+    // into the fastmem arenas (shared_ram), otherwise plain memory (heap_ram).
+    Common::SharedHostMemory shared_ram;
+    std::unique_ptr<u8[]> heap_ram;
+    RamPart fcram;
+    RamPart vram;
+    RamPart n3ds_extra_ram;
+    RamPart dsp_ram;
+    bool fastmem_wanted = false;
+    bool fastmem_failed = false; ///< An arena could not be made: no more tries
 
     Core::System& system;
     std::shared_ptr<PageTable> current_page_table = nullptr;
@@ -398,7 +436,29 @@ MemorySystem::Impl::Impl(Core::System& system_)
     : system{system_}, fcram_mem(std::make_shared<BackingMemImpl<Region::FCRAM>>(*this)),
       vram_mem(std::make_shared<BackingMemImpl<Region::VRAM>>(*this)),
       n3ds_extra_ram_mem(std::make_shared<BackingMemImpl<Region::N3DS>>(*this)),
-      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {}
+      dsp_mem(std::make_shared<BackingMemImpl<Region::DSP>>(*this)) {
+    fastmem_wanted = Settings::values.use_fastmem.GetValue() &&
+                     Settings::values.use_cpu_jit.GetValue() &&
+                     RAM_SIZE % Common::HostMappingGranularity() == 0;
+    u8* ram = nullptr;
+    if (fastmem_wanted) {
+        if (shared_ram.Create(RAM_SIZE)) {
+            ram = shared_ram.Base();
+        } else {
+            LOG_WARNING(HW_Memory, "Fastmem: the console's RAM could not be made mappable, it "
+                                   "stays off");
+            fastmem_wanted = false;
+        }
+    }
+    if (ram == nullptr) {
+        heap_ram = std::make_unique<u8[]>(RAM_SIZE); // Zeroed
+        ram = heap_ram.get();
+    }
+    fcram.pointer = ram + RAM_FCRAM_OFFSET;
+    vram.pointer = ram + RAM_VRAM_OFFSET;
+    n3ds_extra_ram.pointer = ram + RAM_N3DS_OFFSET;
+    dsp_ram.pointer = ram + RAM_DSP_OFFSET;
+}
 
 MemorySystem::MemorySystem(Core::System& system) : impl(std::make_unique<Impl>(system)) {}
 MemorySystem::~MemorySystem() = default;
@@ -467,6 +527,7 @@ void MemorySystem::RegisterWatchpoint(const Kernel::Process& process, VAddr addr
 
         current = page_base + CITRA_PAGE_SIZE;
     }
+    SyncFastmem(page_table);
 }
 
 void MemorySystem::UnregisterWatchpoint(const Kernel::Process& process, VAddr addr, u32 size) {
@@ -506,6 +567,7 @@ void MemorySystem::UnregisterWatchpoint(const Kernel::Process& process, VAddr ad
 
         current = page_base + CITRA_PAGE_SIZE;
     }
+    SyncFastmem(page_table);
 }
 
 void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef memory,
@@ -535,6 +597,7 @@ void MemorySystem::MapPages(PageTable& page_table, u32 base, u32 size, MemoryRef
         if (memory != nullptr && memory.GetSize() > CITRA_PAGE_SIZE)
             memory += CITRA_PAGE_SIZE;
     }
+    SyncFastmem(page_table);
 }
 
 void MemorySystem::MapMemoryRegion(PageTable& page_table, VAddr base, u32 size, MemoryRef target) {
@@ -556,6 +619,40 @@ MemoryRef MemorySystem::GetPointerForRasterizerCache(VAddr addr) const {
 
 void MemorySystem::RegisterPageTable(std::shared_ptr<PageTable> page_table) {
     impl->page_table_list.push_back(page_table);
+}
+
+FastmemArena* MemorySystem::GetFastmemArena(PageTable& page_table) {
+    if (page_table.pointers.fastmem != nullptr) {
+        return page_table.pointers.fastmem;
+    }
+    if (!impl->fastmem_wanted || impl->fastmem_failed) {
+        return nullptr;
+    }
+    auto arena = std::make_shared<FastmemArena>(impl->shared_ram);
+    if (!arena->Valid()) {
+        impl->fastmem_failed = true;
+        return nullptr;
+    }
+    page_table.fastmem_arena = arena;
+    page_table.pointers.fastmem = arena.get();
+    arena->MarkAllDirty();
+    arena->Sync(page_table.GetPointerArray().data());
+    LOG_INFO(HW_Memory,
+             "Fastmem: an address space at {} with {} pieces of {} KiB of the console's RAM mapped",
+             fmt::ptr(arena->Base()), arena->MappedPieces(), arena->PieceSize() / 1024);
+    return arena.get();
+}
+
+u32 MemorySystem::FastmemPieceSize() const {
+    return impl->fastmem_wanted && !impl->fastmem_failed
+               ? static_cast<u32>(Common::HostMappingGranularity())
+               : 0;
+}
+
+void MemorySystem::SyncFastmem(PageTable& page_table) {
+    if (page_table.pointers.fastmem != nullptr) {
+        page_table.pointers.fastmem->Sync(page_table.GetPointerArray().data());
+    }
 }
 
 void MemorySystem::UnregisterPageTable(std::shared_ptr<PageTable> page_table) {
@@ -1040,6 +1137,11 @@ void MemorySystem::RasterizerMarkRegionCached(PAddr start, u32 size, bool cached
                 }
             }
         }
+    }
+    // Pages the GPU's cache owns now are taken out of the fastmem arenas (an access faults and
+    // takes the page table path, which flushes the cache), those it let go are put back.
+    for (auto& page_table : impl->page_table_list) {
+        SyncFastmem(*page_table);
     }
 }
 

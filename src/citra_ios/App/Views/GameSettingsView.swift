@@ -178,6 +178,7 @@ struct GameSettingsView: View {
 
             Section {
                 OverrideToggle("CPU JIT", value: $overrides.cpuJIT)
+                OverrideToggle("Fastmem (Experimental)", value: $overrides.fastmem)
                 OverrideToggle("Simulate 3DS GPU Timing", value: $overrides.simulateGPUTimings)
                 OverridePicker("GPU Timing Strength", value: $overrides.gpuTimingPercent,
                                options: [100, 150, 200, 300, 400, 600]) { "\($0)%" }

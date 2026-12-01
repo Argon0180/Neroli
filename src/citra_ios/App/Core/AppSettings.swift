@@ -241,6 +241,7 @@ final class AppSettings: ObservableObject {
 
     // CPU
     @Published var cpuJIT: Bool { didSet { save(cpuJIT, "cpuJIT") } }
+    @Published var fastmem: Bool { didSet { save(fastmem, "fastmem") } }
     /// Compile the game code seen in earlier runs ahead of time (fewer stutters in known scenes).
     @Published var jitWarmup: Bool { didSet { save(jitWarmup, "jitWarmup") } }
     /// Read the game into memory (decompressed) before it starts.
@@ -525,6 +526,7 @@ final class AppSettings: ObservableObject {
         useMotion = value("useMotion", true)
 
         cpuJIT = value("cpuJIT", true)
+        fastmem = value("fastmem", false)
         jitWarmup = value("jitWarmup", true)
         preloadGame = value("preloadGame", false)
         preloadGameCompressed = value("preloadGameCompressed", false)
@@ -720,6 +722,7 @@ final class AppSettings: ObservableObject {
         config.stereoDepth = stereoDepth
         config.swapEyes3D = swapEyes3D
         config.useCPUJIT = cpuJIT
+        config.fastmem = fastmem
         config.jitWarmup = jitWarmup
         config.preloadGame = preloadGame
         config.preloadGameCompressed = preloadGameCompressed

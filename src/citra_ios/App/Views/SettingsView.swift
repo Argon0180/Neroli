@@ -156,6 +156,8 @@ struct GeneralSettingsView: View {
                 }
                 Toggle("CPU JIT", isOn: $settings.cpuJIT)
                     .disabled(!AZEmulator.isJITAvailable)
+                Toggle("Fastmem (Experimental)", isOn: $settings.fastmem)
+                    .disabled(!settings.cpuJIT)
                 Toggle("JIT Warm-Up", isOn: $settings.jitWarmup)
                     .disabled(!settings.cpuJIT)
                 Toggle("Preload Game into Memory", isOn: $settings.preloadGame)
@@ -175,6 +177,7 @@ struct GeneralSettingsView: View {
                         HelpItem("Test the JIT Helper / Check the Connection", "Report what the helper and the debug service answer, to find out why JIT does not turn on."),
                         HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
                         HelpItem("CPU JIT", "Runs the game's code through the recompiler (much faster). Only available while JIT is enabled."),
+                        HelpItem("Fastmem (Experimental)", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
                         HelpItem("JIT Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame, so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
                         HelpItem("Preload Game into Memory", "Reads the whole game into memory when it starts (a compressed game decompressed), so it is never read from storage while playing. Starting takes a few seconds longer and it uses as much memory as the game is big; a game too big for the memory iOS leaves the app is read as usual, with a message."),
                         HelpItem("Keep Compressed in Memory", "Keeps a compressed game (.zcci, .zcxi) in memory as it is stored: much less memory and a faster start, still decompressed as the game reads it."),

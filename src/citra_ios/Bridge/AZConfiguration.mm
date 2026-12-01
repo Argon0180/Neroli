@@ -9,6 +9,7 @@
 + (instancetype)defaultConfiguration {
     AZConfiguration* config = [[AZConfiguration alloc] init];
     config.useCPUJIT = YES;
+    config.fastmem = NO;
     config.jitWarmup = YES;
     config.preloadGame = NO;
     config.preloadGameCompressed = NO;

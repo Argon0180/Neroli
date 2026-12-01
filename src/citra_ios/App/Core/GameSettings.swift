@@ -32,6 +32,7 @@ struct GameOverrides: Codable, Equatable {
     var vertexFastFunctions: Bool?
     var vertexFastMath: Bool?
     var cpuJIT: Bool?
+    var fastmem: Bool?
     var simulateGPUTimings: Bool?
     var gpuTimingPercent: Int?
     var gpuTimingMinMs: Int? // tenths of a ms; older saves held whole ms (under 100)
@@ -131,6 +132,7 @@ struct GameOverrides: Codable, Equatable {
         if let vertexFastFunctions { config.vertexFastFunctions = vertexFastFunctions }
         if let vertexFastMath { config.vertexFastMath = vertexFastMath }
         if let cpuJIT { config.useCPUJIT = cpuJIT }
+        if let fastmem { config.fastmem = fastmem }
         if let simulateGPUTimings { config.simulateGPUTimings = simulateGPUTimings }
         if let gpuTimingPercent { config.gpuTimingPercent = gpuTimingPercent }
         if let gpuTimingMinMs { config.gpuTimingMinMs = gpuTimingMinMs > 0 && gpuTimingMinMs < 100 ? gpuTimingMinMs * 10 : gpuTimingMinMs }

@@ -478,6 +478,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     loader/ncch.h
     loader/smdh.cpp
     loader/smdh.h
+    fastmem_arena.cpp
+    fastmem_arena.h
     memory.cpp
     memory.h
     movie.cpp

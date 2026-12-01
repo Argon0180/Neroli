@@ -30,6 +30,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 
 // CPU
 @property(nonatomic) BOOL useCPUJIT;
+/// With the CPU JIT: the game's memory is reached directly at its own addresses (one host
+/// instruction for most loads and stores) instead of through the page table (fastmem).
+@property(nonatomic) BOOL fastmem;
 /// With the CPU JIT: the blocks of game code compiled in earlier runs of a game are compiled
 /// ahead of time, while the game waits for the next frame, instead of when it first needs them.
 @property(nonatomic) BOOL jitWarmup;

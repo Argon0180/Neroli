@@ -219,6 +219,29 @@ MemoryRegionInfo::IntervalSet MemoryRegionInfo::HeapAllocate(u32 size) {
     return result;
 }
 
+MemoryRegionInfo::IntervalSet MemoryRegionInfo::HeapAllocateAligned(u32 size, u32 target,
+                                                                    u32 alignment) {
+    ASSERT(!is_locked);
+
+    for (auto iter = free_blocks.rbegin(); iter != free_blocks.rend(); ++iter) {
+        if (iter->upper() - iter->lower() < size) {
+            continue;
+        }
+        const u32 highest = iter->upper() - size;
+        const u32 shift = (highest - target) & (alignment - 1);
+        if (highest - iter->lower() < shift) {
+            continue;
+        }
+        const u32 start = highest - shift;
+        IntervalSet result;
+        result += Interval(start, start + size);
+        free_blocks -= result;
+        used += size;
+        return result;
+    }
+    return {};
+}
+
 bool MemoryRegionInfo::LinearAllocate(u32 offset, u32 size) {
     ASSERT(!is_locked);
 
