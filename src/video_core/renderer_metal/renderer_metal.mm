@@ -3370,6 +3370,7 @@ void RendererMetal::ApplyTemporalAA() {
     if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
         taa_reset = true;
         taa_failed = false;
+        rasterizer.PauseJitter(false); // The jitter test alone (Diagnostics) keeps it
         return;
     }
     id<MTLTexture> color = screen.texture;
@@ -3388,22 +3389,27 @@ void RendererMetal::ApplyTemporalAA() {
     if (screen.depth == nil || screen.motion == nil || game_motion_pipeline == nil ||
         depth_layout_pipeline == nil) {
         // Without the game's depth and motion of this picture: as it is, and the history starts
-        // over once they are back.
+        // over once they are back. The pictures after it get no jitter until then (nothing
+        // would take it out).
         taa_reset = true;
         taa_skipped++;
+        rasterizer.PauseJitter(true);
         return;
     }
     if (taa_output == nil || taa_output.width != color.width ||
         taa_output.height != color.height || taa_output.pixelFormat != color.pixelFormat) {
         if (taa_failed) {
+            rasterizer.PauseJitter(true);
             return;
         }
         if (!CreateTemporalAA(color)) {
             taa_failed = true;
+            rasterizer.PauseJitter(true);
             return;
         }
         taa_reset = true;
     }
+    rasterizer.PauseJitter(false);
 
     // The game's depth and motion laid out like the picture. Its texture coordinates and those
     // of the depth (and motion) map the same quad on the screen (MakeScreenVertices: u from
@@ -3994,7 +4000,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 // or a HUD over the picture, the real frame instead of the made one.
                 id<MTLTexture> mask_now = fx_overlay_mask[fx_overlay_index];
                 id<MTLTexture> mask_before = fx_overlay_mask[fx_overlay_index ^ 1];
-                if (fx_overlay_now && mask_now != nil && made_overlay_pipeline != nil) {
+                if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
+                    made_overlay_pipeline != nil) {
                     const bool before_valid =
                         mask_before != nil &&
                         fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
@@ -4023,6 +4030,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose setFragmentTexture:current atIndex:0];
                     [compose setFragmentTexture:mask_now atIndex:1];
                     [compose setFragmentTexture:before_valid ? mask_before : mask_now atIndex:2];
+                    [compose setFragmentTexture:fx_motion atIndex:3];
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                     fx_overlay_used++;

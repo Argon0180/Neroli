@@ -2380,7 +2380,7 @@ void RasterizerMetal::EndMotionFrame() {
 void RasterizerMetal::EndPicture() {
     frame_jitter = temporal_jitter;
     picture_frame++;
-    if (!GetQualityOptions().temporal_jitter) {
+    if (!GetQualityOptions().temporal_jitter || jitter_paused) {
         temporal_jitter = {0.0f, 0.0f};
         return;
     }

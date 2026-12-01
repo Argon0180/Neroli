@@ -468,25 +468,55 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
 // has text, a menu or a HUD (game_motion_layout_fs), the real frame after it is shown instead of
 // what MetalFX made. 2D changes at the game's own frame rate and is never scrambled; the 3D
 // picture around it keeps all made frames. use_fill: the mask of the frame before is valid.
+// Also next to the 2D, where the picture moves: MetalFX takes a made pixel from the real frames
+// half its motion away to either side, and where that is the 2D it made a copy of it there, moved
+// by the scene's motion (a second, broken A button beside the one of Majora's Mask while the
+// camera turns). Those pixels show the real frame as well, fading out to the motion's full length.
+static float made_overlay_mask(texture2d<float> mask_now, texture2d<float> mask_before,
+                               bool before, float2 uv) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    float value = mask_now.sample(linear_sampler, uv).r;
+    if (before) {
+        value = max(value, mask_before.sample(linear_sampler, uv).r);
+    }
+    return value;
+}
+
 fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
                                 texture2d<float> mask_now [[texture(1)]],
                                 texture2d<float> mask_before [[texture(2)]],
+                                texture2d<float> motion [[texture(3)]],
                                 constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
-    const float2 step = 0.75f / float2(mask_now.get_width(), mask_now.get_height());
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 size = float2(mask_now.get_width(), mask_now.get_height());
+    const float2 step = 0.75f / size;
+    const bool before = u.use_fill != 0;
     float m = 0.0f;
     for (int i = 0; i < 4; ++i) {
         const float2 offset = float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
-        m = max(m, mask_now.sample(linear_sampler, in.tex_coord + offset).r);
-        if (u.use_fill != 0) {
-            m = max(m, mask_before.sample(linear_sampler, in.tex_coord + offset).r);
+        m = max(m, made_overlay_mask(mask_now, mask_before, before, in.tex_coord + offset));
+    }
+    float alpha = smoothstep(0.0f, 0.5f, m);
+    if (alpha < 0.99f) {
+        // The motion of this pixel (pixels of the motion input, the mask's size), to either side.
+        const float2 d = motion.sample(nearest_sampler, in.tex_coord).rg / size;
+        if (dot(d * size, d * size) > 1.0f) {
+            for (int i = 1; i <= 4; ++i) {
+                const float t = 0.25f * float(i);
+                const float weight = t <= 0.5f ? 1.0f : (t < 1.0f ? 0.6f : 0.3f);
+                const float near =
+                    max(made_overlay_mask(mask_now, mask_before, before, in.tex_coord + t * d),
+                        made_overlay_mask(mask_now, mask_before, before, in.tex_coord - t * d));
+                alpha = max(alpha, weight * smoothstep(0.0f, 0.5f, near));
+            }
         }
     }
-    if (m < 0.01f) {
+    if (alpha < 0.01f) {
         discard_fragment();
     }
     const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
-    return float4(real.sample(linear_sampler, uv).rgb, smoothstep(0.0f, 0.5f, m));
+    return float4(real.sample(linear_sampler, uv).rgb, alpha);
 }
 
 // Temporal anti-aliasing: where the picture has text, menus or HUDs (the 2D mask, half a pixel of

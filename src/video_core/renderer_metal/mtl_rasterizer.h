@@ -269,6 +269,12 @@ public:
         jitter_targets = {};
         jitter_exclude = nil;
     }
+    /// No jitter from the next picture on (a zero offset) while temporal anti-aliasing cannot
+    /// take it out again: pictures without the game's depth or motion (a title screen) showed
+    /// it as it was, the picture trembling.
+    void PauseJitter(bool paused) {
+        jitter_paused = paused;
+    }
     /// The color buffer the bottom screen's 3D is drawn in (ScreenInfo::scene_color), which gets
     /// no jitter: temporal anti-aliasing covers only the top screen.
     void SetJitterExclude(id<MTLTexture> color) {
@@ -390,6 +396,7 @@ private:
     /// down, -0.5 to 0.5; QualityOptions::temporal_jitter), and its place in the sequence.
     std::array<f32, 2> temporal_jitter{};
     std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
+    bool jitter_paused = false;        ///< PauseJitter
     std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
