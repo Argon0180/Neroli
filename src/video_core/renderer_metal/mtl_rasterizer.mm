@@ -627,9 +627,32 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
     u8 motion_output = 0;
     if (motion_pass) {
-        if (layer_draw && over_scene && samples_scene) {
+        // A layer over (nearly) the whole picture (a fog, a tint, a glow drawn as one quad over the
+        // screen) is no HUD: flat as 2D, with the 2D mark it hid all of the picture from frame
+        // generation and temporal anti-aliasing (Dragon Quest VIII). Its vertices are known on
+        // the software vertex path: where they cover more than 80% of the screen it keeps the
+        // motion behind it.
+        bool covers_screen = false;
+        if (layer_draw && over_scene && hw_draw == nullptr && !vertex_batch.empty()) {
+            f32 left = 1.0f, right = -1.0f, bottom = 1.0f, top = -1.0f;
+            for (const auto& vertex : vertex_batch) {
+                const Common::Vec4f& p = vertex.position;
+                if (!(p.w > 1e-6f)) {
+                    continue;
+                }
+                const f32 x = std::clamp(p.x / p.w, -1.0f, 1.0f);
+                const f32 y = std::clamp(p.y / p.w, -1.0f, 1.0f);
+                left = std::min(left, x);
+                right = std::max(right, x);
+                bottom = std::min(bottom, y);
+                top = std::max(top, y);
+            }
+            covers_screen = right > left && top > bottom &&
+                            (right - left) * (top - bottom) >= 0.8f * 4.0f;
+        }
+        if (layer_draw && over_scene && (samples_scene || covers_screen)) {
             motion_output = 0;
-            layer_counts[2]++;
+            layer_counts[covers_screen ? 4 : 2]++;
         } else if (layer_draw && over_scene && !hw_without_motion) {
             motion_output = 3;
             const bool tested =
@@ -2189,10 +2212,11 @@ void RasterizerMetal::EndMotionFrame() {
                  "without the depth test and {} with it (2D marked where flat, else their own "
                  "motion), {} made from the 3D picture (bloom, filters: its motion stays), {} "
                  "without depth into a color buffer the 3D scene was not drawn into this "
-                 "frame (no motion there); the 2D of another color buffer merged into the "
+                 "frame (no motion there), {} over nearly the whole picture (a fog, a tint: "
+                 "the motion behind stays); the 2D of another color buffer merged into the "
                  "motion at {} display transfers",
                  layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3],
-                 motion_merges);
+                 layer_counts[4], motion_merges);
         layer_counts.fill(0);
         motion_merges = 0;
     }

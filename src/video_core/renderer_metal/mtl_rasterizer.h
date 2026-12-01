@@ -414,7 +414,7 @@ private:
     u32 jitter_stats_frames = 0;
     /// Draws over the picture since the last log: without and with the depth test, made from the
     /// 3D picture, and without depth into a color buffer that has no motion this frame.
-    std::array<u32, 4> layer_counts{};
+    std::array<u32, 5> layer_counts{};
 
     /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
     bool CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit);
