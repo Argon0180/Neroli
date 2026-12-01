@@ -432,13 +432,8 @@ struct GameMotionOut {
     float mask [[color(1)]];
 };
 
-// With u.use_fill (temporal anti-aliasing's reactive mask), layers over the picture with their
-// own motion (z of the motion: 1 + their depth, with frame generation's depth on) get 0.5: a
-// small sprite over the scene (a speech bubble bobbing over a character) takes half as much of
-// the scaler's history, whose edges otherwise sparkled. 2D stays 1.
 fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
-                                             texture2d<float> motion [[texture(0)]],
-                                             constant PresentUniforms& u [[buffer(1)]]) {
+                                             texture2d<float> motion [[texture(0)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float2 jx = dfdx(in.tex_coord);
     const float2 jy = dfdy(in.tex_coord);
@@ -455,9 +450,6 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
                              : 0.0f);
     }
     out.mask = mark;
-    if (u.use_fill != 0 && mark == 0.0f && motion.sample(nearest_sampler, in.tex_coord).b >= 1.0f) {
-        out.mask = 0.5f;
-    }
     if (abs(m.x) > 10000.0f) {
         return out;
     }
@@ -512,7 +504,7 @@ fragment float4 taa_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> rea
             float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
         m = max(m, mask.sample(nearest_sampler, in.tex_coord + offset).r);
     }
-    if (m < 0.75f) { // 2D only (1), not the layers of the reactive mask (0.5)
+    if (m < 0.5f) {
         discard_fragment();
     }
     return float4(real.sample(nearest_sampler, in.tex_coord).rgb, 1.0f);
