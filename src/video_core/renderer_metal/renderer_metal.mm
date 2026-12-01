@@ -3356,16 +3356,21 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color) {
 void RendererMetal::ApplyTemporalAA() {
     const QualityOptions& options = GetQualityOptions();
     ScreenInfo& screen = screen_infos[0];
+    // The color buffer the top screen's picture was drawn in: frames of the game's motion end
+    // when it is copied out, and the jitter goes to it (not to the bottom screen's).
+    if (options.game_motion) {
+        rasterizer.SetJitterTarget(screen.scene_color);
+        if (screen_infos[2].scene_color != nil &&
+            screen_infos[2].scene_color != screen.scene_color) {
+            rasterizer.SetJitterExclude(screen_infos[2].scene_color);
+        }
+    } else {
+        rasterizer.ClearJitterTargets();
+    }
     if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
         taa_reset = true;
         taa_failed = false;
-        rasterizer.ClearJitterTargets();
         return;
-    }
-    // The jitter goes to the color buffer this picture was drawn in, not to the bottom screen's.
-    rasterizer.SetJitterTarget(screen.scene_color);
-    if (screen_infos[2].scene_color != nil && screen_infos[2].scene_color != screen.scene_color) {
-        rasterizer.SetJitterExclude(screen_infos[2].scene_color);
     }
     id<MTLTexture> color = screen.texture;
     if (color == nil) {

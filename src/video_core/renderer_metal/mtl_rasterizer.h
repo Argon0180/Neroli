@@ -273,6 +273,9 @@ public:
     /// A picture of the top screen is done: its jitter is FrameJitter, the next one gets the next
     /// of the sequence.
     void EndPicture();
+    /// A frame of the game's motion vectors ends: its positions become those of the frame before.
+    void EndMotionFrame();
+    u32 refreshes_without_motion_end = 0;
     u64 pictures_copied = 0; ///< Fresh copies at display transfers (DepthSnapshot::picture)
 
 private:

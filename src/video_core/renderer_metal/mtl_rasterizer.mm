@@ -1846,80 +1846,18 @@ bool RasterizerMetal::EndOverlayFrame() {
     // Nothing of the 3D picture moved (FrameStill).
     frame_still = frame_still_draws > 0 && frame_moved_draws == 0;
     frame_still_draws = frame_moved_draws = 0;
-    // The game's motion vectors: this frame's positions are the next one's frame before.
-    if (GetQualityOptions().game_motion) {
-        std::swap(motion_before, motion_now);
-        motion_now.clear();
-        std::swap(hw_motion_before, hw_motion_now);
-        std::swap(hw_uniforms_before, hw_uniforms_now);
-        hw_uniforms_now.clear();
-        hw_motion_now.clear();
-        hw_motion_used = 0;
-        if (hw_motion_full) {
-            // A bigger buffer for the next frames (the positions kept so far are lost with it).
-            hw_motion_full = false;
-            if (hw_motion_capacity < 4 * 1024 * 1024) {
-                hw_motion_capacity *= 2;
-                hw_motion_buffer = nil;
-                LOG_INFO(Render, "Game motion vectors: room for {} vertices a frame on the GPU",
-                         hw_motion_capacity);
-            }
-        }
-        // Meshes drawn a different number of times than in the frame before: their draws after
-        // the change may take the positions of their neighbors (blocks of wrong motion).
-        for (const auto& [key, draws] : motion_draw_counts) {
-            const auto it = motion_draw_counts_before.find(key);
-            if (it != motion_draw_counts_before.end() && it->second != draws) {
-                motion_count_changes += std::min(draws, it->second);
-            }
-        }
-        std::swap(motion_draw_counts_before, motion_draw_counts);
-        motion_draw_counts.clear();
-        motion_moved_counts.clear();
-        motion_frame++;
-        if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
-            LOG_INFO(Render,
-                     "Game motion vectors: {} of {} software vertex draws found their positions "
-                     "of the frame before",
-                     motion_matched, motion_matched + motion_unmatched);
-            motion_matched = motion_unmatched = 0;
-        }
-        if (motion_frame % 300 == 0 && hw_motion_matched + hw_motion_unmatched > 0) {
-            LOG_INFO(Render,
-                     "Game motion vectors: {} of {} hardware vertex shader draws found their "
-                     "positions of the frame before ({} of them with their vertices at another "
-                     "address); {} draws of meshes drawn a different number of times than in "
-                     "the frame before; {} layers over the picture with vertices written anew "
-                     "kept the motion behind them, {} more were the only ones with their texture "
-                     "and kept their own; {} draws took the positions of the one before or after "
-                     "them (one of their kind left out)",
-                     hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
-                     motion_count_changes, hw_motion_rewritten, hw_motion_textured,
-                     hw_motion_shifted);
-            hw_motion_matched = hw_motion_unmatched = 0;
-            hw_motion_moved = 0;
-            hw_motion_rewritten = 0;
-            hw_motion_textured = 0;
-            hw_motion_shifted = 0;
-            motion_count_changes = 0;
-        }
-        if (motion_frame % 600 == 0 &&
-            std::any_of(layer_counts.begin(), layer_counts.end(), [](u32 n) { return n > 0; })) {
-            LOG_INFO(Render,
-                     "Game motion vectors: draws over the picture in the last 600 frames: {} "
-                     "without the depth test and {} with it (2D marked where flat, else their own "
-                     "motion), {} made from the 3D picture (bloom, filters: its motion stays), {} "
-                     "without depth into a color buffer the 3D scene was not drawn into this "
-                     "frame (no motion there); the 2D of another color buffer merged into the "
-                     "motion at {} display transfers",
-                     layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3],
-                     motion_merges);
-            layer_counts.fill(0);
-            motion_merges = 0;
-        }
-        if (motion_textures.size() > 32) {
-            motion_textures.clear(); // Old color buffers; the ones in use are made again
-        }
+    // The game's motion vectors: this frame's positions are the next one's frame before. With
+    // the top screen's color buffer known, a frame of them ends when its picture is copied out
+    // (SnapshotDepth): a game at 30 FPS may spread a picture's draws over two refreshes, and its
+    // second half was matched to its first (wrong motion where nothing moved, and temporal
+    // anti-aliasing threw its history away there: Dragon Quest VIII's edges flickered). At the
+    // refresh while it is not known, or when no picture was copied out for a few refreshes.
+    bool motion_target_known = false;
+    for (const auto& target : jitter_targets) {
+        motion_target_known |= target != nil;
+    }
+    if (!motion_target_known || ++refreshes_without_motion_end > 3) {
+        EndMotionFrame();
     }
     const bool changed = overlay_hash != overlay_hash_before;
     overlay_hash_before = overlay_hash;
@@ -2184,6 +2122,85 @@ fragment float4 motion_merge_fs(float4 position [[position]],
     return true;
 }
 
+void RasterizerMetal::EndMotionFrame() {
+    refreshes_without_motion_end = 0;
+    if (!GetQualityOptions().game_motion) {
+        return;
+    }
+    std::swap(motion_before, motion_now);
+    motion_now.clear();
+    std::swap(hw_motion_before, hw_motion_now);
+    std::swap(hw_uniforms_before, hw_uniforms_now);
+    hw_uniforms_now.clear();
+    hw_motion_now.clear();
+    hw_motion_used = 0;
+    if (hw_motion_full) {
+        // A bigger buffer for the next frames (the positions kept so far are lost with it).
+        hw_motion_full = false;
+        if (hw_motion_capacity < 4 * 1024 * 1024) {
+            hw_motion_capacity *= 2;
+            hw_motion_buffer = nil;
+            LOG_INFO(Render, "Game motion vectors: room for {} vertices a frame on the GPU",
+                     hw_motion_capacity);
+        }
+    }
+    // Meshes drawn a different number of times than in the frame before: their draws after
+    // the change may take the positions of their neighbors (blocks of wrong motion).
+    for (const auto& [key, draws] : motion_draw_counts) {
+        const auto it = motion_draw_counts_before.find(key);
+        if (it != motion_draw_counts_before.end() && it->second != draws) {
+            motion_count_changes += std::min(draws, it->second);
+        }
+    }
+    std::swap(motion_draw_counts_before, motion_draw_counts);
+    motion_draw_counts.clear();
+    motion_moved_counts.clear();
+    motion_frame++;
+    if (motion_frame % 300 == 0 && motion_matched + motion_unmatched > 0) {
+        LOG_INFO(Render,
+                 "Game motion vectors: {} of {} software vertex draws found their positions "
+                 "of the frame before",
+                 motion_matched, motion_matched + motion_unmatched);
+        motion_matched = motion_unmatched = 0;
+    }
+    if (motion_frame % 300 == 0 && hw_motion_matched + hw_motion_unmatched > 0) {
+        LOG_INFO(Render,
+                 "Game motion vectors: {} of {} hardware vertex shader draws found their "
+                 "positions of the frame before ({} of them with their vertices at another "
+                 "address); {} draws of meshes drawn a different number of times than in "
+                 "the frame before; {} layers over the picture with vertices written anew "
+                 "kept the motion behind them, {} more were the only ones with their texture "
+                 "and kept their own; {} draws took the positions of the one before or after "
+                 "them (one of their kind left out)",
+                 hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
+                 motion_count_changes, hw_motion_rewritten, hw_motion_textured,
+                 hw_motion_shifted);
+        hw_motion_matched = hw_motion_unmatched = 0;
+        hw_motion_moved = 0;
+        hw_motion_rewritten = 0;
+        hw_motion_textured = 0;
+        hw_motion_shifted = 0;
+        motion_count_changes = 0;
+    }
+    if (motion_frame % 600 == 0 &&
+        std::any_of(layer_counts.begin(), layer_counts.end(), [](u32 n) { return n > 0; })) {
+        LOG_INFO(Render,
+                 "Game motion vectors: draws over the picture in the last 600 frames: {} "
+                 "without the depth test and {} with it (2D marked where flat, else their own "
+                 "motion), {} made from the 3D picture (bloom, filters: its motion stays), {} "
+                 "without depth into a color buffer the 3D scene was not drawn into this "
+                 "frame (no motion there); the 2D of another color buffer merged into the "
+                 "motion at {} display transfers",
+                 layer_counts[0], layer_counts[1], layer_counts[2], layer_counts[3],
+                 motion_merges);
+        layer_counts.fill(0);
+        motion_merges = 0;
+    }
+    if (motion_textures.size() > 32) {
+        motion_textures.clear(); // Old color buffers; the ones in use are made again
+    }
+}
+
 void RasterizerMetal::EndPicture() {
     frame_jitter = temporal_jitter;
     picture_frame++;
@@ -2228,13 +2245,14 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
     // The top screen's picture copied out from its color buffer, drawn since the last copy:
     // the picture is done, with the jitter it was drawn with, and the next one gets the next.
     const std::array<f32, 2> copied_jitter = temporal_jitter;
+    bool top_picture = false;
     if (best != nullptr) {
         for (const auto& target : jitter_targets) {
-            if (target != nil && target == best->color) {
-                EndPicture();
-                break;
-            }
+            top_picture |= target != nil && target == best->color;
         }
+    }
+    if (top_picture) {
+        EndPicture();
     }
     const PAddr output = config.GetPhysicalOutputAddress();
     const PAddr input = config.GetPhysicalInputAddress();
@@ -2407,6 +2425,11 @@ void RasterizerMetal::SnapshotDepth(const Pica::DisplayTransferConfig& config) {
         }
     }
     depth_candidates.fill({});
+    // The top screen's picture is out, with its motion copied: the next draws are the next frame
+    // of the game's motion vectors (see EndOverlayFrame).
+    if (top_picture) {
+        EndMotionFrame();
+    }
 }
 
 void RasterizerMetal::FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer_addr,
