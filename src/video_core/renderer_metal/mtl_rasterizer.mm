@@ -626,13 +626,24 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     }
     const bool hw_without_motion = hw_draw != nullptr && !hw_draw->motion;
     u8 motion_output = 0;
+    bool covering_layer = false; ///< A layer over nearly the whole picture (no 2D mark)
     if (motion_pass) {
         // A layer over (nearly) the whole picture (a fog, a tint, a glow drawn as one quad over the
         // screen) is no HUD: flat as 2D, with the 2D mark it hid all of the picture from frame
         // generation and temporal anti-aliasing (Dragon Quest VIII). Its vertices are known on
         // the software vertex path: where they cover more than 80% of the screen it keeps the
         // motion behind it.
+        // With a hardware vertex shader, from the GPU's measure of the same draw in a frame
+        // before (DispatchLayerProbes), by the key of its motion positions.
         bool covers_screen = false;
+        if (layer_draw && over_scene && hw_draw != nullptr && hw_draw->motion &&
+            !hw_covering.empty()) {
+            const u64 base_key = HardwareMotionBaseKey(hw_draw->vertex_info.vs_input_index_max -
+                                                       hw_draw->vertex_info.vs_input_index_min + 1);
+            const auto drawn = motion_draw_counts.find(base_key);
+            covers_screen = hw_covering.contains(Common::HashCombine(
+                base_key, drawn != motion_draw_counts.end() ? drawn->second : 0u));
+        }
         if (layer_draw && over_scene && hw_draw == nullptr && !vertex_batch.empty()) {
             f32 left = 1.0f, right = -1.0f, bottom = 1.0f, top = -1.0f;
             for (const auto& vertex : vertex_batch) {
@@ -652,6 +663,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
         if (layer_draw && over_scene && (samples_scene || covers_screen)) {
             motion_output = 0;
+            covering_layer = covers_screen;
             layer_counts[covers_screen ? 4 : 2]++;
         } else if (layer_draw && over_scene && !hw_without_motion) {
             motion_output = 3;
@@ -958,7 +970,12 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     // before (MSL::VSHardwareMotion). The buffers are bound whenever the program has the motion
     // outputs; with no flags it reads and writes nothing.
     Pica::Shader::Generator::MSL::VSHardwareMotion hw_motion{};
-    if (hw_draw != nullptr && hw_draw->motion && (motion_output == 1 || motion_output == 3)) {
+    // A layer found over nearly the whole picture keeps writing its positions: they are measured
+    // again each frame (its pixels keep the motion behind them all the same).
+    const bool hw_covering_layer = hw_draw != nullptr && covering_layer;
+    const bool hw_layer = motion_output == 3 || hw_covering_layer;
+    if (hw_draw != nullptr && hw_draw->motion &&
+        (motion_output == 1 || motion_output == 3 || hw_covering_layer)) {
         using namespace Pica::Shader::Generator::MSL;
         const u32 count =
             hw_draw->vertex_info.vs_input_index_max - hw_draw->vertex_info.vs_input_index_min + 1;
@@ -977,12 +994,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion_used = 0;
         }
         if (hw_motion_buffer != nil) {
-            const auto& attributes = regs.pipeline.vertex_attributes;
-            u64 draw_key = Common::HashCombine(
-                0x4A12'D000'0000'0000ULL, static_cast<u64>(attributes.GetPhysicalBaseAddress()),
-                static_cast<u64>(regs.pipeline.index_array.offset.Value()),
-                static_cast<u64>(regs.pipeline.num_vertices),
-                static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
+            u64 draw_key = HardwareMotionBaseKey(count);
             const u32 ordinal = motion_draw_counts[draw_key]++;
             const u64 base_key = draw_key; ///< Without the count
             // The only draw of its kind in this frame so far and in the frame before: it cannot
@@ -996,7 +1008,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             // is not the only one of its kind (the ripples all show the same texture).
             u64 textured_key = 0;
             bool only_one_textured = false;
-            if (motion_output == 3) {
+            if (hw_layer) {
                 const u64 textured_base = Common::HashCombine(
                     0x4A14'D000'0000'0000ULL, draw_key,
                     static_cast<u64>(regs.texturing.texture0.address.Value()));
@@ -1116,6 +1128,12 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                 }
                 hw_motion.write_offset = offset;
                 hw_motion.flags |= VS_MOTION_WRITE;
+                // Few vertices (a quad, a strip): the indices of the draw's range are all its
+                // own, none left from another draw in this slot.
+                if (hw_layer && count <= 64 && layer_probes.size() < 1024) {
+                    layer_probes.push_back({offset, count});
+                    layer_probe_keys.push_back(draw_key);
+                }
             } else {
                 hw_motion_full = true;
             }
@@ -2025,6 +2043,124 @@ bool RasterizerMetal::SnapshotsWanted() const {
            GetQualityOptions().game_motion;
 }
 
+u64 RasterizerMetal::HardwareMotionBaseKey(u32 count) const {
+    const auto& attributes = regs.pipeline.vertex_attributes;
+    return Common::HashCombine(
+        0x4A12'D000'0000'0000ULL, static_cast<u64>(attributes.GetPhysicalBaseAddress()),
+        static_cast<u64>(regs.pipeline.index_array.offset.Value()),
+        static_cast<u64>(regs.pipeline.num_vertices),
+        static_cast<u64>(regs.vs.main_offset.Value()), static_cast<u64>(count));
+}
+
+void RasterizerMetal::DispatchLayerProbes() {
+    if (layer_probes.empty() || hw_motion_buffer == nil || layer_probe_failed) {
+        layer_probes.clear();
+        layer_probe_keys.clear();
+        return;
+    }
+    id<MTLDevice> device = hw_motion_buffer.device;
+    if (layer_probe_pipeline == nil) {
+        static constexpr const char* source = R"(
+#include <metal_stdlib>
+using namespace metal;
+// The box in normalized device coordinates of the clip positions a draw kept (left, bottom,
+// right, top), inside the screen.
+kernel void layer_probe(device const float4* positions [[buffer(0)]],
+                        device const uint2* probes [[buffer(1)]],
+                        device float4* boxes [[buffer(2)]],
+                        constant uint& n [[buffer(3)]],
+                        uint i [[thread_position_in_grid]]) {
+    if (i >= n) {
+        return;
+    }
+    const uint2 probe = probes[i];
+    float4 box = float4(1.0f, 1.0f, -1.0f, -1.0f);
+    for (uint v = 0; v < probe.y; ++v) {
+        const float4 p = positions[probe.x + v];
+        if (p.w > 1e-6f) {
+            const float2 q = clamp(p.xy / p.w, -1.0f, 1.0f);
+            box.xy = min(box.xy, q);
+            box.zw = max(box.zw, q);
+        }
+    }
+    boxes[i] = box;
+}
+)";
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:@(source)
+                                                      options:[MTLCompileOptions new]
+                                                        error:&error];
+        if (library != nil) {
+            id<MTLFunction> function = [library newFunctionWithName:@"layer_probe"];
+            layer_probe_pipeline = [device newComputePipelineStateWithFunction:function
+                                                                         error:&error];
+        }
+        layer_probe_queue = [device newCommandQueue];
+        layer_probe_event = [device newEvent];
+        if (layer_probe_pipeline == nil || layer_probe_queue == nil || layer_probe_event == nil) {
+            layer_probe_failed = true;
+            LOG_WARNING(Render,
+                        "Game motion vectors: no layer measure ({}), layers over the whole "
+                        "picture drawn with hardware shaders get the 2D mark",
+                        error ? error.localizedDescription.UTF8String : "unknown error");
+            layer_probes.clear();
+            layer_probe_keys.clear();
+            return;
+        }
+        layer_probe_queue.label = @"game motion layer measure";
+    }
+    const u32 n = static_cast<u32>(layer_probes.size());
+    id<MTLBuffer> probes = [device newBufferWithBytes:layer_probes.data()
+                                               length:n * sizeof(layer_probes[0])
+                                              options:MTLResourceStorageModeShared];
+    id<MTLBuffer> boxes = [device newBufferWithLength:n * 4 * sizeof(f32)
+                                              options:MTLResourceStorageModeShared];
+    layer_probes.clear();
+    std::vector<u64> keys = std::move(layer_probe_keys);
+    layer_probe_keys.clear();
+    if (probes == nil || boxes == nil) {
+        return;
+    }
+    // The positions are written without hazard tracking: the measure waits for all of this
+    // frame's work so far on the GPU, on a queue of its own (the emulator's queue never waits
+    // for it).
+    scheduler.EndEncoding();
+    [scheduler.CommandBuffer() encodeSignalEvent:layer_probe_event value:++layer_probe_value];
+    id<MTLCommandBuffer> command_buffer = [layer_probe_queue commandBuffer];
+    command_buffer.label = @"game motion layer measure";
+    [command_buffer encodeWaitForEvent:layer_probe_event value:layer_probe_value];
+    id<MTLComputeCommandEncoder> encoder = [command_buffer computeCommandEncoder];
+    [encoder setComputePipelineState:layer_probe_pipeline];
+    [encoder setBuffer:hw_motion_buffer offset:0 atIndex:0];
+    [encoder setBuffer:probes offset:0 atIndex:1];
+    [encoder setBuffer:boxes offset:0 atIndex:2];
+    [encoder setBytes:&n length:sizeof(n) atIndex:3];
+    constexpr NSUInteger group = 64;
+    [encoder dispatchThreadgroups:MTLSizeMake((n + group - 1) / group, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(group, 1, 1)];
+    [encoder endEncoding];
+    const std::shared_ptr<LayerProbeResults> results = layer_probe_results;
+    [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
+      if (buffer.status != MTLCommandBufferStatusCompleted) {
+          return;
+      }
+      const f32* box = static_cast<const f32*>(boxes.contents);
+      std::vector<u64> covering;
+      for (std::size_t i = 0; i < keys.size(); ++i, box += 4) {
+          // Over more than 80% of the screen, as on the software vertex path (Draw).
+          const f32 width = box[2] - box[0];
+          const f32 height = box[3] - box[1];
+          if (width > 0.0f && height > 0.0f && width * height >= 0.8f * 4.0f) {
+              covering.push_back(keys[i]);
+          }
+      }
+      std::scoped_lock lock{results->mutex};
+      results->covering = std::move(covering);
+      results->ready = true;
+    }];
+    [command_buffer commit];
+}
+
 bool RasterizerMetal::EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target) {
     if (depth_copy_pipeline == nil) {
         if (depth_copy_failed) {
@@ -2149,6 +2285,22 @@ void RasterizerMetal::EndMotionFrame() {
     refreshes_without_motion_end = 0;
     if (!GetQualityOptions().game_motion) {
         return;
+    }
+    // Before the positions buffer may be made anew below. A frame without such layers forgets
+    // the ones measured before.
+    const bool measured = !layer_probes.empty();
+    DispatchLayerProbes();
+    if (!measured) {
+        hw_covering.clear();
+    }
+    {
+        std::scoped_lock lock{layer_probe_results->mutex};
+        if (layer_probe_results->ready) {
+            layer_probe_results->ready = false;
+            hw_covering.clear();
+            hw_covering.insert(layer_probe_results->covering.begin(),
+                               layer_probe_results->covering.end());
+        }
     }
     std::swap(motion_before, motion_now);
     motion_now.clear();

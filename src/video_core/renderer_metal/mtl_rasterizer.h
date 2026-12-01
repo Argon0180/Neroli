@@ -4,8 +4,12 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
+#include <memory>
+#include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "video_core/rasterizer_accelerated.h"
@@ -415,6 +419,30 @@ private:
     /// Draws over the picture since the last log: without and with the depth test, made from the
     /// 3D picture, and without depth into a color buffer that has no motion this frame.
     std::array<u32, 5> layer_counts{};
+    /// A hardware vertex shader draw's key for its motion positions (hw_motion_now), without the
+    /// number of draws of its kind before it in the frame.
+    u64 HardwareMotionBaseKey(u32 count) const;
+    /// Layers over the picture drawn with a hardware vertex shader: where their vertices end up
+    /// is only known on the GPU. The clip positions they keep for the game's motion
+    /// (hw_motion_buffer) are measured there once the frame is drawn, and the layers found over
+    /// nearly the whole picture (a fog, a tint) are known by their key from a frame or two later
+    /// on, as on the software vertex path.
+    void DispatchLayerProbes();
+    struct LayerProbeResults {
+        std::mutex mutex;
+        std::vector<u64> covering; ///< Of the last frame measured
+        bool ready = false;
+    };
+    std::shared_ptr<LayerProbeResults> layer_probe_results =
+        std::make_shared<LayerProbeResults>();
+    std::vector<std::array<u32, 2>> layer_probes; ///< This frame's: offset and vertex count
+    std::vector<u64> layer_probe_keys;
+    std::unordered_set<u64> hw_covering; ///< Keys of the layers over nearly the whole picture
+    id<MTLComputePipelineState> layer_probe_pipeline = nil;
+    bool layer_probe_failed = false;
+    id<MTLCommandQueue> layer_probe_queue = nil; ///< Waits for the frame on its own
+    id<MTLEvent> layer_probe_event = nil;
+    u64 layer_probe_value = 0;
 
     /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
     bool CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit);
