@@ -25,6 +25,12 @@ configure)
         -DENABLE_IOS_APP=ON
     ;;
 build)
+    if [ ! -d "$BUILD_DIR/citra.xcodeproj" ]; then
+        echo "Xcode project not found in $BUILD_DIR." >&2
+        echo "Run ./.ci/ios.sh configure with the same BUILD_DIR first." >&2
+        exit 1
+    fi
+
     # Keep going after errors so a single CI run reports every failing file.
     set +e
     cmake --build "$BUILD_DIR" --config "$CONFIG" --target azahar_ios -- \
