@@ -1504,9 +1504,16 @@ const char* ThermalStateName() {
                              : std::string{});
                 if (gpu.fg_made > 0 || gpu.fg_skipped > 0) {
                     LOG_INFO(Frontend,
-                             "Frame generation: {:.0f} frames made ({:.1f} ms each), {:.0f} game "
-                             "frames dropped because the previous ones were still on their way",
-                             gpu.fg_made, gpu.fg_ms, gpu.fg_skipped);
+                             "Frame generation: {:.0f} frames made ({:.1f} ms each; {}), {:.0f} "
+                             "game frames dropped because the previous ones were still on their "
+                             "way",
+                             gpu.fg_made, gpu.fg_ms,
+                             gpu.fg_made_vt <= 0.0 ? std::string{"all by MetalFX"}
+                             : gpu.fg_made_vt >= gpu.fg_made
+                                 ? std::string{"all by VideoToolbox"}
+                                 : fmt::format("{:.0f} by VideoToolbox, the rest by MetalFX",
+                                               gpu.fg_made_vt),
+                             gpu.fg_skipped);
                 }
             }
         }

@@ -52,6 +52,7 @@ struct GpuStats {
     std::atomic<u32> presented{};              ///< Frames that reached the screen
     std::atomic<u64> fg_ns{};      ///< GPU time of making frames (frame generation)
     std::atomic<u32> fg_made{};    ///< Frames made
+    std::atomic<u32> fg_made_vt{}; ///< Of those, made by VideoToolbox (not MetalFX)
     std::atomic<u32> fg_skipped{}; ///< Frames not made because the previous one was not done yet
     // The same for adaptive frame generation, read once a second by the renderer itself.
     std::atomic<u64> adapt_fg_ns{};

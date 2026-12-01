@@ -275,6 +275,7 @@ struct FrameStats {
     double present_jitter_ms = 0.0;   ///< Standard deviation of that time
     double fg_ms = 0.0;      ///< GPU time per made frame (frame generation)
     double fg_made = 0.0;    ///< Frames made in the interval
+    double fg_made_vt = 0.0; ///< Of those, made by VideoToolbox (the others by MetalFX)
     double fg_skipped = 0.0; ///< Frames not made because the previous one was still being made
     double present_late = 0.0;        ///< Frames shown clearly later than the frame time, per second
     /// Where frames land within a display refresh (ms after their due time, mean) and how

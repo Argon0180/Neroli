@@ -472,6 +472,9 @@ fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
 // half its motion away to either side, and where that is the 2D it made a copy of it there, moved
 // by the scene's motion (a second, broken A button beside the one of Majora's Mask while the
 // camera turns). Those pixels show the real frame as well, fading out to the motion's full length.
+// How much of the real frame each pixel shows is worked out at the size of the masks (that of
+// the interpolation's input) by made_overlay_alpha_fs, and made_overlay_fs only looks it up for
+// each pixel of the screen.
 static float made_overlay_mask(texture2d<float> mask_now, texture2d<float> mask_before,
                                bool before, float2 uv) {
     constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
@@ -482,12 +485,11 @@ static float made_overlay_mask(texture2d<float> mask_now, texture2d<float> mask_
     return value;
 }
 
-fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
-                                texture2d<float> mask_now [[texture(1)]],
-                                texture2d<float> mask_before [[texture(2)]],
-                                texture2d<float> motion [[texture(3)]],
-                                constant PresentUniforms& u [[buffer(1)]]) {
-    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
+                                     texture2d<float> mask_now [[texture(0)]],
+                                     texture2d<float> mask_before [[texture(1)]],
+                                     texture2d<float> motion [[texture(2)]],
+                                     constant PresentUniforms& u [[buffer(1)]]) {
     constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
     const float2 size = float2(mask_now.get_width(), mask_now.get_height());
     const float2 step = 0.75f / size;
@@ -512,6 +514,14 @@ fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> re
             }
         }
     }
+    return alpha;
+}
+
+fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                                texture2d<float> overlay_alpha [[texture(1)]],
+                                constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float alpha = overlay_alpha.sample(linear_sampler, in.tex_coord).r;
     if (alpha < 0.01f) {
         discard_fragment();
     }

@@ -746,6 +746,10 @@ private:
     id<MTLRenderPipelineState> game_motion_pipeline = nil;
     /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
     id<MTLRenderPipelineState> made_overlay_pipeline = nil;
+    /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
+    /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
+    id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
+    id<MTLTexture> fx_overlay_alpha = nil;
     /// The per-pixel 2D mask (R8, the size of the motion input) of the last two real frames that
     /// made a frame, and which real frame (fx_real_frame) each one is of.
     std::array<id<MTLTexture>, 2> fx_overlay_mask{};
@@ -923,6 +927,17 @@ void RendererMetal::CompilePresentPipelines() {
         if (desc.fragmentFunction != nil) {
             made_overlay_pipeline = [device newRenderPipelineStateWithDescriptor:desc
                                                                            error:&overlay_error];
+        }
+        MTLRenderPipelineDescriptor* alpha_desc = [MTLRenderPipelineDescriptor new];
+        alpha_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_overlay_alpha_fs"];
+        alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+        if (made_overlay_pipeline != nil && alpha_desc.fragmentFunction != nil) {
+            made_overlay_alpha_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:&overlay_error];
+        }
+        if (made_overlay_alpha_pipeline == nil) {
+            made_overlay_pipeline = nil; // The one cannot work without the other
         }
         if (made_overlay_pipeline == nil) {
             LOG_WARNING(Render, "Frame generation: no 2D mask pipeline ({}), text boxes skip "
@@ -3915,6 +3930,71 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 // The made picture is the real one with the interpolated one over the area of
                 // the screens that frame generation covers (only the top screen with "Top Screen
                 // Only"), so what is outside of it keeps the game's own frames.
+                // The per-pixel 2D mask: where this real frame or the one before has text, a menu
+                // or a HUD over the picture (or MetalFX would copy it beside itself), the real
+                // frame instead of the made one. How much, at the size of the masks first.
+                id<MTLTexture> mask_now = fx_overlay_mask[fx_overlay_index];
+                id<MTLTexture> mask_before = fx_overlay_mask[fx_overlay_index ^ 1];
+                const bool before_valid =
+                    mask_before != nil &&
+                    fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
+                bool overlay_alpha = false;
+                if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
+                    made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil) {
+                    if (fx_overlay_alpha == nil || fx_overlay_alpha.width != mask_now.width ||
+                        fx_overlay_alpha.height != mask_now.height) {
+                        MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                         width:mask_now.width
+                                                        height:mask_now.height
+                                                     mipmapped:NO];
+                        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                        desc.storageMode = MTLStorageModePrivate;
+                        fx_overlay_alpha = [mask_now.device newTextureWithDescriptor:desc];
+                    }
+                    if (fx_overlay_alpha != nil) {
+                        const f32 mask_w = static_cast<f32>(mask_now.width);
+                        const f32 mask_h = static_cast<f32>(mask_now.height);
+                        MTLRenderPassDescriptor* alpha_pass =
+                            [MTLRenderPassDescriptor renderPassDescriptor];
+                        alpha_pass.colorAttachments[0].texture = fx_overlay_alpha;
+                        alpha_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        alpha_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> alpha =
+                            [fx_buffer renderCommandEncoderWithDescriptor:alpha_pass];
+                        alpha.label = @"frame generation 2D mask";
+                        const std::array<ScreenRectVertex, 4> mask_vertices{{
+                            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+                            ScreenRectVertex(mask_w, 0.0f, 1.0f, 0.0f),
+                            ScreenRectVertex(0.0f, mask_h, 0.0f, 1.0f),
+                            ScreenRectVertex(mask_w, mask_h, 1.0f, 1.0f),
+                        }};
+                        const PresentUniforms mask_uniforms = {
+                            .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
+                            .use_fill = before_valid ? 1 : 0,
+                        };
+                        [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
+                        [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
+                        [alpha setVertexBytes:mask_vertices.data()
+                                       length:sizeof(ScreenRectVertex) * mask_vertices.size()
+                                      atIndex:0];
+                        [alpha setVertexBytes:&mask_uniforms
+                                       length:sizeof(mask_uniforms)
+                                      atIndex:1];
+                        [alpha setFragmentBytes:&mask_uniforms
+                                         length:sizeof(mask_uniforms)
+                                        atIndex:1];
+                        [alpha setFragmentTexture:mask_now atIndex:0];
+                        [alpha setFragmentTexture:before_valid ? mask_before : mask_now
+                                          atIndex:1];
+                        [alpha setFragmentTexture:fx_motion atIndex:2];
+                        [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                  vertexStart:0
+                                  vertexCount:4];
+                        [alpha endEncoding];
+                        overlay_alpha = true;
+                    }
+                }
                 MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = made;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -3996,15 +4076,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                 }
-                // The per-pixel 2D mask: where this real frame or the one before has text, a menu
-                // or a HUD over the picture, the real frame instead of the made one.
-                id<MTLTexture> mask_now = fx_overlay_mask[fx_overlay_index];
-                id<MTLTexture> mask_before = fx_overlay_mask[fx_overlay_index ^ 1];
-                if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
-                    made_overlay_pipeline != nil) {
-                    const bool before_valid =
-                        mask_before != nil &&
-                        fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
+                // The 2D mask over the made frame (from fx_overlay_alpha, made above).
+                if (overlay_alpha) {
                     const std::array<ScreenRectVertex, 4> vertices{{
                         ScreenRectVertex(fg_area_x, fg_area_y, 0.0f, 0.0f),
                         ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y, 1.0f, 0.0f),
@@ -4018,7 +4091,6 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                                          1.0f / full_height},
                         .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
                                        fg_area_width / full_width, fg_area_height / full_height},
-                        .use_fill = before_valid ? 1 : 0,
                     };
                     [compose setRenderPipelineState:made_overlay_pipeline];
                     [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
@@ -4028,9 +4100,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
                     [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
                     [compose setFragmentTexture:current atIndex:0];
-                    [compose setFragmentTexture:mask_now atIndex:1];
-                    [compose setFragmentTexture:before_valid ? mask_before : mask_now atIndex:2];
-                    [compose setFragmentTexture:fx_motion atIndex:3];
+                    [compose setFragmentTexture:fx_overlay_alpha atIndex:1];
                     [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
                                 vertexCount:4];
                     fx_overlay_used++;
@@ -4371,6 +4441,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
               Stats().fg_ns.fetch_add(took_ns, std::memory_order_relaxed);
               Stats().adapt_fg_ns.fetch_add(took_ns, std::memory_order_relaxed);
               Stats().fg_made.fetch_add(1, std::memory_order_relaxed);
+              Stats().fg_made_vt.fetch_add(1, std::memory_order_relaxed);
               Stats().adapt_fg_made.fetch_add(1, std::memory_order_relaxed);
               failures->store(0, std::memory_order_relaxed);
           } else {
@@ -4998,6 +5069,7 @@ FrameStats TakeFrameStats() {
     const u64 fg_ns = stats.fg_ns.exchange(0);
     const u32 fg_made = stats.fg_made.exchange(0);
     result.fg_made = static_cast<double>(fg_made);
+    result.fg_made_vt = static_cast<double>(stats.fg_made_vt.exchange(0));
     result.fg_skipped = static_cast<double>(stats.fg_skipped.exchange(0));
     if (fg_made > 0) {
         result.fg_ms = static_cast<double>(fg_ns) / 1e6 / fg_made;
