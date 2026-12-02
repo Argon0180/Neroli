@@ -46,15 +46,6 @@ struct MemoryRegionInfo {
     IntervalSet HeapAllocate(u32 size);
 
     /**
-     * Like HeapAllocate, but in one piece, whose offset lies within `alignment` (a power of two)
-     * where `target` does: the fastmem arena can only map memory in host pieces (16 KiB on iOS),
-     * so a heap mapped at `target` reaches it only when the two line up. Taken from the higher
-     * addresses as HeapAllocate does; the up to alignment - 4 KiB left above it stay free.
-     * Empty when no free block has room for that (HeapAllocate then).
-     */
-    IntervalSet HeapAllocateAligned(u32 size, u32 target, u32 alignment);
-
-    /**
      * Allocates memory from the linear heap with specific address and size.
      * @param offset the address offset to the beginning of FCRAM.
      * @param size size of the memory to allocate.

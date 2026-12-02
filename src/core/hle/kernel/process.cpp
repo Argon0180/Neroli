@@ -320,15 +320,7 @@ Result Process::HeapAllocate(VAddr* out_addr, VAddr target, u32 size, VMAPermiss
             return ResultInvalidAddressState;
         }
     }
-    // With fastmem on a host with larger pages than the 3DS's, memory placed so that the arena
-    // can map it (see MemoryRegionInfo::HeapAllocateAligned).
-    MemoryRegionInfo::IntervalSet allocated_fcram;
-    if (const u32 piece = kernel.memory.FastmemPieceSize(); piece > Memory::CITRA_PAGE_SIZE) {
-        allocated_fcram = memory_region->HeapAllocateAligned(size, target, piece);
-    }
-    if (allocated_fcram.empty()) {
-        allocated_fcram = memory_region->HeapAllocate(size);
-    }
+    auto allocated_fcram = memory_region->HeapAllocate(size);
     if (allocated_fcram.empty()) {
         LOG_ERROR(Kernel, "Not enough space");
         return ResultOutOfHeapMemory;

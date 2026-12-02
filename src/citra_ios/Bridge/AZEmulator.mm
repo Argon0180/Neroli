@@ -1365,6 +1365,7 @@ const char* ThermalStateName() {
     using StatsClock = std::chrono::steady_clock;
     auto last_stats_time = StatsClock::now();
     bool fastmem_reported = false;
+    int fastmem_log_countdown = -1; ///< Seconds to the next coverage line (fastmem on)
     while (!_stopRequested) {
         if (_settingsDirty.exchange(false)) {
             system.ApplySettings();
@@ -1472,10 +1473,23 @@ const char* ThermalStateName() {
                 const int state = Dynarmic::g_fastmem_handler_state;
                 if (state == 1) {
                     LOG_INFO(Frontend, "Fastmem: on (the JIT catches its faults)");
+                    fastmem_log_countdown = 5;
                 } else {
                     LOG_WARNING(Frontend, "Fastmem: off, {}",
                                 state == -1 ? "the exception handler could not be set up"
                                             : "this build has no exception handler for it");
+                }
+            }
+            // How much of the game's memory fastmem reaches: memory iOS can map in 16 KiB
+            // pieces only where four 3DS pages lie together; the rest takes the page table.
+            if (fastmem_log_countdown >= 0 && fastmem_log_countdown-- == 0) {
+                fastmem_log_countdown = 60;
+                const auto [fast, plain] = system.Memory().FastmemCoverage();
+                if (plain > 0) {
+                    LOG_INFO(Frontend,
+                             "Fastmem: {:.1f} of {:.1f} MiB of the game's memory reached directly "
+                             "({:.0f}%), the rest through the page table",
+                             fast / 1048576.0, plain / 1048576.0, 100.0 * fast / plain);
                 }
             }
 #endif

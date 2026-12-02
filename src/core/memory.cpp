@@ -2,6 +2,7 @@
 // Licensed under GPLv2 or any later version
 // Refer to the misc/licenses/gplv2.txt file included.
 
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <cstring>
@@ -644,10 +645,16 @@ FastmemArena* MemorySystem::GetFastmemArena(PageTable& page_table) {
     return arena.get();
 }
 
-u32 MemorySystem::FastmemPieceSize() const {
-    return impl->fastmem_wanted && !impl->fastmem_failed
-               ? static_cast<u32>(Common::HostMappingGranularity())
-               : 0;
+std::pair<u64, u64> MemorySystem::FastmemCoverage() const {
+    const auto& table = impl->current_page_table;
+    if (!table || table->pointers.fastmem == nullptr) {
+        return {0, 0};
+    }
+    const FastmemArena& arena = *table->pointers.fastmem;
+    const auto& raw = table->GetPointerArray();
+    const u64 plain = static_cast<u64>(std::count_if(raw.begin(), raw.end(),
+                                                     [](const u8* p) { return p != nullptr; }));
+    return {static_cast<u64>(arena.MappedPieces()) * arena.PieceSize(), plain * CITRA_PAGE_SIZE};
 }
 
 void MemorySystem::SyncFastmem(PageTable& page_table) {

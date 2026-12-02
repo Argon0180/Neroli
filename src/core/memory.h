@@ -8,6 +8,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <boost/serialization/array.hpp>
 #include <boost/serialization/vector.hpp>
 #include "common/common_types.h"
@@ -717,8 +718,11 @@ public:
     FastmemArena* GetFastmemArena(PageTable& page_table);
     /// Applies the page table's changes to its fastmem arena (before the JIT runs).
     void SyncFastmem(PageTable& page_table);
-    /// The size of the pieces fastmem maps memory in when it is on, else 0.
-    u32 FastmemPieceSize() const;
+    /**
+     * For the log: how much of the running process's memory fastmem reaches (bytes mapped in its
+     * arena) and how much it has as plain memory (pages with a pointer). Both 0 without fastmem.
+     */
+    std::pair<u64, u64> FastmemCoverage() const;
 
     /// Unregisters page table for rasterizer cache marking
     void UnregisterPageTable(std::shared_ptr<PageTable> page_table);
