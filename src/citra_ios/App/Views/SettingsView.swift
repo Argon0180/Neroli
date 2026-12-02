@@ -85,9 +85,6 @@ private struct JITStatusRow: View {
 
 struct GeneralSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
-    @EnvironmentObject private var library: GameLibrary
-    @EnvironmentObject private var compressor: GameCompressor
-    @EnvironmentObject private var bundleMaker: BundleMaker
     @State private var helperReport: String?
     @State private var testingHelper = false
     @State private var importingPairing = false
@@ -123,15 +120,6 @@ struct GeneralSettingsView: View {
                     }
                     Button("Open Debugger Now") { JITLauncher.open(settings: settings) }
                 }
-                Button(testingHelper ? "Testing the JIT Helper…" : "Test the JIT Helper") {
-                    testingHelper = true
-                    helperReport = nil
-                    AZJITHelper.test { report in
-                        helperReport = report
-                        testingHelper = false
-                    }
-                }
-                .disabled(testingHelper)
                 LabeledContent("Pairing File", value: pairingStatus)
                 Button("Import Pairing File…") { importingPairing = true }
                 if pairingStatus == "Imported" {
@@ -140,47 +128,41 @@ struct GeneralSettingsView: View {
                         pairingStatus = AZJITHelper.pairingStatus()
                     }
                 }
-                Button("Check the Connection to the Debug Service") {
-                    testingHelper = true
-                    helperReport = nil
-                    AZJITHelper.checkConnection { report in
-                        helperReport = report
-                        testingHelper = false
-                    }
-                }
-                .disabled(testingHelper)
                 if let helperReport {
                     Text(helperReport)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                 }
+            } header: {
+                InfoHeader("JIT") {
+                    HelpList([
+                        HelpItem(note: "JIT recompilation needs the app to be started with JIT enabled. Without JIT the much slower interpreter is used."),
+                        HelpItem("Built-in JIT Helper", "Enables JIT by itself through a small app extension, using your device's pairing file (import it below). Enable JIT Now tries it right away."),
+                        HelpItem("Open Debugger to Enable JIT", "When the app starts without JIT, opens the debugger app you pick and asks it to attach. The debugger has to be set up already (its pairing file, VPN)."),
+                        HelpItem("Debugger App", "The app that attaches. The link formats are guesses: if the app doesn't react, choose Custom and enter the link from that app's documentation, with {pid} for this app."),
+                        HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
+                        HelpItem(note: "If JIT does not turn on, Settings › About › JIT Helper Diagnostics reports what the helper and the debug service answer."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 Toggle("CPU JIT", isOn: $settings.cpuJIT)
                     .disabled(!AZEmulator.isJITAvailable)
                 Toggle("Fastmem (Experimental)", isOn: $settings.fastmem)
                     .disabled(!settings.cpuJIT)
                 Toggle("JIT Warm-Up", isOn: $settings.jitWarmup)
                     .disabled(!settings.cpuJIT)
-                Toggle("Preload Game into Memory", isOn: $settings.preloadGame)
-                if settings.preloadGame {
-                    Toggle("Keep Compressed in Memory", isOn: $settings.preloadGameCompressed)
-                }
                 Stepper(value: $settings.cpuClockPercentage, in: 25...400, step: 25) {
                     LabeledContent("CPU Clock", value: "\(settings.cpuClockPercentage)%")
                 }
             } header: {
                 InfoHeader("CPU") {
                     HelpList([
-                        HelpItem(note: "JIT recompilation needs the app to be started with JIT enabled. Without JIT the much slower interpreter is used."),
-                        HelpItem("Built-in JIT Helper", "Enables JIT by itself through a small app extension, using your device's pairing file (import it below). Enable JIT Now tries it right away."),
-                        HelpItem("Open Debugger to Enable JIT", "When the app starts without JIT, opens the debugger app you pick and asks it to attach. The debugger has to be set up already (its pairing file, VPN)."),
-                        HelpItem("Debugger App", "The app that attaches. The link formats are guesses: if the app doesn't react, choose Custom and enter the link from that app's documentation, with {pid} for this app."),
-                        HelpItem("Test the JIT Helper / Check the Connection", "Report what the helper and the debug service answer, to find out why JIT does not turn on."),
-                        HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
                         HelpItem("CPU JIT", "Runs the game's code through the recompiler (much faster). Only available while JIT is enabled."),
                         HelpItem("Fastmem (Experimental)", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
                         HelpItem("JIT Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame, so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
-                        HelpItem("Preload Game into Memory", "Reads the whole game into memory when it starts (a compressed game decompressed), so it is never read from storage while playing. Starting takes a few seconds longer and it uses as much memory as the game is big; a game too big for the memory iOS leaves the app is read as usual, with a message."),
-                        HelpItem("Keep Compressed in Memory", "Keeps a compressed game (.zcci, .zcxi) in memory as it is stored: much less memory and a faster start, still decompressed as the game reads it."),
                         HelpItem("CPU Clock", "The speed of the emulated 3DS processor. Above 100% can smooth out games that slow down on a real 3DS, below 100% saves work; some games misbehave away from 100%."),
                     ])
                 }
@@ -200,6 +182,19 @@ struct GeneralSettingsView: View {
                     Text("Unlimited").tag(0)
                 }
                 Toggle("Hold to Fast Forward (Controller)", isOn: $settings.fastForwardHold)
+            } header: {
+                InfoHeader("Speed") {
+                    HelpList([
+                        HelpItem("Sync Speed to Display", "Runs the game at exactly the display's 60 frames per second instead of the 3DS's 59.83, so no frame has to be repeated or dropped. The difference in speed is too small to notice."),
+                        HelpItem("Limit Speed / Speed Limit", "Holds the game at the speed limit (100% is a real 3DS). Off runs as fast as the device can."),
+                        HelpItem("Fast Forward Speed", "How fast Fast Forward runs. Fast Forward is in the game menu, and on a controller button in Controls › Controller Mapping."),
+                        HelpItem("Hold to Fast Forward (Controller)", "The controller button only fast-forwards while it is held, instead of switching it on and off."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 Toggle("Simulate 3DS GPU Timing", isOn: $settings.simulateGPUTimings)
                 Stepper(value: $settings.gpuTimingPercent, in: 50...800, step: 25) {
                     LabeledContent("GPU Timing Strength", value: "\(settings.gpuTimingPercent)%")
@@ -210,29 +205,66 @@ struct GeneralSettingsView: View {
                                                    set: { settings.gpuTimingMinMs = $0 ?? 0 }))
                     .disabled(!settings.simulateGPUTimings)
             } header: {
-                InfoHeader("Speed") {
+                InfoHeader("GPU Timing") {
                     HelpList([
-                        HelpItem("Sync Speed to Display", "Runs the game at exactly the display's 60 frames per second instead of the 3DS's 59.83, so no frame has to be repeated or dropped. The difference in speed is too small to notice."),
-                        HelpItem("Limit Speed / Speed Limit", "Holds the game at the speed limit (100% is a real 3DS). Off runs as fast as the device can."),
-                        HelpItem("Fast Forward Speed", "How fast Fast Forward runs. Fast Forward is in the game menu, and on a controller button in Controls › Controller Mapping."),
-                        HelpItem("Hold to Fast Forward (Controller)", "The controller button only fast-forwards while it is held, instead of switching it on and off."),
                         HelpItem("Simulate 3DS GPU Timing", "Makes games see the graphics chip take as long as the real one. Games that adapt their frame rate to it (60 FPS where there is little to draw, 30 in heavy scenes) then run at the frame rate they have on a console; without it the emulated GPU is instant and they can run at 60 FPS everywhere."),
                         HelpItem("GPU Timing Strength", "How slow the simulated GPU is. The estimate is twice as fast as a console, so about 200% is the console; raise it if a game still runs at 60 FPS where the console would run 30."),
                         HelpItem("Minimum GPU Time", "Steadier than the estimate: the game never sees a frame's 3D work finish sooner than this after the vertical blank, so a game that switches between 30 and 60 holds 30. Try 20 ms; raise it if the game goes below 30, lower it if it never reaches 30."),
                     ])
                 }
             }
-
             .listRowBackground(LGRowBackground())
 
-            Section("Library") {
+            Section {
                 Picker("Library Style", selection: $settings.libraryStyle) {
                     ForEach(LibraryStyle.allCases) { Text($0.title).tag($0) }
                 }
+                Toggle("Preload Game into Memory", isOn: $settings.preloadGame)
+                if settings.preloadGame {
+                    Toggle("Keep Compressed in Memory", isOn: $settings.preloadGameCompressed)
+                }
+                Button("Show Games Folder in Files") {
+                    FileLocations.showInFiles(FileLocations.romsDirectory)
+                }
+                NavigationLink { GameToolsView() } label: {
+                    Label("Compress and Bundle Games", systemImage: "archivebox")
+                }
+            } header: {
+                InfoHeader("Games") {
+                    HelpList([
+                        HelpItem("Library Style", "How the game library shows your games."),
+                        HelpItem("Preload Game into Memory", "Reads the whole game into memory when it starts (a compressed game decompressed), so it is never read from storage while playing. Starting takes a few seconds longer and it uses as much memory as the game is big; a game too big for the memory iOS leaves the app is read as usual, with a message."),
+                        HelpItem("Keep Compressed in Memory", "Keeps a compressed game (.zcci, .zcxi) in memory as it is stored: much less memory and a faster start, still decompressed as the game reads it."),
+                        HelpItem("Compress and Bundle Games", "Tools that make smaller copies of your games (compression) or put a game together with its update and DLC in one file (ROM bundles)."),
+                    ])
+                }
             }
-
             .listRowBackground(LGRowBackground())
+        }
+        .fileImporter(isPresented: $importingPairing,
+                      allowedContentTypes: [.propertyList, .data, .item]) { result in
+            guard case .success(let url) = result else { return }
+            if let problem = AZJITHelper.importPairingFile(at: url) {
+                helperReport = problem
+            } else {
+                helperReport = "Pairing file imported."
+            }
+            pairingStatus = AZJITHelper.pairingStatus()
+        }
+        .navigationTitle("General")
+        .lgSettingsStyle()
+    }
+}
 
+/// Compression and ROM bundles: tools that write game files, not settings.
+struct GameToolsView: View {
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var library: GameLibrary
+    @EnvironmentObject private var compressor: GameCompressor
+    @EnvironmentObject private var bundleMaker: BundleMaker
+
+    var body: some View {
+        Form {
             Section {
                 Toggle("Keep Original Files", isOn: $settings.keepOriginalsWhenCompressing)
                 Button("Compress Games…") {
@@ -255,9 +287,6 @@ struct GeneralSettingsView: View {
                             .truncationMode(.middle)
                         ProgressView(value: compressor.progress)
                     }
-                }
-                Button("Show Games Folder in Files") {
-                    FileLocations.showInFiles(FileLocations.romsDirectory)
                 }
             } header: {
                 InfoHeader("Compression") {
@@ -295,16 +324,6 @@ struct GeneralSettingsView: View {
 
             .listRowBackground(LGRowBackground())
         }
-        .fileImporter(isPresented: $importingPairing,
-                      allowedContentTypes: [.propertyList, .data, .item]) { result in
-            guard case .success(let url) = result else { return }
-            if let problem = AZJITHelper.importPairingFile(at: url) {
-                helperReport = problem
-            } else {
-                helperReport = "Pairing file imported."
-            }
-            pairingStatus = AZJITHelper.pairingStatus()
-        }
         .alert("ROM Bundle", isPresented: Binding(
             get: { bundleMaker.message != nil },
             set: { if !$0 { bundleMaker.message = nil } })) {
@@ -312,7 +331,7 @@ struct GeneralSettingsView: View {
         } message: {
             Text(bundleMaker.message ?? "")
         }
-        .navigationTitle("General")
+        .navigationTitle("Game Tools")
         .lgSettingsStyle()
     }
 
@@ -1359,6 +1378,8 @@ struct ControlsSettingsView: View {
 
 struct AboutView: View {
     @EnvironmentObject private var settings: AppSettings
+    @State private var helperReport: String?
+    @State private var testingHelper = false
     @State private var sharedLog: SharedFile?
     @State private var showingNoLog = false
 
@@ -1418,6 +1439,40 @@ struct AboutView: View {
                         HelpItem("GPU Pass Timing", "With Write Log on, adds the GPU time of every kind of render pass to the log. It costs GPU time and can cause stutter, so only turn it on to measure something."),
                         HelpItem("Save Shaders for Analysis", "Writes the game's most used shaders to Files › Neroli › shader_dump › (game ID) every 10 seconds or so, with an index.txt of how often each is used. Leave it off for playing."),
                         HelpItem(note: "GPU Pass Timing and Save Shaders apply when a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Button(testingHelper ? "Testing the JIT Helper…" : "Test the JIT Helper") {
+                    testingHelper = true
+                    helperReport = nil
+                    AZJITHelper.test { report in
+                        helperReport = report
+                        testingHelper = false
+                    }
+                }
+                .disabled(testingHelper)
+                Button("Check the Connection to the Debug Service") {
+                    testingHelper = true
+                    helperReport = nil
+                    AZJITHelper.checkConnection { report in
+                        helperReport = report
+                        testingHelper = false
+                    }
+                }
+                .disabled(testingHelper)
+                if let helperReport {
+                    Text(helperReport)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            } header: {
+                InfoHeader("JIT Helper Diagnostics") {
+                    HelpList([
+                        HelpItem("Test the JIT Helper / Check the Connection", "Report what the helper and the debug service answer, to find out why JIT does not turn on."),
+                        HelpItem(note: "The pairing file and the helper itself are set up in Settings › General › JIT."),
                     ])
                 }
             }

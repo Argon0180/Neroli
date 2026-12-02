@@ -38,14 +38,38 @@ struct GameSettingsView: View {
     var body: some View {
         Form {
             Section {
+                OverrideToggle("Hardware Shaders", value: $overrides.hardwareShaders)
+            } header: {
+                InfoHeader("Renderer") {
+                    HelpList([
+                        HelpItem(note: "Rows set to Default follow the global settings. Opened from the game menu, changes apply to the running game right away where that is possible (layout, speed, graphics options). Settings that change how the game is set up (game hacks, shader options, the region, plugins and the like) apply the next time the game starts."),
+                        HelpItem(note: "The rendering shortcuts are under Optimizations › Rendering Optimizations, grouped as in Settings › Graphics."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 OverridePicker("Internal Resolution", value: $overrides.resolutionFactor,
                                options: Array(1...6)) { $0 == 1 ? "Native (1x)" : "\($0)x" }
+                OverridePicker("Anti-Aliasing (MSAA)", value: $overrides.antiAliasing,
+                               options: Array(0...3)) { GraphicsSettingsView.antiAliasingName($0) }
+                OverridePicker("Anisotropic Filtering", value: $overrides.anisotropy,
+                               options: [1, 2, 4, 8, 16]) { $0 == 1 ? "Off" : "\($0)x" }
+                OverridePicker("Texture Sampling", value: $overrides.textureSampling,
+                               options: [0, 1, 2]) {
+                    ["Game Controlled", "Nearest Neighbor", "Linear"][$0]
+                }
                 OverridePicker("Texture Filter", value: $overrides.textureFilter,
                                options: TextureFilterOption.allCases.map(\.rawValue)) {
                     TextureFilterOption(rawValue: $0)?.title ?? "\($0)"
                 }
-                OverridePicker("Anti-Aliasing (MSAA)", value: $overrides.antiAliasing,
-                               options: Array(0...3)) { GraphicsSettingsView.antiAliasingName($0) }
+            } header: {
+                Text("Image Quality")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 OverridePicker("MetalFX Upscaling", value: $overrides.upscaling,
                                options: UpscalingOption.allCases.map(\.rawValue)) {
                     UpscalingOption(rawValue: $0)?.title ?? "\($0)"
@@ -54,64 +78,67 @@ struct GameSettingsView: View {
                                options: [0, 15, 20, 25, 30, 35, 40]) {
                     $0 == 0 ? "Fit to screen" : String(format: "%.1fx", Double($0) / 10)
                 }
+                OverridePicker("Scaling Filter", value: $overrides.scaleFilter,
+                               options: [0, 1, 2]) { ["Bilinear", "Bicubic", "Lanczos"][$0] }
                 OverrideToggle("Sharp Pixels", value: $overrides.sharpPixels)
+            } header: {
+                Text("Screen Scaling")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverridePicker("Post-Processing Effect", value: $overrides.postEffect,
+                               options: [0, 1, 2, 3]) {
+                    ["None", "Sharpen", "LCD Grid", "Scanlines"][$0]
+                }
+                OverridePicker("LCD Grid Darkness", value: $overrides.gridStrength,
+                               options: [0, 25, 50, 75, 100]) { $0 == 0 ? "Default" : "\($0)%" }
                 OverridePicker("Sharpening", value: $overrides.sharpness,
                                options: [0, 25, 50, 75, 100]) { $0 == 0 ? "Off" : "\($0)%" }
                 OverridePicker("Sharpening Method", value: $overrides.sharpenMethod,
                                options: [0, 1]) { ["Unsharp Mask", "Contrast Adaptive"][$0] }
-                OverridePicker("Scaling Filter", value: $overrides.scaleFilter,
-                               options: [0, 1, 2]) { ["Bilinear", "Bicubic", "Lanczos"][$0] }
-                OverridePicker("LCD Grid Darkness", value: $overrides.gridStrength,
-                               options: [0, 25, 50, 75, 100]) { $0 == 0 ? "Default" : "\($0)%" }
                 OverridePicker("Saturation", value: $overrides.saturation,
                                options: [-50, -25, 0, 25, 50]) { $0 == 0 ? "Normal" : "\($0)%" }
                 OverridePicker("Contrast", value: $overrides.contrast,
                                options: [-50, -25, 0, 25, 50]) { $0 == 0 ? "Normal" : "\($0)%" }
                 OverridePicker("Brightness", value: $overrides.brightness,
                                options: [-50, -25, 0, 25, 50]) { $0 == 0 ? "Normal" : "\($0)%" }
-                OverridePicker("Anisotropic Filtering", value: $overrides.anisotropy,
-                               options: [1, 2, 4, 8, 16]) { $0 == 1 ? "Off" : "\($0)x" }
-                OverrideToggle("Fast Shader Math", value: $overrides.fastShaderMath)
-                OverrideToggle("Fast Lighting Math", value: $overrides.fastLighting)
-                OverrideToggle("Fast Lighting Lookups", value: $overrides.fastLightingLookups)
-                OverrideToggle("Fast Color Math", value: $overrides.fastColor)
-                OverrideToggle("Fast Math Functions", value: $overrides.fastMathFunctions)
-                OverrideToggle("Half Precision Colors Between Stages", value: $overrides.halfInterpolants)
-                OverrideToggle("Untracked Stream Buffers", value: $overrides.untrackedBuffers)
-                OverrideToggle("Reuse Shaded Vertices", value: $overrides.vertexReuse)
-                    .disabled(!usesHardwareShaders)
-                OverrideToggle("Fast Math Functions in Vertex Shaders",
-                               value: $overrides.vertexFastFunctions)
-                    .disabled(!usesHardwareShaders)
-                OverrideToggle("Fast Math in Vertex Shaders (no Accurate Multiplication)",
-                               value: $overrides.vertexFastMath)
-                    .disabled(!usesHardwareShaders)
-                OverrideToggle("Texture Pool", value: $overrides.texturePool)
-                OverrideToggle("Realtime Audio", value: $overrides.realtimeAudio)
-                OverrideToggle("Fast Depth Readback", value: $overrides.fastDepthReadback)
-                OverrideToggle("Wait for GPU Each Frame", value: $overrides.waitForGPU)
-                OverrideToggle("Async Shader Compilation", value: $overrides.asyncShaders)
-                OverrideToggle("Deterministic Async Operations", value: $overrides.deterministicAsync)
-                OverrideToggle("Hold Frame While Shaders Build", value: $overrides.holdFramesForShaders)
-                OverridePicker("Wait for Shaders", value: $overrides.shaderWaitMs,
-                               options: [0, 1, 2, 4, 8]) { $0 == 0 ? "Never" : "\($0) ms" }
-                OverrideToggle("Disable Right Eye Render", value: $overrides.disableRightEyeRender)
-                OverrideToggle("Integer Scaling", value: $overrides.integerScaling)
-                OverridePicker("External Display", value: $overrides.secondaryDisplayLayout,
-                               options: Array(0...7)) { SecondaryLayoutOption.title(for: $0) }
+            } header: {
+                Text("Post-Processing")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Sync to Display Refresh", value: $overrides.displaySync)
+                OverrideToggle("Steady 30 FPS", value: $overrides.steadyThirty)
+                OverrideToggle("Present Every Refresh", value: $overrides.presentEveryRefresh)
+                OverrideToggle("30 FPS Frame Cap", value: $overrides.frameCap30)
+                OverrideToggle("Frame Cap: Run Game at 30", value: $overrides.frameCapHoldsGame)
+                OverridePicker("Frame Pacing Buffer", value: $overrides.pacingBufferMs,
+                               options: [0, 8, 17, 25]) { $0 == 0 ? "Off" : "\($0) ms" }
+                OverridePicker("Display Refresh Rate", value: $overrides.refreshRate,
+                               options: RefreshRateOption.allCases.map(\.rawValue)) {
+                    RefreshRateOption(rawValue: $0)?.title ?? "\($0) Hz"
+                }
                 OverrideToggle("Frame Presentation Skip", value: $overrides.skipDuplicateFrames)
+            } header: {
+                Text("Frame Pacing")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 OverridePicker("Frame Generation", value: $overrides.frameGeneration,
                                options: [0, 1, 2]) {
                     ["Off", "30 FPS Games", "All Games (120 Hz)"][$0]
                 }
                 OverridePicker("Frame Generation Size", value: frameGenerationSize,
                                options: [5, 0, 4, 1, 2, 3]) { Self.sizeNames[$0] }
+                OverrideToggle("Frame Generation: Top Screen Only",
+                               value: $overrides.frameGenerationTopOnly)
                 OverrideToggle("Frame Generation: Pause When Behind",
                                value: $overrides.frameGenerationPause)
                 OverrideToggle("Frame Generation: Buffer",
                                value: $overrides.frameGenerationBuffer)
-                OverrideToggle("Frame Generation: Top Screen Only",
-                               value: $overrides.frameGenerationTopOnly)
                 OverrideToggle("Frame Generation: Display-Driven Pacing",
                                value: $overrides.frameGenerationDisplayPaced)
                 OverrideToggle("Frame Generation With MetalFX (Experimental)",
@@ -120,88 +147,123 @@ struct GameSettingsView: View {
                                value: $overrides.frameGenerationFlow)
                 OverrideToggle("MetalFX: Game Depth (Experimental)",
                                value: $overrides.frameGenerationDepth)
+            } header: {
+                Text("Frame Generation")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
                 OverridePicker("TAA Jitter Strength (Test)", value: $overrides.taaJitterPercent,
                                options: [0, 50, 100, 150, 200, 250, 275, 300, 325, 350, 400, 450, 500]) {
                     $0 == 0 ? "Off" : "\($0)%"
                 }
-                OverrideToggle("Sync Speed to Display", value: $overrides.syncSpeedToDisplay)
-                OverrideToggle("Sync to Display Refresh", value: $overrides.displaySync)
-                OverridePicker("Display Refresh Rate", value: $overrides.refreshRate,
-                               options: RefreshRateOption.allCases.map(\.rawValue)) {
-                    RefreshRateOption(rawValue: $0)?.title ?? "\($0) Hz"
+            } header: {
+                Text("Game Motion")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                NavigationLink {
+                    GameRenderingOptimizationsView(overrides: $overrides,
+                                                   usesHardwareShaders: usesHardwareShaders)
+                } label: {
+                    Label("Rendering Optimizations", systemImage: "speedometer")
                 }
-                OverrideToggle("Steady 30 FPS", value: $overrides.steadyThirty)
-                OverrideToggle("Present Every Refresh", value: $overrides.presentEveryRefresh)
-                OverrideToggle("30 FPS Frame Cap", value: $overrides.frameCap30)
-                OverrideToggle("Frame Cap: Run Game at 30", value: $overrides.frameCapHoldsGame)
-                OverridePicker("Frame Pacing Buffer", value: $overrides.pacingBufferMs,
-                               options: [0, 8, 17, 25]) { $0 == 0 ? "Off" : "\($0) ms" }
-                OverrideToggle("Custom Textures", value: $overrides.customTextures)
-                OverrideToggle("Preload Custom Textures", value: $overrides.preloadTextures)
-                OverrideToggle("Preload Game into Memory", value: $overrides.preloadGame)
-                OverrideToggle("Preload: Keep Compressed", value: $overrides.preloadGameCompressed)
-                OverrideToggle("Hidden Surface Removal", value: $overrides.hiddenSurfaceRemoval)
-                OverrideToggle("Early Pixel Discard", value: $overrides.earlyDiscard)
-                OverrideToggle("Fast W-Buffer Depth (Experimental)",
-                               value: $overrides.fastWBufferDepth)
-                OverrideToggle("W-Buffer Depth: Vertices Only (Experimental)",
-                               value: $overrides.vertexWBufferDepth)
-                OverrideToggle("Draw Optimizations", value: $overrides.drawOptimizations)
-                OverrideToggle("Defer Clears (Experimental)", value: $overrides.deferClears)
-                OverridePicker("Texture Compression", value: $overrides.textureCompression,
-                               options: TextureCompressionOption.allCases.map(\.rawValue)) {
-                    TextureCompressionOption(rawValue: $0)?.title ?? "\($0)"
-                }
-                OverrideToggle("Hardware Shaders", value: $overrides.hardwareShaders)
-                OverridePicker("Aspect Ratio", value: $overrides.aspectRatio,
-                               options: Array(0...5)) {
-                    ["Default", "16:9", "4:3", "21:9", "16:10", "Stretch to Fit"][$0]
-                }
-                OverridePicker("Texture Sampling", value: $overrides.textureSampling,
-                               options: [0, 1, 2]) {
-                    ["Game Controlled", "Nearest Neighbor", "Linear"][$0]
-                }
-                OverridePicker("Post-Processing Effect", value: $overrides.postEffect,
-                               options: [0, 1, 2, 3]) {
-                    ["None", "Sharpen", "LCD Grid", "Scanlines"][$0]
-                }
-                OverridePicker("Eye Shown With 3D Off", value: $overrides.monoEye,
-                               options: [0, 1]) { $0 == 0 ? "Left" : "Right" }
+            } header: {
+                Text("Optimizations")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 OverridePicker("3D Mode", value: $overrides.stereoMode,
                                options: StereoModeOption.allCases.map(\.rawValue)) {
                     StereoModeOption(rawValue: $0)?.title ?? "\($0)"
                 }
+                OverridePicker("Eye Shown With 3D Off", value: $overrides.monoEye,
+                               options: [0, 1]) { $0 == 0 ? "Left" : "Right" }
             } header: {
-                Text("Graphics")
+                Text("3D")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Async Shader Compilation", value: $overrides.asyncShaders)
+                OverrideToggle("Hold Frame While Shaders Build", value: $overrides.holdFramesForShaders)
+                OverridePicker("Wait for Shaders", value: $overrides.shaderWaitMs,
+                               options: [0, 1, 2, 4, 8]) { $0 == 0 ? "Never" : "\($0) ms" }
+            } header: {
+                Text("Shaders")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Custom Textures", value: $overrides.customTextures)
+                OverrideToggle("Preload Custom Textures", value: $overrides.preloadTextures)
+            } header: {
+                Text("Texture Packs")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverridePicker("Aspect Ratio", value: $overrides.aspectRatio,
+                               options: Array(0...5)) {
+                    ["Default", "16:9", "4:3", "21:9", "16:10", "Stretch to Fit"][$0]
+                }
+                OverrideToggle("Integer Scaling", value: $overrides.integerScaling)
+                OverridePicker("External Display", value: $overrides.secondaryDisplayLayout,
+                               options: Array(0...7)) { SecondaryLayoutOption.title(for: $0) }
+            } header: {
+                Text("Layout")
             }
             .listRowBackground(LGRowBackground())
 
             Section {
                 OverrideToggle("CPU JIT", value: $overrides.cpuJIT)
                 OverrideToggle("Fastmem (Experimental)", value: $overrides.fastmem)
-                OverrideToggle("Simulate 3DS GPU Timing", value: $overrides.simulateGPUTimings)
-                OverridePicker("GPU Timing Strength", value: $overrides.gpuTimingPercent,
-                               options: [100, 150, 200, 300, 400, 600]) { "\($0)%" }
-                MinimumGPUTimeField(title: "Minimum GPU Time", value: $overrides.gpuTimingMinMs)
                 OverridePicker("CPU Clock Speed", value: $overrides.cpuClockPercentage,
                                options: [50, 75, 100, 150, 200, 300, 400]) { "\($0)%" }
-                OverridePicker("Fast Forward Speed", value: $overrides.fastForwardSpeed,
-                               options: [150, 200, 300, 400, 500, 800, 0]) {
-                    $0 == 0 ? "Unlimited" : "\($0)%"
-                }
-                OverridePicker("Audio Emulation", value: $overrides.audioEmulation,
-                               options: [0, 1, 2]) {
-                    ["HLE (Fast)", "LLE (Accurate)", "LLE Multithreaded"][$0]
-                }
+                OverrideToggle("Preload Game into Memory", value: $overrides.preloadGame)
+                OverrideToggle("Preload: Keep Compressed", value: $overrides.preloadGameCompressed)
+            } header: {
+                Text("CPU")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Sync Speed to Display", value: $overrides.syncSpeedToDisplay)
                 OverridePicker("Speed Limit", value: $overrides.speedLimit,
                                options: [0, 50, 75, 100, 150, 200, 300]) {
                     $0 == 0 ? "No limit" : "\($0)%"
                 }
+                OverridePicker("Fast Forward Speed", value: $overrides.fastForwardSpeed,
+                               options: [150, 200, 300, 400, 500, 800, 0]) {
+                    $0 == 0 ? "Unlimited" : "\($0)%"
+                }
             } header: {
                 Text("Speed")
             }
+            .listRowBackground(LGRowBackground())
 
+            Section {
+                OverrideToggle("Simulate 3DS GPU Timing", value: $overrides.simulateGPUTimings)
+                OverridePicker("GPU Timing Strength", value: $overrides.gpuTimingPercent,
+                               options: [100, 150, 200, 300, 400, 600]) { "\($0)%" }
+                MinimumGPUTimeField(title: "Minimum GPU Time", value: $overrides.gpuTimingMinMs)
+            } header: {
+                Text("GPU Timing")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverridePicker("Audio Emulation", value: $overrides.audioEmulation,
+                               options: [0, 1, 2]) {
+                    ["HLE (Fast)", "LLE (Accurate)", "LLE Multithreaded"][$0]
+                }
+                OverrideToggle("Realtime Audio", value: $overrides.realtimeAudio)
+            } header: {
+                Text("Audio")
+            }
             .listRowBackground(LGRowBackground())
 
             Section {
@@ -210,6 +272,7 @@ struct GameSettingsView: View {
                 OverrideToggle("Plugin Loader (3GX)", value: $overrides.pluginLoader)
                 OverrideToggle("Nintendo Network Support", value: $overrides.onlineModules)
                 OverrideToggle("Region-Free Patch", value: $overrides.regionFreePatch)
+                OverrideToggle("Deterministic Async Operations", value: $overrides.deterministicAsync)
                 OverridePicker("Region", value: $overrides.region,
                                options: ConsoleRegion.allCases.map(\.rawValue)) {
                     ConsoleRegion(rawValue: $0)?.title ?? "\($0)"
@@ -217,7 +280,6 @@ struct GameSettingsView: View {
             } header: {
                 InfoHeader("System") {
                     HelpList([
-                        HelpItem(note: "Rows set to Default follow the global settings. Opened from the game menu, changes apply to the running game right away where that is possible (layout, speed, graphics options). Settings that change how the game is set up (game hacks, shader options, the region, plugins and the like) apply the next time the game starts."),
                         HelpItem("New 3DS Mode", "Runs the game as on a New 3DS (faster processor, more memory). Some games need it; most run either way."),
                         HelpItem("LLE Applets, Plugin Loader, Nintendo Network Support", "The same as in Settings › System, for this game."),
                         HelpItem("Region-Free Patch, Region", "Lets the game run on a console of another region, or sets the console's region for this game."),
@@ -285,6 +347,80 @@ struct GameSettingsView: View {
             store.set($0, for: game)
             onChange?()
         }
+    }
+}
+
+/// The rendering shortcuts of one game, grouped as in Settings › Graphics › Rendering Optimizations.
+private struct GameRenderingOptimizationsView: View {
+    @Binding var overrides: GameOverrides
+    let usesHardwareShaders: Bool
+
+    var body: some View {
+        Form {
+            Section {
+                OverrideToggle("Fast Shader Math", value: $overrides.fastShaderMath)
+                OverrideToggle("Fast Math Functions", value: $overrides.fastMathFunctions)
+                OverrideToggle("Fast Lighting Math", value: $overrides.fastLighting)
+                OverrideToggle("Fast Lighting Lookups", value: $overrides.fastLightingLookups)
+                OverrideToggle("Fast Color Math", value: $overrides.fastColor)
+                OverrideToggle("Half Precision Colors Between Stages", value: $overrides.halfInterpolants)
+            } header: {
+                Text("Pixel Shaders")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Reuse Shaded Vertices", value: $overrides.vertexReuse)
+                    .disabled(!usesHardwareShaders)
+                OverrideToggle("Fast Math Functions in Vertex Shaders",
+                               value: $overrides.vertexFastFunctions)
+                    .disabled(!usesHardwareShaders)
+                OverrideToggle("Fast Math in Vertex Shaders (no Accurate Multiplication)",
+                               value: $overrides.vertexFastMath)
+                    .disabled(!usesHardwareShaders)
+            } header: {
+                Text("Vertex Shaders")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Hidden Surface Removal", value: $overrides.hiddenSurfaceRemoval)
+                OverrideToggle("Early Pixel Discard", value: $overrides.earlyDiscard)
+                OverrideToggle("Fast W-Buffer Depth (Experimental)",
+                               value: $overrides.fastWBufferDepth)
+                OverrideToggle("W-Buffer Depth: Vertices Only (Experimental)",
+                               value: $overrides.vertexWBufferDepth)
+            } header: {
+                Text("Depth")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Draw Optimizations", value: $overrides.drawOptimizations)
+                OverrideToggle("Defer Clears (Experimental)", value: $overrides.deferClears)
+                OverridePicker("Texture Compression", value: $overrides.textureCompression,
+                               options: TextureCompressionOption.allCases.map(\.rawValue)) {
+                    TextureCompressionOption(rawValue: $0)?.title ?? "\($0)"
+                }
+                OverrideToggle("Texture Pool", value: $overrides.texturePool)
+                OverrideToggle("Untracked Stream Buffers", value: $overrides.untrackedBuffers)
+                OverrideToggle("Disable Right Eye Render", value: $overrides.disableRightEyeRender)
+            } header: {
+                Text("GPU Work and Memory")
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                OverrideToggle("Wait for GPU Each Frame", value: $overrides.waitForGPU)
+                OverrideToggle("Fast Depth Readback", value: $overrides.fastDepthReadback)
+            } header: {
+                Text("CPU and GPU in Step")
+            }
+            .listRowBackground(LGRowBackground())
+        }
+        .navigationTitle("Rendering Optimizations")
+        .lgSettingsStyle()
+        .navigationBarTitleDisplayMode(.inline)
     }
 }
 
