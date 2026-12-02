@@ -1112,12 +1112,21 @@ void PicaCore::LoadVertices(bool is_indexed) {
     const u16* index_address_16 = reinterpret_cast<const u16*>(index_address_8);
     const bool index_u16 = index_info.format != 0;
 
-    // Simple circular-replacement vertex cache
-    const std::size_t VERTEX_CACHE_SIZE = 64;
-    std::array<bool, VERTEX_CACHE_SIZE> vertex_cache_valid{};
-    std::array<u16, VERTEX_CACHE_SIZE> vertex_cache_ids;
-    std::array<AttributeBuffer, VERTEX_CACHE_SIZE> vertex_cache;
-    u32 vertex_cache_pos = 0;
+    // A vertex an indexed draw uses again is shaded once: the shader gives the same output for
+    // the same vertex of a draw. Direct mapped by index (one compare per vertex; the 64 entry
+    // circular cache before it searched all of its entries for every vertex). Entries of other
+    // draws are told apart by their batch number, so nothing is cleared between draws.
+    if (!vertex_cache) {
+        vertex_cache = std::make_unique<VertexCacheEntry[]>(VERTEX_CACHE_SIZE);
+    }
+    if (++vertex_cache_batch == 0) {
+        // Wrapped around: an entry of 4 billion draws ago could match again.
+        for (std::size_t i = 0; i < VERTEX_CACHE_SIZE; ++i) {
+            vertex_cache[i].batch = 0;
+        }
+        vertex_cache_batch = 1;
+    }
+    const u32 batch = vertex_cache_batch;
 
     // Compile the vertex shader for this batch.
     ShaderUnit shader_unit;
@@ -1142,12 +1151,10 @@ void PicaCore::LoadVertices(bool is_indexed) {
                 continue;
             }
 
-            for (u32 i = 0; i < VERTEX_CACHE_SIZE; ++i) {
-                if (vertex_cache_valid[i] && vertex == vertex_cache_ids[i]) {
-                    vs_output = vertex_cache[i];
-                    vertex_cache_hit = true;
-                    break;
-                }
+            const VertexCacheEntry& entry = vertex_cache[vertex % VERTEX_CACHE_SIZE];
+            if (entry.batch == batch && entry.vertex == vertex) {
+                vs_output = entry.output;
+                vertex_cache_hit = true;
             }
         }
 
@@ -1169,10 +1176,10 @@ void PicaCore::LoadVertices(bool is_indexed) {
 
             // Cache the vertex when doing indexed rendering.
             if (is_indexed) {
-                vertex_cache[vertex_cache_pos] = vs_output;
-                vertex_cache_valid[vertex_cache_pos] = true;
-                vertex_cache_ids[vertex_cache_pos] = vertex;
-                vertex_cache_pos = (vertex_cache_pos + 1) % VERTEX_CACHE_SIZE;
+                VertexCacheEntry& entry = vertex_cache[vertex % VERTEX_CACHE_SIZE];
+                entry.batch = batch;
+                entry.vertex = vertex;
+                entry.output = vs_output;
             }
         }
 

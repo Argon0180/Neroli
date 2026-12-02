@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <memory>
 #include "common/common_types.h"
 #include "core/hle/service/gsp/gsp_interrupt.h"
 #include "video_core/pica/dirty_regs.h"
@@ -426,6 +427,18 @@ private:
     PrimitiveAssembler primitive_assembler;
     CommandList cmd_list;
     std::unique_ptr<ShaderEngine> shader_engine;
+
+    /// The shaded vertices of indexed draws on the software vertex path (LoadVertices), by
+    /// vertex index: entry `index % VERTEX_CACHE_SIZE`, valid for the draw whose `batch` it
+    /// holds. Not saved: a draw starts with an empty cache.
+    struct VertexCacheEntry {
+        u32 batch = 0;
+        u32 vertex = 0;
+        AttributeBuffer output;
+    };
+    static constexpr std::size_t VERTEX_CACHE_SIZE = 256;
+    std::unique_ptr<VertexCacheEntry[]> vertex_cache;
+    u32 vertex_cache_batch = 0;
 };
 
 #define GPU_REG_INDEX(field_name) (offsetof(Pica::PicaCore::Regs, field_name) / sizeof(u32))
