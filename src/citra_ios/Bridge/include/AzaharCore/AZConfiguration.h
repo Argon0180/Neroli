@@ -137,6 +137,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 /// Depth/stencil-only draws without a fragment function, the scissor test as the GPU's scissor
 /// rectangle and no-op blending dropped. Off draws the way it was done before.
 @property(nonatomic) BOOL drawOptimizations;
+/// A clear of a buffer the game's next pass does not draw into waits for the pass that does,
+/// instead of being a render pass of its own (Metal QualityOptions::defer_clears).
+@property(nonatomic) BOOL deferClears;
 /// MSAA anti-aliasing of the game's 3D: 0 off, 1 2x, 2 4x, 3 8x (as far as the device supports).
 @property(nonatomic) NSInteger antiAliasing;
 /// Wait each frame for the GPU to finish the previous one (the emulation stays at most a frame

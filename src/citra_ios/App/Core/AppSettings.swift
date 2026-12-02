@@ -340,6 +340,7 @@ final class AppSettings: ObservableObject {
     /// Draw-time optimizations (no fragment function for depth-only draws, hardware scissor,
     /// no-op blending dropped).
     @Published var drawOptimizations: Bool { didSet { save(drawOptimizations, "drawOptimizations") } }
+    @Published var deferClears: Bool { didSet { save(deferClears, "deferClears") } }
     @Published var fastWBufferDepth: Bool { didSet { save(fastWBufferDepth, "fastWBufferDepth") } }
     /// With Fast W-Buffer Depth: the depth only at the vertices, no depth from the pixel shaders.
     @Published var vertexWBufferDepth: Bool {
@@ -585,6 +586,7 @@ final class AppSettings: ObservableObject {
         hiddenSurfaceRemoval = value("hiddenSurfaceRemoval", true)
         earlyDiscard = value("earlyDiscard", true)
         drawOptimizations = value("drawOptimizations", true)
+        deferClears = value("deferClears", false)
         fastWBufferDepth = value("fastWBufferDepth", true)
         vertexWBufferDepth = value("vertexWBufferDepth", false)
         antiAliasing = value("antiAliasing", 0)
@@ -778,6 +780,7 @@ final class AppSettings: ObservableObject {
         config.hiddenSurfaceRemoval = hiddenSurfaceRemoval
         config.earlyDiscard = earlyDiscard
         config.drawOptimizations = drawOptimizations
+        config.deferClears = deferClears
         config.fastWBufferDepth = fastWBufferDepth
         config.vertexWBufferDepth = vertexWBufferDepth
         config.antiAliasing = antiAliasing

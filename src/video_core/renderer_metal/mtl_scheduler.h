@@ -201,6 +201,8 @@ public:
         u32 stencil = 0;
         bool partial = false;
         Common::Rectangle<u32> rect{};
+        /// Kept waiting past a pass that did not draw into its texture (Defer Clears).
+        bool deferred = false;
     };
     /// Draws a partial clear into a render pass with the given attachment formats (installed by
     /// the texture runtime, which has the utility pipelines).
@@ -276,8 +278,14 @@ public:
         return encoder_generation;
     }
 
-    /// Ends the active encoder, if any.
+    /// Ends the active encoder, if any. With Defer Clears (QualityOptions::defer_clears), the
+    /// clears still waiting for a pass are done first: whoever ends the encoding to record work
+    /// of its own may read any texture.
     void EndEncoding();
+
+    /// A draw is about to sample `texture` (or a view of it): a clear of it still waiting for a
+    /// pass (Defer Clears) is done first.
+    void FlushClearsBeforeSampling(id<MTLTexture> texture);
 
     /**
      * Clears a whole texture level, later: when the next render pass draws to it, the clear
@@ -362,6 +370,16 @@ private:
     void AddPendingClear(const PendingClear& clear);
     /// Performs the clears that are waiting, each as a pass of its own.
     void FlushPendingClears();
+    /// Ends the active encoder without doing the waiting clears (EndEncoding does them first).
+    void EndPass();
+    /// Whether a clear waiting for a pass is of the texture (or the one it is a view of).
+    bool HasPendingClearOn(id<MTLTexture> texture) const;
+    /// Whether a clear waiting for a pass is of one of the target's attachments.
+    bool PendingClearsTouch(const RenderTarget& target) const;
+    /// Defer Clears: a clear of a texture the active pass does not draw into waits, without
+    /// ending the pass, for a pass that does (it becomes that pass's load action) or until the
+    /// texture is read; those draws are recorded after the pass's own anyway.
+    bool DeferClearOf(id<MTLTexture> texture) const;
 
     void BeginPassStats(u32 width, u32 height, bool color, bool depth, bool stencil, bool game,
                         const RenderTarget* target);

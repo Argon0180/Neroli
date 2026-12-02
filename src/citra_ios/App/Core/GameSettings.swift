@@ -78,6 +78,7 @@ struct GameOverrides: Codable, Equatable {
     var hiddenSurfaceRemoval: Bool?
     var earlyDiscard: Bool?
     var drawOptimizations: Bool?
+    var deferClears: Bool?
     var fastWBufferDepth: Bool?
     var vertexWBufferDepth: Bool?
     var antiAliasing: Int?
@@ -181,6 +182,7 @@ struct GameOverrides: Codable, Equatable {
         if let hiddenSurfaceRemoval { config.hiddenSurfaceRemoval = hiddenSurfaceRemoval }
         if let earlyDiscard { config.earlyDiscard = earlyDiscard }
         if let drawOptimizations { config.drawOptimizations = drawOptimizations }
+        if let deferClears { config.deferClears = deferClears }
         if let fastWBufferDepth { config.fastWBufferDepth = fastWBufferDepth }
         if let vertexWBufferDepth { config.vertexWBufferDepth = vertexWBufferDepth }
         if let antiAliasing { config.antiAliasing = antiAliasing }

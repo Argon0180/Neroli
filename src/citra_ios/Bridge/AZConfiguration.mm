@@ -56,6 +56,7 @@
     config.fastWBufferDepth = YES;
     config.vertexWBufferDepth = NO;
     config.drawOptimizations = YES;
+    config.deferClears = NO;
     config.antiAliasing = 0;
     config.waitForGPU = YES;
     config.gpuPassTiming = NO;

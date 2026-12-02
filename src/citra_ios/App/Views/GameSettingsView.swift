@@ -148,6 +148,7 @@ struct GameSettingsView: View {
                 OverrideToggle("W-Buffer Depth: Vertices Only (Experimental)",
                                value: $overrides.vertexWBufferDepth)
                 OverrideToggle("Draw Optimizations", value: $overrides.drawOptimizations)
+                OverrideToggle("Defer Clears (Experimental)", value: $overrides.deferClears)
                 OverridePicker("Texture Compression", value: $overrides.textureCompression,
                                options: TextureCompressionOption.allCases.map(\.rawValue)) {
                     TextureCompressionOption(rawValue: $0)?.title ?? "\($0)"

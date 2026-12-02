@@ -143,6 +143,10 @@ struct QualityOptions {
     /// scissor test inside the box as the GPU scissor rectangle, and blending that keeps the
     /// source color drawn unblended. Off draws as before they existed.
     bool draw_optimizations = true;
+    /// A clear of a texture that the game's next pass does not draw into waits for a pass that
+    /// does (it becomes that pass's load action) instead of being a pass of its own and ending
+    /// the active one; it is done first when anything reads the texture (Scheduler::EndEncoding).
+    bool defer_clears = false;
     /// Waits each frame until the GPU finished the previous one, so the emulation is never more
     /// than a frame ahead of the GPU. Off lets it run further ahead (Azahar's default on other
     /// renderers since its frames-ahead limit became optional).

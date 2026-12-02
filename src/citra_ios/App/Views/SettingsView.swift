@@ -381,6 +381,7 @@ struct GraphicsSettingsView: View {
             HelpItem("W-Buffer Depth: Vertices Only (Experimental)", "The fastest way to draw games that use W-buffering (Dragon Quest VIII and others): the depth is exact at the corners of each triangle and the GPU fills in the rest itself, instead of every pixel computing its own. That lets the GPU skip and order pixels on its own, which matters most for many see-through layers over each other (grass, foliage). Inside large triangles the depth can be off by a little, so things lying flat on other things (carpets on floors, details on walls) can disappear or flicker when the camera is close to them; if that happens, turn it off for that game. Needs Fast W-Buffer Depth on. Takes effect the next time a game starts."),
             HelpItem("Fast W-Buffer Depth (Experimental)", "Helps games that use the 3DS's W-buffer depth mode (Dragon Quest VIII for most of its draws), which Hidden Surface Removal cannot: the depth stays exact, and the GPU can still skip pixels hidden behind ones already drawn. It relies on how games normally set up their 3D view; if parts of a scene go missing or flicker, turn it off for that game."),
             HelpItem("Draw Optimizations", "Draws depth-only geometry (like shadow volumes) without a pixel shader, does the scissor test with the GPU's own scissor, drops blending that changes nothing and draws partial clears inside the game's own render passes. Turn it off if a game shows glitches it did not have before."),
+            HelpItem("Defer Clears (Experimental)", "When a game clears a buffer it is not drawing into right now, the clear waits for the next time the game draws into that buffer and is done as part of that, instead of costing a render pass of its own and interrupting the one in progress. Fewer passes means less memory traffic and less GPU heat. It is done earlier whenever anything reads the buffer. Turn it off for a game whose picture shows stale or wrong areas with it on."),
             HelpItem("Texture Compression", "Saves GPU memory bandwidth: Lossless looks identical, Lossy (A15 and later) saves more with a tiny loss of quality."),
             HelpItem(note: "All of these apply the next time a game starts."),
         ]
@@ -458,6 +459,7 @@ struct GraphicsSettingsView: View {
                        isOn: $settings.vertexWBufferDepth)
                     .disabled(!settings.fastWBufferDepth)
                 Toggle("Draw Optimizations", isOn: $settings.drawOptimizations)
+                Toggle("Defer Clears (Experimental)", isOn: $settings.deferClears)
                 Picker("Texture Compression", selection: $settings.textureCompression) {
                     ForEach(TextureCompressionOption.allCases) { Text($0.title).tag($0) }
                 }

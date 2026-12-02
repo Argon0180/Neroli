@@ -722,6 +722,7 @@ const char* ThermalStateName() {
     quality.conservative_w_depth = configuration.fastWBufferDepth;
     quality.vertex_w_depth = configuration.fastWBufferDepth && configuration.vertexWBufferDepth;
     quality.draw_optimizations = configuration.drawOptimizations;
+    quality.defer_clears = configuration.deferClears;
     quality.wait_for_gpu = configuration.waitForGPU;
     quality.gpu_pass_timing = configuration.gpuPassTiming;
     quality.cost_probe = configuration.gpuCostProbe;

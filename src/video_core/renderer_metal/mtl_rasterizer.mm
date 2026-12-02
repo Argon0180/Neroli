@@ -477,6 +477,16 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
 
     // Sync the texture units. This may record blits so it must happen before rendering begins.
     SyncTextureUnits(*framebuffer);
+    // Defer Clears: a clear of a texture this draw samples that still waits for a pass is done
+    // now, before the pass and its attachments are decided.
+    if (GetQualityOptions().defer_clears) {
+        for (const auto& binding : texture_bindings) {
+            scheduler.FlushClearsBeforeSampling(binding.texture);
+        }
+        if (regs.framebuffer.IsShadowRendering()) {
+            scheduler.FlushClearsBeforeSampling(framebuffer->ShadowBuffer());
+        }
+    }
 
     // Sync and compile the fragment shader
     const bool has_color = framebuffer->Attachment(SurfaceType::Color) != nil && !shadow_rendering;
