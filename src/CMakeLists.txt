@@ -11,6 +11,16 @@ if (ENABLE_LTO)
     set(CMAKE_INTERPROCEDURAL_OPTIMIZATION TRUE)
 endif()
 
+# iOS: ThinLTO for the emulator's own code (everything under src/, the app that links it
+# included), set as Xcode's own build setting. The compiler optimizes across files (the memory
+# system's slow paths, HLE services and GPU command processing inlined into their callers), for
+# the JIT and the interpreter alike, at a fraction of the link time and memory of full LTO.
+option(AZAHAR_IOS_THIN_LTO "Build the iOS app's code with ThinLTO" OFF)
+if (IOS AND AZAHAR_IOS_THIN_LTO AND CMAKE_GENERATOR STREQUAL "Xcode")
+    set(CMAKE_XCODE_ATTRIBUTE_LLVM_LTO "YES_THIN")
+    message(STATUS "iOS: ThinLTO for the app's code")
+endif()
+
 # Set compilation flags
 if (MSVC)
     set(CMAKE_CONFIGURATION_TYPES Debug Release CACHE STRING "" FORCE)
