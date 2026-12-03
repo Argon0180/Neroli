@@ -54,6 +54,10 @@ struct GameSettingsView: View {
                                options: Array(1...6)) { $0 == 1 ? "Native (1x)" : "\($0)x" }
                 OverridePicker("Anti-Aliasing (MSAA)", value: $overrides.antiAliasing,
                                options: Array(0...3)) { GraphicsSettingsView.antiAliasingName($0) }
+                OverridePicker("TAA Jitter Strength (Test)", value: $overrides.taaJitterPercent,
+                               options: [0, 50, 100, 150, 200, 250, 275, 300, 325, 350, 400, 450, 500]) {
+                    $0 == 0 ? "Off" : "\($0)%"
+                }
                 OverridePicker("Anisotropic Filtering", value: $overrides.anisotropy,
                                options: [1, 2, 4, 8, 16]) { $0 == 1 ? "Off" : "\($0)x" }
                 OverridePicker("Texture Sampling", value: $overrides.textureSampling,
@@ -143,23 +147,13 @@ struct GameSettingsView: View {
                                value: $overrides.frameGenerationDisplayPaced)
                 OverrideToggle("Frame Generation With MetalFX (Experimental)",
                                value: $overrides.frameGenerationMetalFX)
-                OverrideToggle("MetalFX: Optical Flow Motion (Experimental)",
-                               value: $overrides.frameGenerationFlow)
+                OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
                 OverrideToggle("MetalFX: Game Depth (Experimental)",
                                value: $overrides.frameGenerationDepth)
+                OverrideToggle("MetalFX: Optical Flow Motion (Experimental)",
+                               value: $overrides.frameGenerationFlow)
             } header: {
                 Text("Frame Generation")
-            }
-            .listRowBackground(LGRowBackground())
-
-            Section {
-                OverrideToggle("Game Motion Vectors (Experimental)", value: $overrides.gameMotion)
-                OverridePicker("TAA Jitter Strength (Test)", value: $overrides.taaJitterPercent,
-                               options: [0, 50, 100, 150, 200, 250, 275, 300, 325, 350, 400, 450, 500]) {
-                    $0 == 0 ? "Off" : "\($0)%"
-                }
-            } header: {
-                Text("Game Motion")
             }
             .listRowBackground(LGRowBackground())
 

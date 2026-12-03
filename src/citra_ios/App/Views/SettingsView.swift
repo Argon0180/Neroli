@@ -37,6 +37,9 @@ struct SettingsView: View {
                 }
                 .listRowBackground(LGRowBackground())
                 Section {
+                    NavigationLink { DiagnosticsView() } label: {
+                        Label("Diagnostics", systemImage: "stethoscope")
+                    }
                     NavigationLink { AboutView() } label: {
                         Label("About", systemImage: "info.circle")
                     }
@@ -141,7 +144,7 @@ struct GeneralSettingsView: View {
                         HelpItem("Open Debugger to Enable JIT", "When the app starts without JIT, opens the debugger app you pick and asks it to attach. The debugger has to be set up already (its pairing file, VPN)."),
                         HelpItem("Debugger App", "The app that attaches. The link formats are guesses: if the app doesn't react, choose Custom and enter the link from that app's documentation, with {pid} for this app."),
                         HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
-                        HelpItem(note: "If JIT does not turn on, Settings › About › JIT Helper Diagnostics reports what the helper and the debug service answer."),
+                        HelpItem(note: "If JIT does not turn on, Settings › Diagnostics › JIT Helper Diagnostics reports what the helper and the debug service answer."),
                     ])
                 }
             }
@@ -390,8 +393,9 @@ struct GraphicsSettingsView: View {
             HelpItem("Display-Driven Pacing", "Lets the display pick up each frame at its own refresh instead of timing the frames in advance (iOS 17 or later)."),
             HelpItem("Also 60 FPS Games (120 Hz)", "Makes 60 FPS games show 120 frames per second; needs Display-Driven Pacing and the display at 120 Hz, adds about 8 ms of delay and twice the heat."),
             HelpItem("Use MetalFX Interpolation (Experimental)", "Makes the in-between frames with MetalFX's frame interpolator instead of VideoToolbox's."),
-            HelpItem("MetalFX: Optical Flow Motion (Experimental)", "MetalFX needs to know how things move between the two real frames. Without this, it gets no motion information and guesses from the colors alone, which can smear text and ghost fast objects. With it, Neroli measures the motion itself by comparing the two frames (about 1–2 ms of GPU time per frame) and hands it to MetalFX. Only with MetalFX interpolation; if the result looks worse in a game, turn it off for that game."),
+            HelpItem("Game Motion Vectors (Experimental)", "Experimental. Records how every part of the 3D picture really moved from one frame to the next, from the game's own geometry, and gives that to MetalFX frame interpolation instead of the motion it estimates from the pictures: characters, their arms and what is behind them should come out without smears. The top screen's 3D gets it; the rest keeps the estimate (Optical Flow Motion) or none. Text boxes, menus and HUDs drawn over the picture are shown from the game's real frames there, so they are never scrambled while the 3D keeps every made frame. Works with Hardware Shaders and MSAA on or off. Takes effect the next time a game starts. Show Game Motion (diagnostics) shows what it records."),
             HelpItem("MetalFX: Game Depth (Experimental)", "Gives MetalFX the game's own depth for the top screen: how far away each pixel is. With it, MetalFX can tell what is in front of what, so things passing in front of each other and long surfaces such as stairs and floors are blended more cleanly. Neroli saves a copy of the depth when the game finishes each picture. Only with MetalFX interpolation and only for 3D scenes (2D screens and menus have no depth); with 3D side by side the screen gets none. If a game looks worse with it, turn it off for that game."),
+            HelpItem("MetalFX: Optical Flow Motion (Experimental)", "MetalFX needs to know how things move between the two real frames. Without this, it gets no motion information and guesses from the colors alone, which can smear text and ghost fast objects. With it, Neroli measures the motion itself by comparing the two frames (about 1–2 ms of GPU time per frame) and hands it to MetalFX. Only with MetalFX interpolation; if the result looks worse in a game, turn it off for that game."),
         ]
         return prefix + items
     }
@@ -430,6 +434,8 @@ struct GraphicsSettingsView: View {
             Picker("Anti-Aliasing (MSAA)", selection: $settings.antiAliasing) {
                 ForEach(0...3, id: \.self) { Text(Self.antiAliasingName($0)).tag($0) }
             }
+            Toggle("Temporal Anti-Aliasing (Experimental)", isOn: $settings.temporalAA)
+                .disabled(!settings.gameMotion)
             Picker("Anisotropic Filtering", selection: $settings.anisotropy) {
                 Text("Off").tag(1)
                 ForEach([2, 4, 8, 16], id: \.self) { Text("\($0)x").tag($0) }
@@ -447,6 +453,7 @@ struct GraphicsSettingsView: View {
                 HelpList([
                     HelpItem("Internal Resolution", "Renders the 3D at a multiple of the 3DS's resolution: sharper, more GPU work. With MetalFX, 1x or 2x often looks as good."),
                     HelpItem("Anti-Aliasing (MSAA)", "Smooths the jagged edges of the 3D: each pixel is drawn with several samples along the edges (2x, 4x or 8x, capped at what the device supports). Cheap on Apple GPUs for what it does, but it costs GPU time and memory, more at higher Internal Resolution; most useful at 1x or 2x."),
+                    HelpItem("Temporal Anti-Aliasing (Experimental)", "Experimental, needs Game Motion Vectors (under Frame Generation; frame generation itself can stay off). Smooths jagged edges and shimmering thin lines of the top screen's 3D picture with MetalFX temporal scaling at the same size: the 3D picture shifts by less than a pixel each frame, and the scaler combines the frames with the game's depth and motion. Text and the HUD are left out. Costs some GPU time per frame; fast motion can leave a slight trail where the game's motion is not exact."),
                     HelpItem("Anisotropic Filtering", "Keeps textures seen at an angle sharp; lower values are faster. On, textures use the GPU's own choice of mipmap level (plus the game's bias), which it needs; Off keeps the 3DS's exact formula."),
                     HelpItem("Texture Sampling", "Game Controlled uses each texture's own filtering; the others force nearest or linear filtering on all textures."),
                     HelpItem("Texture Filter", "Smooths the games' textures when Internal Resolution is above 1x: xBRZ and MMPX suit pixel art, Bicubic and ScaleForce are gentler."),
@@ -640,31 +647,17 @@ struct GraphicsSettingsView: View {
             Toggle("Use MetalFX Interpolation (Experimental)",
                    isOn: $settings.frameGenerationMetalFX)
                 .disabled(settings.frameGeneration == 0)
-            Toggle("MetalFX: Optical Flow Motion (Experimental)",
-                   isOn: $settings.frameGenerationFlow)
-                .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
+            // Also what Temporal Anti-Aliasing uses, so not tied to frame generation.
+            Toggle("Game Motion Vectors (Experimental)", isOn: $settings.gameMotion)
             Toggle("MetalFX: Game Depth (Experimental)",
                    isOn: $settings.frameGenerationDepth)
+                .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
+            Toggle("MetalFX: Optical Flow Motion (Experimental)",
+                   isOn: $settings.frameGenerationFlow)
                 .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
         } header: {
             InfoHeader("Frame Generation") {
                 HelpList(Self.frameGenerationHelp)
-            }
-        }
-        .listRowBackground(LGRowBackground())
-    }
-
-    @ViewBuilder private var gameMotionSection: some View {
-        Section {
-            Toggle("Game Motion Vectors (Experimental)", isOn: $settings.gameMotion)
-            Toggle("Temporal Anti-Aliasing (Experimental)", isOn: $settings.temporalAA)
-                .disabled(!settings.gameMotion)
-        } header: {
-            InfoHeader("Game Motion") {
-                HelpList([
-                    HelpItem("Game Motion Vectors (Experimental)", "Experimental. Records how every part of the 3D picture really moved from one frame to the next, from the game's own geometry, and gives that to MetalFX frame interpolation instead of the motion it estimates from the pictures: characters, their arms and what is behind them should come out without smears. The top screen's 3D gets it; the rest keeps the estimate (Optical Flow Motion) or none. Text boxes, menus and HUDs drawn over the picture are shown from the game's real frames there, so they are never scrambled while the 3D keeps every made frame. Works with Hardware Shaders and MSAA on or off. Takes effect the next time a game starts. Show Game Motion (diagnostics) shows what it records."),
-                    HelpItem("Temporal Anti-Aliasing (Experimental)", "Experimental, needs Game Motion Vectors. Smooths jagged edges and shimmering thin lines of the top screen's 3D picture with MetalFX temporal scaling at the same size: the 3D picture shifts by less than a pixel each frame, and the scaler combines the frames with the game's depth and motion. Text and the HUD are left out. Costs some GPU time per frame; fast motion can leave a slight trail where the game's motion is not exact."),
-                ])
             }
         }
         .listRowBackground(LGRowBackground())
@@ -693,7 +686,6 @@ struct GraphicsSettingsView: View {
             postProcessingSection
             framePacingSection
             frameGenerationSection
-            gameMotionSection
             optimizationsSection
             Section {
                 Picker("3D Mode", selection: $settings.stereoMode) {
@@ -1377,12 +1369,6 @@ struct ControlsSettingsView: View {
 }
 
 struct AboutView: View {
-    @EnvironmentObject private var settings: AppSettings
-    @State private var helperReport: String?
-    @State private var testingHelper = false
-    @State private var sharedLog: SharedFile?
-    @State private var showingNoLog = false
-
     var body: some View {
         List {
             Section {
@@ -1404,6 +1390,35 @@ struct AboutView: View {
                 LabeledContent("JIT", value: AZEmulator.isJITAvailable ? "Available" : "Unavailable")
             }
             .listRowBackground(LGRowBackground())
+            Section {
+                Text("Neroli is an iOS port of Azahar, the open-source Nintendo 3DS emulator "
+                     + "that continues Citra, with a native Metal renderer. It is not affiliated "
+                     + "with the Azahar developers or with Nintendo. Neroli is free software, "
+                     + "licensed under the GNU General Public License, version 3 or any later "
+                     + "version. "
+                     + "Only use games and system files dumped from hardware you own.")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Link("Source Code", destination: URL(string: "https://github.com/JMillz269/Neroli")!)
+                NavigationLink("Licenses") { LicensesView() }
+            }
+            .listRowBackground(LGRowBackground())
+        }
+        .navigationTitle("About")
+        .lgSettingsStyle()
+    }
+}
+
+/// Logs, measurements and checks for finding out what goes wrong.
+struct DiagnosticsView: View {
+    @EnvironmentObject private var settings: AppSettings
+    @State private var helperReport: String?
+    @State private var testingHelper = false
+    @State private var sharedLog: SharedFile?
+    @State private var showingNoLog = false
+
+    var body: some View {
+        List {
             Section {
                 Toggle("Show Performance Overlay", isOn: $settings.showPerformanceOverlay)
                 Toggle("Write Log", isOn: $settings.loggingEnabled)
@@ -1477,21 +1492,8 @@ struct AboutView: View {
                 }
             }
             .listRowBackground(LGRowBackground())
-            Section {
-                Text("Neroli is an iOS port of Azahar, the open-source Nintendo 3DS emulator "
-                     + "that continues Citra, with a native Metal renderer. It is not affiliated "
-                     + "with the Azahar developers or with Nintendo. Neroli is free software, "
-                     + "licensed under the GNU General Public License, version 3 or any later "
-                     + "version. "
-                     + "Only use games and system files dumped from hardware you own.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                Link("Source Code", destination: URL(string: "https://github.com/JMillz269/Neroli")!)
-                NavigationLink("Licenses") { LicensesView() }
-            }
-            .listRowBackground(LGRowBackground())
         }
-        .navigationTitle("About")
+        .navigationTitle("Diagnostics")
         .lgSettingsStyle()
         .sheet(item: $sharedLog) { file in
             ShareSheet(url: file.url)
