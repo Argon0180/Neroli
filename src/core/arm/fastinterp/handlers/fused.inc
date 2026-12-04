@@ -7,7 +7,7 @@
 // CondPassed() (COND_LUT, fastinterp_flags.h) against a packed NZCV word.
 // No CHECK_COND: TryFuseArm/TryFuseThumb only fuse cond==AL instructions.
 
-handle_FusedSubsBcc: {
+HANDLE_BEGIN(FusedSubsBcc) {
     // SUBS Rd, Rn, #imm; B<cond> label
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
@@ -24,7 +24,7 @@ handle_FusedSubsBcc: {
         state_.lazy_flags.operand2 = op2;
         if (result != 0) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -40,13 +40,13 @@ handle_FusedSubsBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedSubsRegBcc: {
+HANDLE_BEGIN(FusedSubsRegBcc) {
     // SUBS Rd, Rn, Rm; B<cond> label
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -61,7 +61,7 @@ handle_FusedSubsRegBcc: {
         state_.lazy_flags.operand2 = op2;
         if (result != 0) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -77,13 +77,13 @@ handle_FusedSubsRegBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedCmpBcc: {
+HANDLE_BEGIN(FusedCmpBcc) {
     // CMP Rn, #imm; B<cond> label
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
@@ -111,13 +111,13 @@ handle_FusedCmpBcc: {
 
     if (take_branch) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedCmpRegBcc: {
+HANDLE_BEGIN(FusedCmpRegBcc) {
     // CMP Rn, Rm; B<cond> label
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -145,13 +145,13 @@ handle_FusedCmpRegBcc: {
 
     if (take_branch) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_ThumbFusedSubsBcc: {
+HANDLE_BEGIN(ThumbFusedSubsBcc) {
     // Thumb: SUBS Rd, #imm8; B<cond> label
     u32 op1 = state_.regs[inst->rd];
     u32 op2 = inst->fused.imm;
@@ -166,7 +166,7 @@ handle_ThumbFusedSubsBcc: {
         state_.lazy_flags.operand2 = op2;
         if (result != 0) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -182,13 +182,13 @@ handle_ThumbFusedSubsBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_ThumbFusedCmpBcc: {
+HANDLE_BEGIN(ThumbFusedCmpBcc) {
     // Thumb: CMP Rn, #imm8; B<cond> label
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
@@ -216,13 +216,13 @@ handle_ThumbFusedCmpBcc: {
 
     if (take_branch) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_ThumbFusedCmpRegBcc: {
+HANDLE_BEGIN(ThumbFusedCmpRegBcc) {
     // Thumb: CMP Rn, Rm; B<cond> label (register-register compare)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -245,7 +245,7 @@ handle_ThumbFusedCmpRegBcc: {
         executed += inst->ticks;
         if (result != 0) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -265,13 +265,14 @@ handle_ThumbFusedCmpRegBcc: {
 
     if (take_branch) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedTstBcc: {
+HANDLE_BEGIN(FusedTstBcc) {
+    FLAGS_READY();
     // ARM: TST Rn, #imm; B<cond> label (logical AND, sets N,Z,C)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
@@ -291,13 +292,14 @@ handle_FusedTstBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedTstRegBcc: {
+HANDLE_BEGIN(FusedTstRegBcc) {
+    FLAGS_READY();
     // ARM: TST Rn, Rm; B<cond> label (register operand)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -313,13 +315,14 @@ handle_FusedTstRegBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedTeqBcc: {
+HANDLE_BEGIN(FusedTeqBcc) {
+    FLAGS_READY();
     // ARM: TEQ Rn, #imm; B<cond> label (logical XOR, sets N,Z,C)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = inst->fused.imm;
@@ -337,13 +340,14 @@ handle_FusedTeqBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedTeqRegBcc: {
+HANDLE_BEGIN(FusedTeqRegBcc) {
+    FLAGS_READY();
     // ARM: TEQ Rn, Rm; B<cond> label (register operand)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -359,13 +363,14 @@ handle_FusedTeqRegBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_ThumbFusedTstBcc: {
+HANDLE_BEGIN(ThumbFusedTstBcc) {
+    FLAGS_READY();
     // Thumb: TST Rn, Rm; B<cond> label (Thumb TST is register-only)
     u32 op1 = state_.regs[inst->fused.rn];
     u32 op2 = state_.regs[inst->fused.rm];
@@ -383,7 +388,7 @@ handle_ThumbFusedTstBcc: {
     if (inst->fused.branch_cond == 0) {
         if (z) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -392,7 +397,7 @@ handle_ThumbFusedTstBcc: {
     if (inst->fused.branch_cond == 1) {
         if (!z) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -400,13 +405,13 @@ handle_ThumbFusedTstBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_FusedAddCmpBcc: {
+HANDLE_BEGIN(FusedAddCmpBcc) {
     // ARM: ADD Rd, Rn, #imm; CMP Rd, Rm; B<cond> label (iterator loop pattern)
     // First: ADD Rd, Rn, #imm
     u32 add_result = state_.regs[inst->fused.rn] + inst->fused.imm;
@@ -428,7 +433,7 @@ handle_FusedAddCmpBcc: {
         executed += inst->ticks;
         if (n != v) {
             SET_PC(inst->fused.branch_target);
-            goto chain;
+            GOTO_CHAIN();
         }
         SET_PC(GET_PC() + inst->fused.combined_size);
         DISPATCH();
@@ -445,7 +450,7 @@ handle_FusedAddCmpBcc: {
 
     if (CondPassed(inst->fused.branch_cond, nzcv)) {
         SET_PC(inst->fused.branch_target);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
@@ -456,7 +461,7 @@ handle_FusedAddCmpBcc: {
 // ============================================================================
 // Generated by ReoptimizeHotBlock for hot blocks that are tight self-loops.
 
-handle_ThumbUnrolledSubsLoop: {
+HANDLE_BEGIN(ThumbUnrolledSubsLoop) {
     // Thumb: SUBS Rd, #imm8; BNE self - tight countdown loop
     // Execute up to 16 iterations inline before returning to dispatcher
     constexpr int UNROLL_COUNT = 16;
@@ -496,7 +501,7 @@ handle_ThumbUnrolledSubsLoop: {
 
     if (value != 0) {
         // Loop continues: re-enter this block via chain, skipping Run()
-        goto chain;
+        GOTO_CHAIN();
     }
 
     // Loop finished - advance past the fused instruction
@@ -504,7 +509,7 @@ handle_ThumbUnrolledSubsLoop: {
     DISPATCH();
 }
 
-handle_ArmUnrolledSubsLoop: {
+HANDLE_BEGIN(ArmUnrolledSubsLoop) {
     // ARM: SUBS Rd, Rn, #imm; BNE self - tight countdown loop
     constexpr int UNROLL_COUNT = 16;
 
@@ -551,14 +556,14 @@ handle_ArmUnrolledSubsLoop: {
 
     if (value != 0) {
         // Loop continues: re-enter this block via chain, skipping Run()
-        goto chain;
+        GOTO_CHAIN();
     }
 
     SET_PC(GET_PC() + inst->fused.combined_size);
     DISPATCH();
 }
 
-handle_ThumbUnrolledCmpLoop: {
+HANDLE_BEGIN(ThumbUnrolledCmpLoop) {
     // Thumb: CMP Rn, Rm; BNE self - spin/wait loop. Nothing to unroll
     // (the values only change externally); execute one iteration.
 
@@ -577,7 +582,7 @@ handle_ThumbUnrolledCmpLoop: {
 
     if (result != 0) {
         // Still not equal: re-enter this block via chain, skipping Run()
-        goto chain;
+        GOTO_CHAIN();
     }
 
     SET_PC(GET_PC() + inst->fused.combined_size);

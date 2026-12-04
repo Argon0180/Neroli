@@ -9,7 +9,8 @@
 //   inst->lsm.rn, inst->lsm.reg_list, inst->branch.target
 // Immediate offsets are pre-scaled (e.g. imm5*4 for word loads).
 
-handle_ThumbLslImm: {
+HANDLE_BEGIN(ThumbLslImm) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     const u8 imm5 = inst->dp.shift_imm;
@@ -31,7 +32,8 @@ handle_ThumbLslImm: {
     DISPATCH();
 }
 
-handle_ThumbLsrImm: {
+HANDLE_BEGIN(ThumbLsrImm) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u8 imm5 = inst->dp.shift_imm;
@@ -49,7 +51,8 @@ handle_ThumbLsrImm: {
     DISPATCH();
 }
 
-handle_ThumbAsrImm: {
+HANDLE_BEGIN(ThumbAsrImm) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u8 imm5 = inst->dp.shift_imm;
@@ -67,7 +70,7 @@ handle_ThumbAsrImm: {
     DISPATCH();
 }
 
-handle_ThumbAddReg3: {
+HANDLE_BEGIN(ThumbAddReg3) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -91,7 +94,7 @@ handle_ThumbAddReg3: {
     DISPATCH();
 }
 
-handle_ThumbSubReg3: {
+HANDLE_BEGIN(ThumbSubReg3) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -115,7 +118,7 @@ handle_ThumbSubReg3: {
     DISPATCH();
 }
 
-handle_ThumbAddImm3: {
+HANDLE_BEGIN(ThumbAddImm3) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm3 = inst->dp.imm;
@@ -138,7 +141,7 @@ handle_ThumbAddImm3: {
     DISPATCH();
 }
 
-handle_ThumbSubImm3: {
+HANDLE_BEGIN(ThumbSubImm3) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm3 = inst->dp.imm;
@@ -161,7 +164,8 @@ handle_ThumbSubImm3: {
     DISPATCH();
 }
 
-handle_ThumbMovImm8: {
+HANDLE_BEGIN(ThumbMovImm8) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
@@ -180,7 +184,7 @@ handle_ThumbMovImm8: {
     DISPATCH();
 }
 
-handle_ThumbCmpImm8: {
+HANDLE_BEGIN(ThumbCmpImm8) {
     const u8 rn = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rn];
@@ -200,7 +204,7 @@ handle_ThumbCmpImm8: {
     DISPATCH();
 }
 
-handle_ThumbAddImm8: {
+HANDLE_BEGIN(ThumbAddImm8) {
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rd];
@@ -222,7 +226,7 @@ handle_ThumbAddImm8: {
     DISPATCH();
 }
 
-handle_ThumbSubImm8: {
+HANDLE_BEGIN(ThumbSubImm8) {
     const u8 rd = inst->rd;
     const u32 imm8 = inst->dp.imm;
     u32 op1 = state_.regs[rd];
@@ -244,7 +248,8 @@ handle_ThumbSubImm8: {
     DISPATCH();
 }
 
-handle_ThumbAnd: {
+HANDLE_BEGIN(ThumbAnd) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rd];
@@ -267,7 +272,8 @@ handle_ThumbAnd: {
     DISPATCH();
 }
 
-handle_ThumbEor: {
+HANDLE_BEGIN(ThumbEor) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rd];
@@ -290,7 +296,8 @@ handle_ThumbEor: {
     DISPATCH();
 }
 
-handle_ThumbLslReg: {
+HANDLE_BEGIN(ThumbLslReg) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rs = inst->dp.rm;
     u32 val = state_.regs[rd];
@@ -317,7 +324,8 @@ handle_ThumbLslReg: {
     DISPATCH();
 }
 
-handle_ThumbLsrReg: {
+HANDLE_BEGIN(ThumbLsrReg) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rs = inst->dp.rm;
     u32 val = state_.regs[rd];
@@ -344,7 +352,8 @@ handle_ThumbLsrReg: {
     DISPATCH();
 }
 
-handle_ThumbAsrReg: {
+HANDLE_BEGIN(ThumbAsrReg) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rs = inst->dp.rm;
     s32 val = static_cast<s32>(state_.regs[rd]);
@@ -368,7 +377,8 @@ handle_ThumbAsrReg: {
     DISPATCH();
 }
 
-handle_ThumbAdc: {
+HANDLE_BEGIN(ThumbAdc) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rd];
@@ -393,7 +403,8 @@ handle_ThumbAdc: {
     DISPATCH();
 }
 
-handle_ThumbSbc: {
+HANDLE_BEGIN(ThumbSbc) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rd];
@@ -418,7 +429,8 @@ handle_ThumbSbc: {
     DISPATCH();
 }
 
-handle_ThumbRor: {
+HANDLE_BEGIN(ThumbRor) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rs = inst->dp.rm;
     u32 val = state_.regs[rd];
@@ -442,7 +454,8 @@ handle_ThumbRor: {
     DISPATCH();
 }
 
-handle_ThumbTst: {
+HANDLE_BEGIN(ThumbTst) {
+    FLAGS_READY();
     const u8 rn = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
@@ -463,7 +476,7 @@ handle_ThumbTst: {
     DISPATCH();
 }
 
-handle_ThumbNeg: {
+HANDLE_BEGIN(ThumbNeg) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op2 = state_.regs[rm];
@@ -485,7 +498,7 @@ handle_ThumbNeg: {
     DISPATCH();
 }
 
-handle_ThumbCmpReg: {
+HANDLE_BEGIN(ThumbCmpReg) {
     const u8 rn = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
@@ -506,7 +519,7 @@ handle_ThumbCmpReg: {
     DISPATCH();
 }
 
-handle_ThumbCmn: {
+HANDLE_BEGIN(ThumbCmn) {
     const u8 rn = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
@@ -527,7 +540,8 @@ handle_ThumbCmn: {
     DISPATCH();
 }
 
-handle_ThumbOrr: {
+HANDLE_BEGIN(ThumbOrr) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rd];
@@ -550,7 +564,8 @@ handle_ThumbOrr: {
     DISPATCH();
 }
 
-handle_ThumbMul: {
+HANDLE_BEGIN(ThumbMul) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 result = state_.regs[rd] * state_.regs[rm];
@@ -563,7 +578,8 @@ handle_ThumbMul: {
     DISPATCH();
 }
 
-handle_ThumbBic: {
+HANDLE_BEGIN(ThumbBic) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 result = state_.regs[rd] & ~state_.regs[rm];
@@ -577,7 +593,8 @@ handle_ThumbBic: {
     DISPATCH();
 }
 
-handle_ThumbMvn: {
+HANDLE_BEGIN(ThumbMvn) {
+    FLAGS_READY();
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 result = ~state_.regs[rm];
@@ -591,7 +608,7 @@ handle_ThumbMvn: {
     DISPATCH();
 }
 
-handle_ThumbAddHi: {
+HANDLE_BEGIN(ThumbAddHi) {
     // rm==15 (ADD Rd, PC) is folded to Mov #imm at decode; rd==15 (ADD PC, Rm)
     // arrives behind a PcSetup prefix, so regs[15] holds PC+4 here.
     const u8 rd = inst->rd;
@@ -602,14 +619,14 @@ handle_ThumbAddHi: {
         u32 new_pc = state_.regs[15];
         SET_PC(new_pc & ~1u);
         executed += inst->ticks;
-        goto chain;
+        GOTO_CHAIN();
     }
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
 }
 
-handle_ThumbCmpHi: {
+HANDLE_BEGIN(ThumbCmpHi) {
     const u8 rn = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 op1 = state_.regs[rn];
@@ -624,7 +641,7 @@ handle_ThumbCmpHi: {
     DISPATCH();
 }
 
-handle_ThumbMovHi: {
+HANDLE_BEGIN(ThumbMovHi) {
     // rm==15 (MOV Rd, PC) is folded to Mov #imm at decode
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
@@ -634,33 +651,33 @@ handle_ThumbMovHi: {
         u32 new_pc = state_.regs[15];
         SET_PC(new_pc & ~1u);
         executed += inst->ticks;
-        goto chain;
+        GOTO_CHAIN();
     }
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
 }
 
-handle_ThumbBx: {
+HANDLE_BEGIN(ThumbBx) {
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rm];
     state_.thumb_mode = addr & 1;
     SET_PC(addr & ~1u);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_ThumbBlxReg: {
+HANDLE_BEGIN(ThumbBlxReg) {
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rm];
     state_.regs[14] = (GET_PC() + 2) | 1;
     state_.thumb_mode = addr & 1;
     SET_PC(addr & ~1u);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_ThumbLdrReg: {
+HANDLE_BEGIN(ThumbLdrReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -671,7 +688,7 @@ handle_ThumbLdrReg: {
     DISPATCH();
 }
 
-handle_ThumbStrReg: {
+HANDLE_BEGIN(ThumbStrReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -682,7 +699,7 @@ handle_ThumbStrReg: {
     DISPATCH();
 }
 
-handle_ThumbLdrImm5: {
+HANDLE_BEGIN(ThumbLdrImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
@@ -693,7 +710,7 @@ handle_ThumbLdrImm5: {
     DISPATCH();
 }
 
-handle_ThumbStrImm5: {
+HANDLE_BEGIN(ThumbStrImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
@@ -704,7 +721,7 @@ handle_ThumbStrImm5: {
     DISPATCH();
 }
 
-handle_ThumbLdrbReg: {
+HANDLE_BEGIN(ThumbLdrbReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -715,7 +732,7 @@ handle_ThumbLdrbReg: {
     DISPATCH();
 }
 
-handle_ThumbStrbReg: {
+HANDLE_BEGIN(ThumbStrbReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -726,7 +743,7 @@ handle_ThumbStrbReg: {
     DISPATCH();
 }
 
-handle_ThumbLdrbImm5: {
+HANDLE_BEGIN(ThumbLdrbImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
@@ -737,7 +754,7 @@ handle_ThumbLdrbImm5: {
     DISPATCH();
 }
 
-handle_ThumbStrbImm5: {
+HANDLE_BEGIN(ThumbStrbImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
@@ -748,7 +765,7 @@ handle_ThumbStrbImm5: {
     DISPATCH();
 }
 
-handle_ThumbLdrhReg: {
+HANDLE_BEGIN(ThumbLdrhReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -759,7 +776,7 @@ handle_ThumbLdrhReg: {
     DISPATCH();
 }
 
-handle_ThumbStrhReg: {
+HANDLE_BEGIN(ThumbStrhReg) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -770,7 +787,7 @@ handle_ThumbStrhReg: {
     DISPATCH();
 }
 
-handle_ThumbLdrhImm5: {
+HANDLE_BEGIN(ThumbLdrhImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
@@ -781,7 +798,7 @@ handle_ThumbLdrhImm5: {
     DISPATCH();
 }
 
-handle_ThumbStrhImm5: {
+HANDLE_BEGIN(ThumbStrhImm5) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
@@ -792,7 +809,7 @@ handle_ThumbStrhImm5: {
     DISPATCH();
 }
 
-handle_ThumbLdrsb: {
+HANDLE_BEGIN(ThumbLdrsb) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -803,7 +820,7 @@ handle_ThumbLdrsb: {
     DISPATCH();
 }
 
-handle_ThumbLdrsh: {
+HANDLE_BEGIN(ThumbLdrsh) {
     const u8 rd = inst->rd;
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
@@ -814,7 +831,7 @@ handle_ThumbLdrsh: {
     DISPATCH();
 }
 
-handle_ThumbLdrSp: {
+HANDLE_BEGIN(ThumbLdrSp) {
     const u8 rd = inst->rd;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
     u32 addr = state_.regs[13] + imm;
@@ -824,7 +841,7 @@ handle_ThumbLdrSp: {
     DISPATCH();
 }
 
-handle_ThumbStrSp: {
+HANDLE_BEGIN(ThumbStrSp) {
     const u8 rd = inst->rd;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
     u32 addr = state_.regs[13] + imm;
@@ -834,7 +851,7 @@ handle_ThumbStrSp: {
     DISPATCH();
 }
 
-handle_ThumbLdrPc: {
+HANDLE_BEGIN(ThumbLdrPc) {
     const u8 rd = inst->rd;
     // dp.imm holds the absolute literal-pool address (precomputed at decode)
     state_.regs[rd] = MemRead32(inst->dp.imm);
@@ -843,7 +860,7 @@ handle_ThumbLdrPc: {
     DISPATCH();
 }
 
-handle_ThumbAddPcImm: {
+HANDLE_BEGIN(ThumbAddPcImm) {
     const u8 rd = inst->rd;
     // dp.imm holds the final ADR value (precomputed at decode)
     state_.regs[rd] = inst->dp.imm;
@@ -852,7 +869,7 @@ handle_ThumbAddPcImm: {
     DISPATCH();
 }
 
-handle_ThumbAddSpImm: {
+HANDLE_BEGIN(ThumbAddSpImm) {
     const u8 rd = inst->rd;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
     state_.regs[rd] = state_.regs[13] + imm;
@@ -861,7 +878,7 @@ handle_ThumbAddSpImm: {
     DISPATCH();
 }
 
-handle_ThumbAddSpImm7: {
+HANDLE_BEGIN(ThumbAddSpImm7) {
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm7*4)
     state_.regs[13] = state_.regs[13] + imm;
     executed += inst->ticks;
@@ -869,7 +886,7 @@ handle_ThumbAddSpImm7: {
     DISPATCH();
 }
 
-handle_ThumbSubSpImm7: {
+HANDLE_BEGIN(ThumbSubSpImm7) {
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm7*4)
     state_.regs[13] = state_.regs[13] - imm;
     executed += inst->ticks;
@@ -877,7 +894,7 @@ handle_ThumbSubSpImm7: {
     DISPATCH();
 }
 
-handle_ThumbPush: {
+HANDLE_BEGIN(ThumbPush) {
     u16 reglist = inst->lsm.reg_list;  // LR bit already included by decoder
     // count/base_off/wb_delta (== -count*4) precomputed at decode
     u32 addr = state_.regs[13] + inst->lsm.base_off;
@@ -909,7 +926,7 @@ handle_ThumbPush: {
     DISPATCH();
 }
 
-handle_ThumbPop: {
+HANDLE_BEGIN(ThumbPop) {
     u16 reglist = inst->lsm.reg_list;  // PC bit already included by decoder
     // count/wb_delta (== +count*4) precomputed at decode; base_off is 0
     u32 base = state_.regs[13];
@@ -943,14 +960,14 @@ handle_ThumbPop: {
         state_.thumb_mode = new_pc & 1;
         SET_PC(new_pc & ~1u);
         executed += inst->ticks;
-        goto chain;
+        GOTO_CHAIN();
     }
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
 }
 
-handle_ThumbLdmia: {
+HANDLE_BEGIN(ThumbLdmia) {
     const u8 rn = inst->lsm.rn;
     const u8 reglist = inst->lsm.reg_list;
     // count/wb_delta (== +count*4) precomputed at decode; base_off is 0
@@ -988,7 +1005,7 @@ handle_ThumbLdmia: {
     DISPATCH();
 }
 
-handle_ThumbStmia: {
+HANDLE_BEGIN(ThumbStmia) {
     const u8 rn = inst->lsm.rn;
     const u8 reglist = inst->lsm.reg_list;
     // count/wb_delta (== +count*4) precomputed at decode; base_off is 0
@@ -1022,7 +1039,8 @@ handle_ThumbStmia: {
     DISPATCH();
 }
 
-handle_ThumbBCond: {
+HANDLE_BEGIN(ThumbBCond) {
+    FLAGS_READY();
     if (!CheckCondition(inst->cond)) {
         executed += inst->ticks;
         SET_PC(GET_PC() + 2);
@@ -1030,16 +1048,16 @@ handle_ThumbBCond: {
     }
     SET_PC(inst->branch.target); // Absolute target precomputed at decode
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_ThumbB: {
+HANDLE_BEGIN(ThumbB) {
     SET_PC(inst->branch.target); // Absolute target precomputed at decode
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_ThumbSwi: {
+HANDLE_BEGIN(ThumbSwi) {
     // Same tick-flush and context-reload dance as handle_Swi (arm_misc.inc)
     SET_PC(GET_PC() + inst->inst_size);
     SYNC_PC();
@@ -1052,10 +1070,10 @@ handle_ThumbSwi: {
         svc_context_->CallSVC(svc_num);
     }
     local_pc = state_.regs[15];
-    goto done;
+    GOTO_DONE();
 }
 
-handle_ThumbSxth: {
+HANDLE_BEGIN(ThumbSxth) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     state_.regs[rd] = static_cast<u32>(static_cast<s16>(state_.regs[rm] & 0xFFFF));
@@ -1064,7 +1082,7 @@ handle_ThumbSxth: {
     DISPATCH();
 }
 
-handle_ThumbSxtb: {
+HANDLE_BEGIN(ThumbSxtb) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     state_.regs[rd] = static_cast<u32>(static_cast<s8>(state_.regs[rm] & 0xFF));
@@ -1073,7 +1091,7 @@ handle_ThumbSxtb: {
     DISPATCH();
 }
 
-handle_ThumbUxth: {
+HANDLE_BEGIN(ThumbUxth) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     state_.regs[rd] = state_.regs[rm] & 0xFFFF;
@@ -1082,7 +1100,7 @@ handle_ThumbUxth: {
     DISPATCH();
 }
 
-handle_ThumbUxtb: {
+HANDLE_BEGIN(ThumbUxtb) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     state_.regs[rd] = state_.regs[rm] & 0xFF;
@@ -1091,7 +1109,7 @@ handle_ThumbUxtb: {
     DISPATCH();
 }
 
-handle_ThumbRev: {
+HANDLE_BEGIN(ThumbRev) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 val = state_.regs[rm];
@@ -1102,7 +1120,7 @@ handle_ThumbRev: {
     DISPATCH();
 }
 
-handle_ThumbRev16: {
+HANDLE_BEGIN(ThumbRev16) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 val = state_.regs[rm];
@@ -1112,7 +1130,7 @@ handle_ThumbRev16: {
     DISPATCH();
 }
 
-handle_ThumbRevsh: {
+HANDLE_BEGIN(ThumbRevsh) {
     const u8 rd = inst->rd;
     const u8 rm = inst->dp.rm;
     u32 val = state_.regs[rm];

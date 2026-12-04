@@ -4,17 +4,17 @@
 
 // Thumb32 handlers: BL, BLX (32-bit Thumb instructions)
 
-handle_ThumbBl: {
+HANDLE_BEGIN(ThumbBl) {
     state_.regs[14] = inst->branch.lr;   // Precomputed at decode: (PC+4)|1
     SET_PC(inst->branch.target);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_ThumbBlxImm: {
+HANDLE_BEGIN(ThumbBlxImm) {
     state_.regs[14] = inst->branch.lr;   // Precomputed at decode: (PC+4)|1
     state_.thumb_mode = false;  // Switch to ARM mode
     SET_PC(inst->branch.target);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }

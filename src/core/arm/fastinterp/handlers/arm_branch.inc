@@ -4,31 +4,31 @@
 
 // ARM Branch handlers: B, Bl, Bx, Blx, BlxImm
 
-handle_B: {
+HANDLE_BEGIN(B) {
     CHECK_COND();
     SET_PC(inst->branch.target); // Absolute target precomputed at decode
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_Bl: {
+HANDLE_BEGIN(Bl) {
     CHECK_COND();
     state_.regs[14] = inst->branch.lr; // Precomputed at decode
     SET_PC(inst->branch.target);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_Bx: {
+HANDLE_BEGIN(Bx) {
     CHECK_COND();
     u32 target = state_.regs[inst->branch.rm];
     state_.thumb_mode = (target & 1) != 0;
     SET_PC(target & ~1u);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_Blx: {
+HANDLE_BEGIN(Blx) {
     CHECK_COND();
     // BLX register (immediate form is BlxImm); this is the ARM encoding, so
     // the block is ARM mode (Thumb BLX is ThumbBlxReg)
@@ -37,15 +37,15 @@ handle_Blx: {
     state_.thumb_mode = (target & 1) != 0;
     SET_PC(target & ~1u);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }
 
-handle_BlxImm: {
+HANDLE_BEGIN(BlxImm) {
     CHECK_COND();
     // ARM BLX immediate: target, LR, and destination mode precomputed at decode
     state_.regs[14] = inst->branch.lr;
     state_.thumb_mode = inst->branch.rm != 0;
     SET_PC(inst->branch.target);
     executed += inst->ticks;
-    goto chain;
+    GOTO_CHAIN();
 }

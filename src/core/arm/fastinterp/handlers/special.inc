@@ -4,19 +4,19 @@
 
 // Special handlers: Invalid, Nop, EndBlock, PcSetup
 
-handle_Invalid:
+HANDLE_BEGIN(Invalid)
     // Invalid instruction - stop execution
-    goto done;
+    GOTO_DONE();
 
-handle_Nop:
+HANDLE_BEGIN(Nop)
     ADVANCE_AND_DISPATCH();
 
-handle_EndBlock:
+HANDLE_BEGIN(EndBlock)
     // Synthetic block terminator (zero ticks): chain straight to the next block
     // instead of returning to Run().
-    goto chain;
+    GOTO_CHAIN();
 
-handle_PcSetup:
+HANDLE_BEGIN(PcSetup)
     // Materialize the precomputed PC into regs[15] for the next instruction, which
     // reads R15 as a source and couldn't be folded at decode. Zero ticks; no PC advance.
     state_.regs[15] = inst->imm32;

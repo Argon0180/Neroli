@@ -64,6 +64,8 @@ protected:
     std::shared_ptr<Memory::PageTable> GetPageTable() const override;
 
 private:
+    friend struct AsmTestAccess; // tests/interp_integration_test.cpp
+
     /// Execute a single basic block, returns number of instructions executed
     u64 ExecuteBlock(BasicBlock* block);
 
@@ -134,6 +136,13 @@ private:
     std::unique_ptr<Kernel::SVCContext> svc_context_;
 
     bool halted_{false};
+
+    // The tail-call interpreter (FASTINTERP_MUSTTAIL) keeps the block it is in and the number of
+    // blocks chained so far here, since its handlers pass only the interpreter, the instruction,
+    // the PC and the ticks to each other
+    struct Mt;
+    BasicBlock* mt_block_ = nullptr;
+    u32 mt_chain_count_ = 0;
 
     FusionStats fusion_stats_;
 

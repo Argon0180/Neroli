@@ -7,7 +7,8 @@
 
 // Note: ALU_DISPATCH() macro defined in arm_alu.inc handles Rd=15 branch
 
-handle_AndS: {
+HANDLE_BEGIN(AndS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -28,7 +29,8 @@ handle_AndS: {
     ALU_DISPATCH();
 }
 
-handle_EorS: {
+HANDLE_BEGIN(EorS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -49,7 +51,7 @@ handle_EorS: {
     ALU_DISPATCH();
 }
 
-handle_SubS: {
+HANDLE_BEGIN(SubS) {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -69,7 +71,7 @@ handle_SubS: {
     ALU_DISPATCH();
 }
 
-handle_RsbS: {
+HANDLE_BEGIN(RsbS) {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -89,7 +91,7 @@ handle_RsbS: {
     ALU_DISPATCH();
 }
 
-handle_AddS: {
+HANDLE_BEGIN(AddS) {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -109,7 +111,8 @@ handle_AddS: {
     ALU_DISPATCH();
 }
 
-handle_AdcS: {
+HANDLE_BEGIN(AdcS) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -131,7 +134,8 @@ handle_AdcS: {
     ALU_DISPATCH();
 }
 
-handle_SbcS: {
+HANDLE_BEGIN(SbcS) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -153,7 +157,8 @@ handle_SbcS: {
     ALU_DISPATCH();
 }
 
-handle_RscS: {
+HANDLE_BEGIN(RscS) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -175,7 +180,8 @@ handle_RscS: {
     ALU_DISPATCH();
 }
 
-handle_OrrS: {
+HANDLE_BEGIN(OrrS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -196,7 +202,8 @@ handle_OrrS: {
     ALU_DISPATCH();
 }
 
-handle_MovS: {
+HANDLE_BEGIN(MovS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -215,7 +222,8 @@ handle_MovS: {
     ALU_DISPATCH();
 }
 
-handle_BicS: {
+HANDLE_BEGIN(BicS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -236,7 +244,8 @@ handle_BicS: {
     ALU_DISPATCH();
 }
 
-handle_MvnS: {
+HANDLE_BEGIN(MvnS) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;

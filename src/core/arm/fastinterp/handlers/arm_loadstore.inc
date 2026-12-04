@@ -7,7 +7,7 @@
 //     LdrBImm, StrBImm, LdrHImm, StrHImm), PC-relative literal (LdrLit),
 //     doubleword (Ldrd, Strd), and block transfer (Ldm, Stm)
 
-handle_Ldr: {
+HANDLE_BEGIN(Ldr) {
     CHECK_COND();
     // rn==15 is only reachable behind a PcSetup prefix (regs[15] = pipeline
     // PC): word literals fold to LdrLit at decode, and the Thumb byte/half
@@ -45,14 +45,14 @@ handle_Ldr: {
         u32 new_pc = state_.regs[15];
         state_.thumb_mode = new_pc & 1;
         SET_PC(new_pc & ~1u);
-        goto chain;
+        GOTO_CHAIN();
     }
 
     SET_PC(GET_PC() + inst->inst_size);
     DISPATCH();
 }
 
-handle_LdrB: {
+HANDLE_BEGIN(LdrB) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -83,7 +83,7 @@ handle_LdrB: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_LdrH: {
+HANDLE_BEGIN(LdrH) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -113,7 +113,7 @@ handle_LdrH: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_LdrSB: {
+HANDLE_BEGIN(LdrSB) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -143,7 +143,7 @@ handle_LdrSB: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_LdrSH: {
+HANDLE_BEGIN(LdrSH) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -173,7 +173,7 @@ handle_LdrSH: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Str: {
+HANDLE_BEGIN(Str) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -204,7 +204,7 @@ handle_Str: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_StrB: {
+HANDLE_BEGIN(StrB) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -235,7 +235,7 @@ handle_StrB: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_StrH: {
+HANDLE_BEGIN(StrH) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -268,31 +268,31 @@ handle_StrH: {
 // Specialized immediate-offset load/store (decode guarantees: offset mode,
 // immediate offset, rd != 15, rn != 15)
 
-handle_LdrImm: {
+HANDLE_BEGIN(LdrImm) {
     CHECK_COND();
     MEM_READ32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_StrImm: {
+HANDLE_BEGIN(StrImm) {
     CHECK_COND();
     MEM_WRITE32(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_LdrBImm: {
+HANDLE_BEGIN(LdrBImm) {
     CHECK_COND();
     MEM_READ8(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_StrBImm: {
+HANDLE_BEGIN(StrBImm) {
     CHECK_COND();
     MEM_WRITE8(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_LdrHImm: {
+HANDLE_BEGIN(LdrHImm) {
     CHECK_COND();
     u16 val;
     MEM_READ16(state_.regs[inst->ls.rn] + inst->ls.offset, val);
@@ -300,7 +300,7 @@ handle_LdrHImm: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_StrHImm: {
+HANDLE_BEGIN(StrHImm) {
     CHECK_COND();
     MEM_WRITE16(state_.regs[inst->ls.rn] + inst->ls.offset, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
@@ -309,7 +309,7 @@ handle_StrHImm: {
 // LDR literal: ls.offset holds the absolute literal-pool address,
 // precomputed at decode from the pipeline-adjusted PC. rd==15 is a branch
 // (ARM jump tables use LDR PC, [PC, #imm]).
-handle_LdrLit: {
+HANDLE_BEGIN(LdrLit) {
     CHECK_COND();
     u32 value;
     MEM_READ32(static_cast<u32>(inst->ls.offset), value);
@@ -318,7 +318,7 @@ handle_LdrLit: {
     if (inst->rd == 15) {
         state_.thumb_mode = value & 1;
         SET_PC(value & ~1u);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->inst_size);
     DISPATCH();
@@ -328,7 +328,7 @@ handle_LdrLit: {
 // Doubleword Load/Store
 // ----------------------------------------------------------------------------
 
-handle_Ldrd: {
+HANDLE_BEGIN(Ldrd) {
     CHECK_COND();
     // rn==15 (LDRD literal) arrives behind a PcSetup prefix with the
     // alignment baked into the decoded offset
@@ -362,13 +362,13 @@ handle_Ldrd: {
         u32 new_pc = state_.regs[15];
         state_.thumb_mode = new_pc & 1;
         SET_PC(new_pc & ~1u);
-        goto chain;
+        GOTO_CHAIN();
     }
     SET_PC(GET_PC() + inst->inst_size);
     DISPATCH();
 }
 
-handle_Strd: {
+HANDLE_BEGIN(Strd) {
     CHECK_COND();
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
@@ -401,7 +401,7 @@ handle_Strd: {
 // Load/Store Multiple
 // ----------------------------------------------------------------------------
 
-handle_Ldm: {
+HANDLE_BEGIN(Ldm) {
     CHECK_COND();
     u32 addr = state_.regs[inst->lsm.rn];
     u16 reg_list = inst->lsm.reg_list;
@@ -448,14 +448,14 @@ handle_Ldm: {
         u32 new_pc = state_.regs[15];
         state_.thumb_mode = new_pc & 1;
         SET_PC(new_pc & ~1u);
-        goto chain;
+        GOTO_CHAIN();
     }
 
     SET_PC(GET_PC() + inst->inst_size);
     DISPATCH();
 }
 
-handle_Stm: {
+HANDLE_BEGIN(Stm) {
     CHECK_COND();
     u32 addr = state_.regs[inst->lsm.rn];
     u16 reg_list = inst->lsm.reg_list;

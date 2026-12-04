@@ -6,14 +6,15 @@
 //     Smull, SmullS, Smlal, SmlalS, and the halfword forms Smulxy, Smlaxy,
 //     Smulwy, Smlawy, Smlalxy
 
-handle_Mul: {
+HANDLE_BEGIN(Mul) {
     CHECK_COND();
     u32 result = state_.regs[inst->mul.rm] * state_.regs[inst->mul.rs];
     state_.regs[inst->rd] = result;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_MulS: {
+HANDLE_BEGIN(MulS) {
+    FLAGS_READY();
     CHECK_COND();
     u32 result = state_.regs[inst->mul.rm] * state_.regs[inst->mul.rs];
     state_.regs[inst->rd] = result;
@@ -23,14 +24,15 @@ handle_MulS: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Mla: {
+HANDLE_BEGIN(Mla) {
     CHECK_COND();
     u32 result = state_.regs[inst->mul.rm] * state_.regs[inst->mul.rs] + state_.regs[inst->mul.rn];
     state_.regs[inst->rd] = result;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_MlaS: {
+HANDLE_BEGIN(MlaS) {
+    FLAGS_READY();
     CHECK_COND();
     u32 result = state_.regs[inst->mul.rm] * state_.regs[inst->mul.rs] + state_.regs[inst->mul.rn];
     state_.regs[inst->rd] = result;
@@ -40,7 +42,7 @@ handle_MlaS: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Umull: {
+HANDLE_BEGIN(Umull) {
     CHECK_COND();
     u64 result = static_cast<u64>(state_.regs[inst->mul.rm]) * state_.regs[inst->mul.rs];
     state_.regs[inst->rd] = static_cast<u32>(result);
@@ -48,7 +50,8 @@ handle_Umull: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_UmullS: {
+HANDLE_BEGIN(UmullS) {
+    FLAGS_READY();
     CHECK_COND();
     u64 result = static_cast<u64>(state_.regs[inst->mul.rm]) * state_.regs[inst->mul.rs];
     state_.regs[inst->rd] = static_cast<u32>(result);
@@ -62,7 +65,7 @@ handle_UmullS: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Umlal: {
+HANDLE_BEGIN(Umlal) {
     CHECK_COND();
     u64 accum = (static_cast<u64>(state_.regs[inst->mul.rdhi]) << 32) | state_.regs[inst->rd];
     u64 result = static_cast<u64>(state_.regs[inst->mul.rm]) * state_.regs[inst->mul.rs] + accum;
@@ -71,7 +74,8 @@ handle_Umlal: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_UmlalS: {
+HANDLE_BEGIN(UmlalS) {
+    FLAGS_READY();
     CHECK_COND();
     u64 accum = (static_cast<u64>(state_.regs[inst->mul.rdhi]) << 32) | state_.regs[inst->rd];
     u64 result = static_cast<u64>(state_.regs[inst->mul.rm]) * state_.regs[inst->mul.rs] + accum;
@@ -85,7 +89,7 @@ handle_UmlalS: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smull: {
+HANDLE_BEGIN(Smull) {
     CHECK_COND();
     s64 result = static_cast<s64>(static_cast<s32>(state_.regs[inst->mul.rm])) *
                  static_cast<s32>(state_.regs[inst->mul.rs]);
@@ -94,7 +98,8 @@ handle_Smull: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_SmullS: {
+HANDLE_BEGIN(SmullS) {
+    FLAGS_READY();
     CHECK_COND();
     s64 result = static_cast<s64>(static_cast<s32>(state_.regs[inst->mul.rm])) *
                  static_cast<s32>(state_.regs[inst->mul.rs]);
@@ -108,7 +113,7 @@ handle_SmullS: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smlal: {
+HANDLE_BEGIN(Smlal) {
     CHECK_COND();
     s64 accum = (static_cast<s64>(state_.regs[inst->mul.rdhi]) << 32) |
                 static_cast<u64>(state_.regs[inst->rd]);
@@ -119,7 +124,8 @@ handle_Smlal: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_SmlalS: {
+HANDLE_BEGIN(SmlalS) {
+    FLAGS_READY();
     CHECK_COND();
     s64 accum = (static_cast<s64>(state_.regs[inst->mul.rdhi]) << 32) |
                 static_cast<u64>(state_.regs[inst->rd]);
@@ -140,7 +146,7 @@ handle_SmlalS: {
 // SMLA<x><y> and SMLAW<y> set Q (CPSR[27]) on signed overflow of the addition;
 // SMLAL<x><y> accumulates into 64 bits and does not affect Q.
 
-handle_Smulxy: {
+HANDLE_BEGIN(Smulxy) {
     CHECK_COND();
     const u32 rm_val = state_.regs[inst->mul.rm];
     const u32 rs_val = state_.regs[inst->mul.rs];
@@ -150,7 +156,7 @@ handle_Smulxy: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smlaxy: {
+HANDLE_BEGIN(Smlaxy) {
     CHECK_COND();
     const u32 rm_val = state_.regs[inst->mul.rm];
     const u32 rs_val = state_.regs[inst->mul.rs];
@@ -166,7 +172,7 @@ handle_Smlaxy: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smulwy: {
+HANDLE_BEGIN(Smulwy) {
     CHECK_COND();
     const u32 rs_val = state_.regs[inst->mul.rs];
     const s32 op2 = static_cast<s16>((inst->mul.flags & 2) ? (rs_val >> 16) : rs_val);
@@ -175,7 +181,7 @@ handle_Smulwy: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smlawy: {
+HANDLE_BEGIN(Smlawy) {
     CHECK_COND();
     const u32 rs_val = state_.regs[inst->mul.rs];
     const s32 op2 = static_cast<s16>((inst->mul.flags & 2) ? (rs_val >> 16) : rs_val);
@@ -190,7 +196,7 @@ handle_Smlawy: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Smlalxy: {
+HANDLE_BEGIN(Smlalxy) {
     CHECK_COND();
     const u32 rm_val = state_.regs[inst->mul.rm];
     const u32 rs_val = state_.regs[inst->mul.rs];
