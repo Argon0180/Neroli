@@ -406,6 +406,9 @@ struct GraphicsSettingsView: View {
         Section {
             LabeledContent("Renderer", value: "Metal")
             Toggle("Hardware Shaders", isOn: $settings.hardwareShaders)
+            NavigationLink { RenderingOptimizationsView() } label: {
+                Label("Rendering Optimizations", systemImage: "speedometer")
+            }
             Toggle("Accurate Multiplication", isOn: $settings.accurateMultiplication)
                 .disabled(settings.vertexFastMath)
                 .disabled(!settings.hardwareShaders)
@@ -415,6 +418,7 @@ struct GraphicsSettingsView: View {
             InfoHeader("Renderer") {
                 HelpList([
                     HelpItem("Renderer", "Neroli renders natively with Metal."),
+                    HelpItem("Rendering Optimizations", "Settings that trade a little accuracy, or take shortcuts in how the 3DS's graphics are drawn, for less GPU and CPU work: faster shader math, depth tricks, fewer render passes. The defaults suit most games; each can also be set per game."),
                     HelpItem("Hardware Shaders", "Runs the game's vertex shaders on the GPU. Draws that can't be translated, and games that use geometry shaders, still run on the CPU."),
                     HelpItem("Accurate Multiplication", "Matches the 3DS's multiplication exactly, which fixes graphical glitches in some games at a small GPU cost."),
                     HelpItem("Shader JIT", "Speeds up the shaders that still run on the CPU. Needs JIT."),
@@ -663,21 +667,6 @@ struct GraphicsSettingsView: View {
         .listRowBackground(LGRowBackground())
     }
 
-    @ViewBuilder private var optimizationsSection: some View {
-        Section {
-            NavigationLink { RenderingOptimizationsView() } label: {
-                Label("Rendering Optimizations", systemImage: "speedometer")
-            }
-        } header: {
-            InfoHeader("Optimizations") {
-                HelpList([
-                    HelpItem(note: "Settings that trade a little accuracy, or take shortcuts in how the 3DS's graphics are drawn, for less GPU and CPU work: faster shader math, depth tricks, fewer render passes. The defaults suit most games; each can also be set per game."),
-                ])
-            }
-        }
-        .listRowBackground(LGRowBackground())
-    }
-
     var body: some View {
         Form {
             rendererSection
@@ -686,7 +675,6 @@ struct GraphicsSettingsView: View {
             postProcessingSection
             framePacingSection
             frameGenerationSection
-            optimizationsSection
             Section {
                 Picker("3D Mode", selection: $settings.stereoMode) {
                     ForEach(StereoModeOption.allCases) { Text($0.title).tag($0) }

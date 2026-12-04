@@ -39,11 +39,17 @@ struct GameSettingsView: View {
         Form {
             Section {
                 OverrideToggle("Hardware Shaders", value: $overrides.hardwareShaders)
+                NavigationLink {
+                    GameRenderingOptimizationsView(overrides: $overrides,
+                                                   usesHardwareShaders: usesHardwareShaders)
+                } label: {
+                    Label("Rendering Optimizations", systemImage: "speedometer")
+                }
             } header: {
                 InfoHeader("Renderer") {
                     HelpList([
                         HelpItem(note: "Rows set to Default follow the global settings. Opened from the game menu, changes apply to the running game right away where that is possible (layout, speed, graphics options). Settings that change how the game is set up (game hacks, shader options, the region, plugins and the like) apply the next time the game starts."),
-                        HelpItem(note: "The rendering shortcuts are under Optimizations › Rendering Optimizations, grouped as in Settings › Graphics."),
+                        HelpItem(note: "The rendering shortcuts are under Renderer › Rendering Optimizations, grouped as in Settings › Graphics."),
                     ])
                 }
             }
@@ -154,18 +160,6 @@ struct GameSettingsView: View {
                                value: $overrides.frameGenerationFlow)
             } header: {
                 Text("Frame Generation")
-            }
-            .listRowBackground(LGRowBackground())
-
-            Section {
-                NavigationLink {
-                    GameRenderingOptimizationsView(overrides: $overrides,
-                                                   usesHardwareShaders: usesHardwareShaders)
-                } label: {
-                    Label("Rendering Optimizations", systemImage: "speedometer")
-                }
-            } header: {
-                Text("Optimizations")
             }
             .listRowBackground(LGRowBackground())
 
