@@ -752,8 +752,11 @@ const char* ThermalStateName() {
     Core::System::GetInstance().frame_limiter.SetDeadlineSnap(
         configuration.displaySync ? &Metal::SnapDeadlineToDisplay : nullptr);
     quality.frame_generation_metalfx = configuration.frameGenerationMetalFX;
-    quality.frame_generation_flow = configuration.frameGenerationFlow;
-    quality.frame_generation_depth = configuration.frameGenerationDepth;
+    // The MetalFX options count only while frame generation uses MetalFX (their rows are greyed
+    // out otherwise): the depth, for one, made the motion buffer twice as wide for nothing.
+    const bool metalfx_frames = configuration.frameGeneration > 0 && configuration.frameGenerationMetalFX;
+    quality.frame_generation_flow = configuration.frameGenerationFlow && metalfx_frames;
+    quality.frame_generation_depth = configuration.frameGenerationDepth && metalfx_frames;
     quality.game_motion = configuration.gameMotion;
     quality.motion_view = configuration.gameMotion && configuration.showGameMotion;
     quality.shader_wait_us = static_cast<u32>(std::clamp<NSInteger>(configuration.shaderWaitMs, 0, 16)) * 1000;
