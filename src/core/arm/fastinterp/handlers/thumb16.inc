@@ -682,7 +682,8 @@ HANDLE_BEGIN(ThumbLdrReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    state_.regs[rd] = MemRead32(addr);
+    MT_PAGE_CHECK(ThumbLdrReg, addr);
+    state_.regs[rd] = MemRead32P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -693,7 +694,8 @@ HANDLE_BEGIN(ThumbStrReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    MemWrite32(addr, state_.regs[rd]);
+    MT_PAGE_CHECK(ThumbStrReg, addr);
+    MemWrite32P(addr, state_.regs[rd]);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -704,7 +706,8 @@ HANDLE_BEGIN(ThumbLdrImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
     u32 addr = state_.regs[rn] + imm;
-    state_.regs[rd] = MemRead32(addr);
+    MT_PAGE_CHECK(ThumbLdrImm5, addr);
+    state_.regs[rd] = MemRead32P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -715,7 +718,8 @@ HANDLE_BEGIN(ThumbStrImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*4)
     u32 addr = state_.regs[rn] + imm;
-    MemWrite32(addr, state_.regs[rd]);
+    MT_PAGE_CHECK(ThumbStrImm5, addr);
+    MemWrite32P(addr, state_.regs[rd]);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -726,7 +730,8 @@ HANDLE_BEGIN(ThumbLdrbReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    state_.regs[rd] = MemRead8(addr);
+    MT_PAGE_CHECK(ThumbLdrbReg, addr);
+    state_.regs[rd] = MemRead8P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -737,7 +742,8 @@ HANDLE_BEGIN(ThumbStrbReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    MemWrite8(addr, static_cast<u8>(state_.regs[rd]));
+    MT_PAGE_CHECK(ThumbStrbReg, addr);
+    MemWrite8P(addr, static_cast<u8>(state_.regs[rd]));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -748,7 +754,8 @@ HANDLE_BEGIN(ThumbLdrbImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
     u32 addr = state_.regs[rn] + imm;
-    state_.regs[rd] = MemRead8(addr);
+    MT_PAGE_CHECK(ThumbLdrbImm5, addr);
+    state_.regs[rd] = MemRead8P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -759,7 +766,8 @@ HANDLE_BEGIN(ThumbStrbImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-decoded (byte offset, no scaling)
     u32 addr = state_.regs[rn] + imm;
-    MemWrite8(addr, static_cast<u8>(state_.regs[rd]));
+    MT_PAGE_CHECK(ThumbStrbImm5, addr);
+    MemWrite8P(addr, static_cast<u8>(state_.regs[rd]));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -770,7 +778,8 @@ HANDLE_BEGIN(ThumbLdrhReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    state_.regs[rd] = MemRead16(addr);
+    MT_PAGE_CHECK(ThumbLdrhReg, addr);
+    state_.regs[rd] = MemRead16P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -781,7 +790,8 @@ HANDLE_BEGIN(ThumbStrhReg) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    MemWrite16(addr, static_cast<u16>(state_.regs[rd]));
+    MT_PAGE_CHECK(ThumbStrhReg, addr);
+    MemWrite16P(addr, static_cast<u16>(state_.regs[rd]));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -792,7 +802,8 @@ HANDLE_BEGIN(ThumbLdrhImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
     u32 addr = state_.regs[rn] + imm;
-    state_.regs[rd] = MemRead16(addr);
+    MT_PAGE_CHECK(ThumbLdrhImm5, addr);
+    state_.regs[rd] = MemRead16P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -803,7 +814,8 @@ HANDLE_BEGIN(ThumbStrhImm5) {
     const u8 rn = inst->dp.rn;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm5*2)
     u32 addr = state_.regs[rn] + imm;
-    MemWrite16(addr, static_cast<u16>(state_.regs[rd]));
+    MT_PAGE_CHECK(ThumbStrhImm5, addr);
+    MemWrite16P(addr, static_cast<u16>(state_.regs[rd]));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -814,7 +826,8 @@ HANDLE_BEGIN(ThumbLdrsb) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    state_.regs[rd] = static_cast<u32>(static_cast<s8>(MemRead8(addr)));
+    MT_PAGE_CHECK(ThumbLdrsb, addr);
+    state_.regs[rd] = static_cast<u32>(static_cast<s8>(MemRead8P(addr)));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -825,7 +838,8 @@ HANDLE_BEGIN(ThumbLdrsh) {
     const u8 rn = inst->dp.rn;
     const u8 rm = inst->dp.rm;
     u32 addr = state_.regs[rn] + state_.regs[rm];
-    state_.regs[rd] = static_cast<u32>(static_cast<s16>(MemRead16(addr)));
+    MT_PAGE_CHECK(ThumbLdrsh, addr);
+    state_.regs[rd] = static_cast<u32>(static_cast<s16>(MemRead16P(addr)));
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -835,7 +849,8 @@ HANDLE_BEGIN(ThumbLdrSp) {
     const u8 rd = inst->rd;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
     u32 addr = state_.regs[13] + imm;
-    state_.regs[rd] = MemRead32(addr);
+    MT_PAGE_CHECK(ThumbLdrSp, addr);
+    state_.regs[rd] = MemRead32P(addr);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -845,7 +860,8 @@ HANDLE_BEGIN(ThumbStrSp) {
     const u8 rd = inst->rd;
     const u32 imm = inst->dp.imm;  // Pre-scaled by decoder (imm8*4)
     u32 addr = state_.regs[13] + imm;
-    MemWrite32(addr, state_.regs[rd]);
+    MT_PAGE_CHECK(ThumbStrSp, addr);
+    MemWrite32P(addr, state_.regs[rd]);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();
@@ -854,7 +870,8 @@ HANDLE_BEGIN(ThumbStrSp) {
 HANDLE_BEGIN(ThumbLdrPc) {
     const u8 rd = inst->rd;
     // dp.imm holds the absolute literal-pool address (precomputed at decode)
-    state_.regs[rd] = MemRead32(inst->dp.imm);
+    MT_PAGE_CHECK(ThumbLdrPc, inst->dp.imm);
+    state_.regs[rd] = MemRead32P(inst->dp.imm);
     executed += inst->ticks;
     SET_PC(GET_PC() + 2);
     DISPATCH();

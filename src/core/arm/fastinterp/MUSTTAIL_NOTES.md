@@ -14,9 +14,15 @@ OFF gives the original computed-goto loop. The startup log says which one is run
 * `FLAGS_READY()` (start of a handler that reads the old flags) and `CHECK_COND()` evaluate lazy
   flags out of line and start the handler again, so the common handler needs no stack frame.
   Out-of-line calls on a handler's main path force a frame (a dozen loads and stores per
-  instruction), so keep slow paths out of line and cold. Handlers that still start with a frame:
-  the loads and stores whose slow page path rejoins the main path (Thumb loads, register-offset
-  Ldr/Str, VLDR/VSTR D, LDRD/STRD). Check with `objdump` after changes (`stp x29, x30` as the first
-  instruction).
+  instruction), so keep slow paths out of line and cold, or tail-call them.
+* Handlers that access memory at one address (`ThumbLdr*`/`ThumbStr*`, `Ldr`/`LdrB`/`Str`/`StrB`)
+  use `MT_PAGE_CHECK(name, addr)` before any side effect: when the page has no direct pointer the
+  handler starts again as its `<true>` instantiation (every handler is `template <bool kSlow>`, but
+  only these ever use the `true` form, so nothing else is instantiated twice). The `<false>` form
+  uses the page without a check (`MemRead32P` ...) and has no call, hence no frame. The register
+  shift of `Ldr`/`Str` is inline there too; RRX (the one shift that needs the carry) starts the
+  slow form. Do the check *before* the base register is written back.
+* Handlers still starting with a frame (`stp x29, x30`): Invalid, ThumbSwi, Ldrd, Strd, Strexd,
+  VldrD, VstrD (several accesses or cold). Check with `objdump` after changes.
 * Test: `tests/run_integration_test.sh [iterations] [seed]` builds the interpreter both ways with
   clang (cross-compiling under qemu on x86_64) and compares everything the blocks leave behind.

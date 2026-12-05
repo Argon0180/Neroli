@@ -201,7 +201,11 @@ void ARM_FastInterp::Step() {
     [[maybe_unused]] auto& timer = self->timer;                                                    \
     [[maybe_unused]] u8** const local_page_ptrs = state_.page_pointers;
 
-#define HANDLE_BEGIN(name) } static u64 mt_##name(MT_PARAMS) { MT_PROLOGUE
+// Every handler is a template on kSlow, but only a few ever use the true form (the others are
+// never instantiated): the handlers that access memory at one address start again as the kSlow
+// form when that page has no direct pointer. The fast form then has no call to make, so it needs
+// no stack frame; the slow form may call anything.
+#define HANDLE_BEGIN(name) } template <bool kSlow> static u64 mt_##name(MT_PARAMS) { MT_PROLOGUE
 // A handler that reads the old flags starts with the flags evaluated (when they are still lazy it
 // starts again after they were): the evaluation is out of line and the handler needs no frame
 #define FLAGS_READY()                                                                              \
@@ -210,6 +214,22 @@ void ARM_FastInterp::Step() {
             MT_TAIL(Mt::materialize_and_retry(self, inst, local_pc, executed));                    \
         }                                                                                          \
     } while (0)
+#define MT_RETRY_SLOW_IF(name, cond)                                                               \
+    do {                                                                                           \
+        if constexpr (!kSlow) {                                                                    \
+            if (__builtin_expect(!!(cond), 0)) {                                                   \
+                MT_TAIL(mt_##name<true>(self, inst, local_pc, executed));                          \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+#define MT_PAGE_CHECK(name, addr)                                                                  \
+    MT_RETRY_SLOW_IF(name, local_page_ptrs[static_cast<u32>(addr) >> FASTINTERP_PAGE_BITS] == nullptr)
+#define MemRead8P(addr) Mt::Rd8T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemRead16P(addr) Mt::Rd16T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemRead32P(addr) Mt::Rd32T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemWrite8P(addr, value) Mt::Wr8T<kSlow>(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite16P(addr, value) Mt::Wr16T<kSlow>(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite32P(addr, value) Mt::Wr32T<kSlow>(local_page_ptrs, memory_, (addr), (value))
 #define GOTO_CHAIN() MT_TAIL(Mt::chain(self, inst, local_pc, executed))
 #define GOTO_DONE() MT_TAIL(Mt::done(self, inst, local_pc, executed))
 
@@ -327,6 +347,86 @@ struct ARM_FastInterp::Mt {
         return self.ShiftNoCarry(rm_val, inst->dp.shift_type, inst->dp.shift_imm);
     }
 
+    // The forms for a handler that checked the page of its address before (MT_PAGE_CHECK): the fast
+    // form uses the page without looking, the slow form is the ordinary access
+    template <bool kSlow>
+    [[gnu::always_inline]] static u8 Rd8T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd8(pages, m, addr);
+        } else {
+            return pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK];
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static u16 Rd16T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd16(pages, m, addr);
+        } else {
+            u16 value;
+            std::memcpy(&value, &pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], 2);
+            return value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static u32 Rd32T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd32(pages, m, addr);
+        } else {
+            u32 value;
+            std::memcpy(&value, &pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], 4);
+            return value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr8T(u8** pages, Memory::MemorySystem& m, u32 addr, u8 value) {
+        if constexpr (kSlow) {
+            Wr8(pages, m, addr, value);
+        } else {
+            pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK] = value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr16T(u8** pages, Memory::MemorySystem& m, u32 addr, u16 value) {
+        if constexpr (kSlow) {
+            Wr16(pages, m, addr, value);
+        } else {
+            std::memcpy(&pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], &value, 2);
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr32T(u8** pages, Memory::MemorySystem& m, u32 addr, u32 value) {
+        if constexpr (kSlow) {
+            Wr32(pages, m, addr, value);
+        } else {
+            std::memcpy(&pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], &value, 4);
+        }
+    }
+
+    // ShiftNoCarry (the barrel shifter without the carry), inline in the fast form. The one case
+    // that needs the carry (RRX) is excluded there by MT_RETRY_SLOW_IF.
+    template <bool kSlow>
+    [[gnu::always_inline]] static u32 ShiftNC(ARM_FastInterp* self, u32 value, ShiftType type,
+                                              u8 amount) {
+        if constexpr (kSlow) {
+            return self->ShiftNoCarry(value, type, amount);
+        } else {
+            switch (type) {
+            case ShiftType::LSL:
+                return amount == 0 ? value : amount >= 32 ? 0 : value << amount;
+            case ShiftType::LSR:
+                return amount == 0 || amount >= 32 ? 0 : value >> amount;
+            case ShiftType::ASR:
+                return static_cast<u32>(static_cast<s32>(value) >>
+                                        (amount == 0 || amount >= 32 ? 31 : amount));
+            case ShiftType::ROR:
+                amount &= 31;
+                return amount == 0 ? value : (value >> amount) | (value << (32 - amount));
+            default:
+                return value;
+            }
+        }
+    }
+
     // The slow paths (a page without a direct pointer) stay out of line, so the handlers that
     // use them do not need a frame on the fast path
     [[gnu::noinline, gnu::cold]] static u8 SlowRd8(Memory::MemorySystem& m, u32 a) { return m.Read8(a); }
@@ -386,7 +486,7 @@ struct ARM_FastInterp::Mt {
         SlowWr32(m, addr, value);
     }
 
-#define ShiftNoCarry(...) self->ShiftNoCarry(__VA_ARGS__)
+#define ShiftNoCarry(...) Mt::ShiftNC<kSlow>(self, __VA_ARGS__)
 #define ShiftImm(...) self->ShiftImm(__VA_ARGS__)
 #define ShiftReg(...) self->ShiftReg(__VA_ARGS__)
 
@@ -485,7 +585,7 @@ struct ARM_FastInterp::Mt {
 };
 
 #undef HANDLER
-#define HANDLER(name) &ARM_FastInterp::Mt::mt_##name
+#define HANDLER(name) &ARM_FastInterp::Mt::mt_##name<false>
 const ARM_FastInterp::Mt::Fn ARM_FastInterp::Mt::table[static_cast<size_t>(Opcode::OpcodeCount)] = {
 #include "fastinterp_optable.inc"
 };
@@ -502,6 +602,14 @@ const ARM_FastInterp::Mt::Fn ARM_FastInterp::Mt::table[static_cast<size_t>(Opcod
 #undef GOTO_CHAIN
 #undef GOTO_DONE
 #undef FLAGS_READY
+#undef MT_RETRY_SLOW_IF
+#undef MT_PAGE_CHECK
+#undef MemRead8P
+#undef MemRead16P
+#undef MemRead32P
+#undef MemWrite8P
+#undef MemWrite16P
+#undef MemWrite32P
 #undef GET_PC
 #undef SET_PC
 #undef SYNC_PC
@@ -803,6 +911,14 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
     // so these are not sortable
 #define HANDLE_BEGIN(name) handle_##name:
 #define FLAGS_READY() ((void)0)
+#define MT_RETRY_SLOW_IF(name, cond) ((void)0)
+#define MT_PAGE_CHECK(name, addr) ((void)0)
+#define MemRead8P(addr) MemRead8(addr)
+#define MemRead16P(addr) MemRead16(addr)
+#define MemRead32P(addr) MemRead32(addr)
+#define MemWrite8P(addr, value) MemWrite8((addr), (value))
+#define MemWrite16P(addr, value) MemWrite16((addr), (value))
+#define MemWrite32P(addr, value) MemWrite32((addr), (value))
 #define GOTO_CHAIN() goto chain
 #define GOTO_DONE() goto done
 #include "handlers/special.inc"
@@ -817,6 +933,14 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 #include "handlers/thumb32.inc"
 #include "handlers/fused.inc"
 #undef FLAGS_READY
+#undef MT_RETRY_SLOW_IF
+#undef MT_PAGE_CHECK
+#undef MemRead8P
+#undef MemRead16P
+#undef MemRead32P
+#undef MemWrite8P
+#undef MemWrite16P
+#undef MemWrite32P
 #undef HANDLE_BEGIN
 #undef GOTO_CHAIN
 #undef GOTO_DONE

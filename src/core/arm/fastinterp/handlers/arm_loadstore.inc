@@ -15,6 +15,7 @@ HANDLE_BEGIN(Ldr) {
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
     if (inst->ls.rm != 0xFF) {
+        MT_RETRY_SLOW_IF(Ldr, inst->ls.shift_type == ShiftType::ROR && inst->ls.shift_imm == 0); // RRX
         offset = static_cast<s32>(ShiftNoCarry(state_.regs[inst->ls.rm], inst->ls.shift_type,
                                                 inst->ls.shift_imm));
         if (!(inst->ls.flags & 0x01)) {
@@ -22,22 +23,22 @@ HANDLE_BEGIN(Ldr) {
         }
     }
 
-    u32 effective_addr;
+    // The page is checked before the base register is written back, so the slow form of this
+    // handler (a page without a direct pointer) can start the instruction again
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(Ldr, effective_addr);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
 
-    state_.regs[inst->rd] = MemRead32(effective_addr);
+    state_.regs[inst->rd] = MemRead32P(effective_addr);
     executed += inst->ticks;
 
     // If destination is PC, it's a branch
@@ -57,6 +58,7 @@ HANDLE_BEGIN(LdrB) {
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
     if (inst->ls.rm != 0xFF) {
+        MT_RETRY_SLOW_IF(LdrB, inst->ls.shift_type == ShiftType::ROR && inst->ls.shift_imm == 0); // RRX
         offset = static_cast<s32>(ShiftNoCarry(state_.regs[inst->ls.rm], inst->ls.shift_type,
                                                 inst->ls.shift_imm));
         if (!(inst->ls.flags & 0x01)) {
@@ -64,22 +66,22 @@ HANDLE_BEGIN(LdrB) {
         }
     }
 
-    u32 effective_addr;
+    // The page is checked before the base register is written back, so the slow form of this
+    // handler (a page without a direct pointer) can start the instruction again
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(LdrB, effective_addr);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
 
-    state_.regs[inst->rd] = MemRead8(effective_addr);
+    state_.regs[inst->rd] = MemRead8P(effective_addr);
     ADVANCE_AND_DISPATCH();
 }
 
@@ -178,6 +180,7 @@ HANDLE_BEGIN(Str) {
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
     if (inst->ls.rm != 0xFF) {
+        MT_RETRY_SLOW_IF(Str, inst->ls.shift_type == ShiftType::ROR && inst->ls.shift_imm == 0); // RRX
         offset = static_cast<s32>(ShiftNoCarry(state_.regs[inst->ls.rm], inst->ls.shift_type,
                                                 inst->ls.shift_imm));
         if (!(inst->ls.flags & 0x01)) {
@@ -185,22 +188,22 @@ HANDLE_BEGIN(Str) {
         }
     }
 
-    u32 effective_addr;
+    // The page is checked before the base register is written back, so the slow form of this
+    // handler (a page without a direct pointer) can start the instruction again
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(Str, effective_addr);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
 
-    MemWrite32(effective_addr, state_.regs[inst->rd]);
+    MemWrite32P(effective_addr, state_.regs[inst->rd]);
     ADVANCE_AND_DISPATCH();
 }
 
@@ -209,6 +212,7 @@ HANDLE_BEGIN(StrB) {
     u32 addr = state_.regs[inst->ls.rn];
     s32 offset = inst->ls.offset;
     if (inst->ls.rm != 0xFF) {
+        MT_RETRY_SLOW_IF(StrB, inst->ls.shift_type == ShiftType::ROR && inst->ls.shift_imm == 0); // RRX
         offset = static_cast<s32>(ShiftNoCarry(state_.regs[inst->ls.rm], inst->ls.shift_type,
                                                 inst->ls.shift_imm));
         if (!(inst->ls.flags & 0x01)) {
@@ -216,22 +220,22 @@ HANDLE_BEGIN(StrB) {
         }
     }
 
-    u32 effective_addr;
+    // The page is checked before the base register is written back, so the slow form of this
+    // handler (a page without a direct pointer) can start the instruction again
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(StrB, effective_addr);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
 
-    MemWrite8(effective_addr, static_cast<u8>(state_.regs[inst->rd]));
+    MemWrite8P(effective_addr, static_cast<u8>(state_.regs[inst->rd]));
     ADVANCE_AND_DISPATCH();
 }
 
