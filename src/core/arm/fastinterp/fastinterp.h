@@ -146,6 +146,24 @@ private:
 
     FusionStats fusion_stats_;
 
+    /// What new code costs: the time decoding blocks, dropping them when code is loaded or
+    /// patched, and flushing the cache. Reported in the log (see ReportCodeStats) when a window
+    /// of a few seconds spent noticeable time on it.
+    struct CodeStats {
+        u64 decodes = 0;
+        u64 decoded_insts = 0;
+        u64 decode_ns = 0;
+        u64 decode_max_ns = 0;
+        u64 invalidates = 0;
+        u64 invalidate_scans = 0;
+        u64 invalidate_ns = 0;
+        u64 clears = 0;
+        u64 clear_ns = 0;
+        u64 window_start_ns = 0;
+    };
+    CodeStats code_stats_;
+    void ReportCodeStats(u64 now_ns);
+
     // Flag to disable hot block reoptimization (for benchmarking)
     bool disable_reoptimization_{false};
 

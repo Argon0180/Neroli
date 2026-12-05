@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -69,6 +70,38 @@ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
               pc, raw, state_.thumb_mode, GetCPSR());
 }
 
+static u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
+    constexpr u64 WindowNs = 5'000'000'000ull;
+    CodeStats& st = code_stats_;
+    if (st.window_start_ns == 0) {
+        st.window_start_ns = now_ns;
+        return;
+    }
+    if (now_ns - st.window_start_ns < WindowNs) {
+        return;
+    }
+    // Quiet windows (steady play) say nothing: only report when code cost at least 2 ms.
+    const u64 total_ns = st.decode_ns + st.invalidate_ns + st.clear_ns;
+    if (total_ns >= 2'000'000ull) {
+        LOG_INFO(Core_ARM11,
+                 "FastInterp core {}: new code in the last {:.1f} s: {} blocks decoded ({} "
+                 "instructions) in {:.1f} ms (slowest {} us); {} invalidations ({} needed a scan) "
+                 "in {:.1f} ms; {} cache flushes in {:.1f} ms",
+                 GetID(), static_cast<double>(now_ns - st.window_start_ns) / 1e9, st.decodes,
+                 st.decoded_insts, static_cast<double>(st.decode_ns) / 1e6, st.decode_max_ns / 1000,
+                 st.invalidates, st.invalidate_scans, static_cast<double>(st.invalidate_ns) / 1e6,
+                 st.clears, static_cast<double>(st.clear_ns) / 1e6);
+    }
+    st = CodeStats{};
+    st.window_start_ns = now_ns;
+}
+
 void ARM_FastInterp::Run() {
     halted_ = false;
 
@@ -98,7 +131,15 @@ void ARM_FastInterp::Run() {
             cache_hit = false; // Cached block is for wrong mode, re-decode
         }
         if (!cache_hit) {
+            const u64 t0 = NowNs();
             DecodeBlockInto(block, pc);
+            cache_.NoteDecoded(block);
+            const u64 t1 = NowNs();
+            code_stats_.decodes++;
+            code_stats_.decoded_insts += block->inst_count;
+            code_stats_.decode_ns += t1 - t0;
+            code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
+            ReportCodeStats(t1);
         }
 
         u64 executed = ExecuteBlock(block);
@@ -137,6 +178,8 @@ void ARM_FastInterp::Step() {
         bool was_hit;
         block = cache_.LookupOrAllocate(pc, was_hit);
         block->inst_count = 0;
+        block->end_pc = pc + 4;
+        cache_.NoteDecoded(block);
 
         u32 inst = ReadMemory32(pc);
         DecodeARM(inst, pc, block->instructions[0]);
@@ -1156,11 +1199,26 @@ u32 ARM_FastInterp::ShiftNoCarry(u32 value, ShiftType type, u8 amount) {
 // Plain forwards to the memory system, for decode-time access (ExecuteBlock
 // uses the MEM_* fast paths instead).
 
+// Decode reads code a word at a time from mapped pages: take the page directly (what
+// MemorySystem::Read does first), and leave unmapped pages, MMIO and the like to it.
 u16 ARM_FastInterp::ReadMemory16(u32 addr) {
+    if (const u8* page = state_.page_pointers[addr >> FASTINTERP_PAGE_BITS]) {
+        u16 value;
+        std::memcpy(&value, page + (addr & FASTINTERP_PAGE_MASK), sizeof(value));
+        return value;
+    }
     return memory_.Read16(addr);
 }
 
 u32 ARM_FastInterp::ReadMemory32(u32 addr) {
+    // An access over the end of a page is left to the memory system
+    if ((addr & FASTINTERP_PAGE_MASK) <= FASTINTERP_PAGE_MASK - 3) {
+        if (const u8* page = state_.page_pointers[addr >> FASTINTERP_PAGE_BITS]) {
+            u32 value;
+            std::memcpy(&value, page + (addr & FASTINTERP_PAGE_MASK), sizeof(value));
+            return value;
+        }
+    }
     return memory_.Read32(addr);
 }
 
@@ -1169,11 +1227,18 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
 // ============================================================================
 
 void ARM_FastInterp::ClearInstructionCache() {
+    const u64 t0 = NowNs();
     cache_.Clear();
+    code_stats_.clears++;
+    code_stats_.clear_ns += NowNs() - t0;
 }
 
 void ARM_FastInterp::InvalidateCacheRange(u32 start_address, std::size_t length) {
-    cache_.InvalidateRange(start_address, static_cast<u32>(length));
+    const u64 t0 = NowNs();
+    const bool scanned = cache_.InvalidateRange(start_address, static_cast<u32>(length));
+    code_stats_.invalidates++;
+    code_stats_.invalidate_scans += scanned ? 1 : 0;
+    code_stats_.invalidate_ns += NowNs() - t0;
 }
 
 void ARM_FastInterp::ClearExclusiveState() {

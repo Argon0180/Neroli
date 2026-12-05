@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include "core/arm/fastinterp/fastinterp_types.h"
@@ -33,21 +34,55 @@ constexpr u32 INVALID_TAG = 0xFFFFFFFF;
 class BlockCache {
 public:
     BlockCache() {
-        Clear();
+        tags_.fill(INVALID_TAG);
+        std::memset(lru_state_.data(), 0, lru_state_.size());
+        decoded_pages_.fill(0);
     }
 
-    /// Clear all cache entries
+    /// Clear all cache entries. Only blocks that are in use are touched (a scan of the 64 KiB of
+    /// tags finds them): the blocks are about 10 MiB together, and a block that is not in use is
+    /// reset when it is allocated, and nothing points to it.
     void Clear() {
-        tags_.fill(INVALID_TAG);
-        for (auto& block : blocks_) {
-            block.inst_count = 0;
-            block.chain_target = nullptr; // Prevent dangling pointers
+        for (size_t i = 0; i < CACHE_SIZE; ++i) {
+            if (tags_[i] != INVALID_TAG) {
+                tags_[i] = INVALID_TAG;
+                blocks_[i].inst_count = 0;
+                blocks_[i].chain_target = nullptr; // Prevent dangling pointers
+            }
         }
         std::memset(lru_state_.data(), 0, lru_state_.size());
+        decoded_pages_.fill(0);
+    }
+
+    /// Notes the guest pages a block was decoded from, so InvalidateRange can tell at once when a
+    /// range holds no decoded code (the loader invalidates once per patched word).
+    void NoteDecoded(const BasicBlock* block) {
+        const u32 first = block->start_pc >> PAGE_BITS;
+        const u32 last = (std::max(block->end_pc, block->start_pc + 1) - 1) >> PAGE_BITS;
+        for (u32 page = first; page <= last; ++page) {
+            decoded_pages_[page >> 6] |= u64{1} << (page & 63);
+        }
     }
 
     /// Invalidate cache entries whose decoded range intersects [start_addr, start_addr+length)
-    void InvalidateRange(u32 start_addr, u32 length) {
+    /// Returns true when blocks may have been dropped (a scan was needed).
+    bool InvalidateRange(u32 start_addr, u32 length) {
+        if (length == 0) {
+            return false;
+        }
+        // No page of the range was ever decoded from: nothing to find.
+        {
+            const u64 last_byte = static_cast<u64>(start_addr) + length - 1;
+            const u32 first = start_addr >> PAGE_BITS;
+            const u32 last = static_cast<u32>(std::min<u64>(last_byte, 0xFFFFFFFFull) >> PAGE_BITS);
+            bool any = false;
+            for (u32 page = first; page <= last && !any; ++page) {
+                any = (decoded_pages_[page >> 6] >> (page & 63)) & 1;
+            }
+            if (!any) {
+                return false;
+            }
+        }
         // Set indices are hashed, so an address range does not map to a set
         // range: walk every entry and match on the block's own address range.
         // inst_count is zeroed so surviving pointers to the entry (chain
@@ -63,6 +98,7 @@ public:
                 blocks_[i].chain_target = nullptr;
             }
         }
+        return true;
     }
 
     /// Look up a block by PC (returns nullptr if not found)
@@ -149,6 +185,11 @@ private:
     std::array<u32, CACHE_SIZE> tags_;
     std::array<BasicBlock, CACHE_SIZE> blocks_;
     std::array<u8, CACHE_SETS> lru_state_;
+
+    static constexpr u32 PAGE_BITS = 12;
+    /// One bit per 4 KiB guest page: set when a block was decoded from it (and not cleared when
+    /// the block is evicted or invalidated, which only costs a scan that finds nothing).
+    std::array<u64, (u64{1} << (32 - PAGE_BITS)) / 64> decoded_pages_;
 };
 
 } // namespace Core::FastInterp
