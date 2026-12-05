@@ -93,11 +93,11 @@ void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
                  "FastInterp core {}: new code in the last {:.1f} s: {} blocks decoded ({} "
                  "instructions) in {:.1f} ms (slowest {} us); {} invalidations ({} needed a scan) "
                  "in {:.1f} ms; {} cache flushes in {:.1f} ms; {} decoded blocks evicted from a full set, "
-                 "{} decoded again for the other mode",
+                 "{} times the arena was full, {} decoded again for the other mode",
                  GetID(), static_cast<double>(now_ns - st.window_start_ns) / 1e9, st.decodes,
                  st.decoded_insts, static_cast<double>(st.decode_ns) / 1e6, st.decode_max_ns / 1000,
                  st.invalidates, st.invalidate_scans, static_cast<double>(st.invalidate_ns) / 1e6,
-                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.mode_redecodes);
+                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.arena_flushes, st.mode_redecodes);
     }
     st = CodeStats{};
     st.window_start_ns = now_ns;
@@ -126,22 +126,26 @@ void ARM_FastInterp::Run() {
             break;
         }
 
-        bool cache_hit;
-        BasicBlock* block = cache_.LookupOrAllocate(pc, cache_hit);
-        if (cache_hit && block->IsThumb() != state_.thumb_mode) {
-            cache_hit = false; // Cached block is for wrong mode, re-decode
+        BasicBlock* block = cache_.Lookup(pc);
+        if (block && block->IsThumb() != state_.thumb_mode) {
+            block = nullptr; // Cached block is for wrong mode, decode again
             code_stats_.mode_redecodes++;
         }
-        if (!cache_hit) {
+        if (!block) {
             const u64 t0 = NowNs();
-            DecodeBlockInto(block, pc);
-            cache_.NoteDecoded(block);
+            scratch_.start_pc = pc;
+            scratch_.end_pc = pc;
+            scratch_.exec_count = 0;
+            scratch_.flags = 0;
+            DecodeBlockInto(&scratch_, pc);
+            block = cache_.Insert(scratch_);
             const u64 t1 = NowNs();
             code_stats_.decodes++;
-            code_stats_.evictions += cache_.TakeEvictions();
             code_stats_.decoded_insts += block->inst_count;
             code_stats_.decode_ns += t1 - t0;
             code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
+            code_stats_.evictions += cache_.TakeEvictions();
+            code_stats_.arena_flushes += cache_.TakeArenaFlushes();
             ReportCodeStats(t1);
         }
 
@@ -177,23 +181,25 @@ void ARM_FastInterp::Step() {
     // Decode single instruction block
     BasicBlock* block = cache_.Lookup(pc);
     if (!block || block->inst_count > 1) {
-        // Create a single-instruction block for stepping
-        bool was_hit;
-        block = cache_.LookupOrAllocate(pc, was_hit);
-        block->inst_count = 0;
-        block->end_pc = pc + 4;
-        cache_.NoteDecoded(block);
+        // Create a single-instruction block for stepping (in the scratch block, then the cache)
+        BasicBlock* const tmp = &scratch_;
+        tmp->start_pc = pc;
+        tmp->end_pc = pc + 4;
+        tmp->exec_count = 0;
+        tmp->flags = 0;
+        tmp->chain_target = nullptr;
+        tmp->inst_count = 0;
 
         u32 inst = ReadMemory32(pc);
-        DecodeARM(inst, pc, block->instructions[0]);
+        DecodeARM(inst, pc, tmp->instructions[0]);
         u16 slot = 0;
         // Resolve PC-source reads (fold to constants or PcSetup prefix),
         // matching DecodeBlockInto. Step() always decodes ARM, so pc+8.
-        if (ReadsPcAsSource(block->instructions[0])) {
-            FoldPcSources(block->instructions[0], pc + 8);
-            if (ReadsPcAsSource(block->instructions[0])) {
-                block->instructions[1] = block->instructions[0];
-                DecodedInst& pfx = block->instructions[0];
+        if (ReadsPcAsSource(tmp->instructions[0])) {
+            FoldPcSources(tmp->instructions[0], pc + 8);
+            if (ReadsPcAsSource(tmp->instructions[0])) {
+                tmp->instructions[1] = tmp->instructions[0];
+                DecodedInst& pfx = tmp->instructions[0];
                 std::memset(&pfx, 0, sizeof(pfx));
                 pfx.opcode = Opcode::PcSetup;
                 pfx.cond = 0xE;
@@ -201,15 +207,16 @@ void ARM_FastInterp::Step() {
                 slot = 1;
             }
         }
-        block->instructions[slot].ticks = static_cast<u8>(Core::TicksForInstruction(false, inst));
+        tmp->instructions[slot].ticks = static_cast<u8>(Core::TicksForInstruction(false, inst));
         // Append the EndBlock terminator: DISPATCH has no bounds check, so a
         // non-block-ending instruction must run into the terminator.
-        DecodedInst& term = block->instructions[slot + 1];
+        DecodedInst& term = tmp->instructions[slot + 1];
         std::memset(&term, 0, sizeof(term));
         term.opcode = Opcode::EndBlock;
         term.cond = 0xE;
-        block->inst_count = slot + 1;
-        block->end_pc = pc + 4;
+        tmp->inst_count = slot + 1;
+        tmp->end_pc = pc + 4;
+        block = cache_.Insert(*tmp);
     }
 
     u64 executed = ExecuteBlock(block);

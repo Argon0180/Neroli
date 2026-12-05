@@ -487,8 +487,14 @@ int main(int argc, char** argv) {
         BasicBlock* blocks[NB];
         for (u32 k = 0; k < NB; ++k) {
             pcs[k] = 0x100000 + 0x40 * k;
-            bool hit;
-            blocks[k] = cache.LookupOrAllocate(pcs[k], hit);
+            // Blocks are made in the cache's arena: one of the full size, filled in below
+            auto full = std::make_unique<BasicBlock>();
+            std::memset(static_cast<void*>(full.get()), 0, sizeof(BasicBlock));
+            full->start_pc = pcs[k];
+            full->end_pc = pcs[k];
+            full->inst_count = MAX_BLOCK_SIZE - 1;
+            blocks[k] = cache.Insert(*full);
+            blocks[k]->inst_count = 0;
             blocks[k]->flags = static_cast<u16>(rng() % 4 == 0 ? BLOCK_FLAG_THUMB : 0);
         }
         // Registers a Bx / Blx can branch through

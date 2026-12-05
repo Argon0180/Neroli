@@ -117,6 +117,7 @@ private:
     Memory::MemorySystem& memory_;
     InterpreterState state_;
     BlockCache cache_;
+    BasicBlock scratch_; ///< where a block is decoded, before it is put into the cache
     std::shared_ptr<Memory::PageTable> page_table_;
 
     // Per-core LDREX/STREX reservation. FastInterp handles exclusives itself
@@ -160,6 +161,7 @@ private:
         u64 clears = 0;
         u64 clear_ns = 0;
         u64 evictions = 0;      ///< decoded blocks dropped to make room
+        u64 arena_flushes = 0;  ///< times the block arena was full and the cache flushed
         u64 mode_redecodes = 0; ///< blocks decoded again because the mode (ARM/Thumb) differed
         u64 window_start_ns = 0;
     };
