@@ -609,6 +609,7 @@ private:
     /// back, in pixels of the screen: the screens, not the empty space around them.
     f32 fg_area_x{}, fg_area_y{}, fg_area_width{}, fg_area_height{};
     Common::Rectangle<u32> fg_screens{}; ///< The screens' area the slots were made for
+    std::array<u32, 12> fg_layout_signature{}; ///< Where the screens were, to notice a rotation
     int fg_size{-1};                     ///< frame_generation_size the slots were made with
     u32 fg_cur{};
     int fg_prev{-1};
@@ -1941,6 +1942,33 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
             screens.top = std::min(box.top, layout.height);
             screens.right = std::clamp(box.right, screens.left, layout.width);
             screens.bottom = std::clamp(box.bottom, screens.top, layout.height);
+        }
+    }
+
+    // A rotation or another change of the layout that keeps the size of the target (landscape
+    // turned over, the screens moved): what the interpolator remembers of the frame before is
+    // from another arrangement, and is not used for the first frames after the change.
+    {
+        const auto& top = layout.top_screen;
+        const auto& bottom = layout.bottom_screen;
+        const std::array<u32, 12> signature{
+            top.left,  top.top,    top.right, top.bottom,
+            bottom.left, bottom.top, bottom.right, bottom.bottom,
+            layout.is_rotated ? 1u : 0u,
+            (layout.top_screen_enabled ? 1u : 0u) | (layout.bottom_screen_enabled ? 2u : 0u),
+            layout.width, layout.height};
+        if (signature != fg_layout_signature) {
+            if (fg_layout_signature[10] != 0) {
+                LOG_INFO(Render,
+                         "Frame generation: the layout changed (target {}x{}, top {},{} {}x{}, "
+                         "bottom {},{} {}x{}, rotated {}): the interpolation starts over",
+                         layout.width, layout.height, top.left, top.top, top.GetWidth(),
+                         top.GetHeight(), bottom.left, bottom.top, bottom.GetWidth(),
+                         bottom.GetHeight(), layout.is_rotated);
+                fg_prev = -1;
+                fx_reset = true;
+            }
+            fg_layout_signature = signature;
         }
     }
 
