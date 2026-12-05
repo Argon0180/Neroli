@@ -1047,14 +1047,17 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             hw_motion.count = count;
             auto before = hw_motion_before.find(draw_key);
             bool matched = before != hw_motion_before.end() && before->second.count == count;
-            // A mesh drawn several times (identical braziers around a room): when one of them is
-            // left out (out of view at some angles), the ones after it would take the positions
-            // of their neighbor, and one would flash across the screen in the made frame. The
-            // draw just before or after in the order of the frame before is taken instead, when
-            // its uniforms are much closer to this draw's than those of the one in its place.
-            // Only those two, and only by far: under a fast turn, things close together can
-            // move further than the distance between them (the matching by the nearest of all
-            // made the background jitter).
+            // A mesh drawn several times (identical braziers around a room, the posts and fences
+            // of a town): when some of them are left out (out of view at some angles), the ones
+            // after them would take the positions of another one, and would be drawn far from
+            // where they are in the made frame. A draw up to MOTION_SHIFT_RANGE places before or
+            // after in the order of the frame before is taken instead, the closest one, when its
+            // uniforms are much closer to this draw's than those of the one in its place. Only
+            // nearby places, and only by far: under a fast turn, things close together can move
+            // further than the distance between them (the matching by the nearest of all made
+            // the background jitter). One place either way was not enough: turning the camera in
+            // Clock Town leaves out several posts of one kind at once, and the posts after them
+            // were drawn in a doorway 150 pixels away in every made frame.
             const auto& uniforms_now = vs_pica_data.f;
             if (drawn_before != motion_draw_counts_before.end() && drawn_before->second > 1) {
                 const auto distance_to = [&](const HardwareMotionRange& range) {
@@ -1063,23 +1066,34 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
                                : -1.0f;
                 };
                 const f32 same = matched ? distance_to(before->second) : -1.0f;
-                for (const s64 step : {-1, 1}) {
-                    const s64 other_ordinal = static_cast<s64>(ordinal) + step;
-                    if (other_ordinal < 0 ||
-                        other_ordinal >= static_cast<s64>(drawn_before->second)) {
-                        continue;
+                if (same > 0.0f) {
+                    auto best = hw_motion_before.end();
+                    f32 best_distance = 0.25f * same;
+                    s64 best_step = 0;
+                    for (s64 step = -MOTION_SHIFT_RANGE; step <= MOTION_SHIFT_RANGE; ++step) {
+                        const s64 other_ordinal = static_cast<s64>(ordinal) + step;
+                        if (step == 0 || other_ordinal < 0 ||
+                            other_ordinal >= static_cast<s64>(drawn_before->second)) {
+                            continue;
+                        }
+                        const auto other = hw_motion_before.find(
+                            Common::HashCombine(base_key, static_cast<u64>(other_ordinal)));
+                        if (other == hw_motion_before.end() || other->second.count != count) {
+                            continue;
+                        }
+                        const f32 distance = distance_to(other->second);
+                        if (distance >= 0.0f && distance < best_distance) {
+                            best = other;
+                            best_distance = distance;
+                            best_step = step;
+                        }
                     }
-                    const auto other = hw_motion_before.find(
-                        Common::HashCombine(base_key, static_cast<u64>(other_ordinal)));
-                    if (other == hw_motion_before.end() || other->second.count != count) {
-                        continue;
-                    }
-                    const f32 distance = distance_to(other->second);
-                    if (distance >= 0.0f && same > 0.0f && distance < 0.25f * same) {
-                        before = other;
-                        matched = true;
+                    if (best != hw_motion_before.end()) {
+                        before = best;
                         hw_motion_shifted++;
-                        break;
+                        if (best_step < -1 || best_step > 1) {
+                            hw_motion_shifted_far++;
+                        }
                     }
                 }
             }
@@ -2355,12 +2369,13 @@ void RasterizerMetal::EndMotionFrame() {
                  "address); {} draws of meshes drawn a different number of times than in "
                  "the frame before; {} layers over the picture with vertices written anew "
                  "kept the motion behind them, {} more were the only ones with their texture "
-                 "and kept their own; {} draws took the positions of the one before or after "
-                 "them (one of their kind left out)",
+                 "and kept their own; {} draws took the positions of another one of their "
+                 "kind (some of their kind left out), {} of them from more than one place away",
                  hw_motion_matched, hw_motion_matched + hw_motion_unmatched, hw_motion_moved,
                  motion_count_changes, hw_motion_rewritten, hw_motion_textured,
-                 hw_motion_shifted);
+                 hw_motion_shifted, hw_motion_shifted_far);
         hw_motion_matched = hw_motion_unmatched = 0;
+        hw_motion_shifted_far = 0;
         hw_motion_moved = 0;
         hw_motion_rewritten = 0;
         hw_motion_textured = 0;

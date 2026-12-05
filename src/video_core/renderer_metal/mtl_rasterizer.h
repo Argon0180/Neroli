@@ -374,7 +374,11 @@ private:
     /// which draw of the frame before a draw of a mesh drawn several times is (MotionMatch).
     std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_now;
     std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_before;
-    u32 hw_motion_shifted = 0; ///< Draws matched to the one before or after them in that order
+    u32 hw_motion_shifted = 0; ///< Draws matched to another one of their kind in that order
+    u32 hw_motion_shifted_far = 0; ///< Of those, matched to one more than one place away
+    /// How many places before or after its own a draw of a mesh drawn several times may take
+    /// the positions of (when some of its kind were left out).
+    static constexpr s64 MOTION_SHIFT_RANGE = 4;
     u32 frame_still_draws = 0; ///< Draws of this frame that did not move (FrameStill)
     u32 frame_moved_draws = 0; ///< and that did, or have no draw of the frame before
     bool frame_still = false;
