@@ -447,6 +447,17 @@ int main(int argc, char** argv) {
                 st.regs[i] = rng() % 300; // shift amounts, including 32 and more
             }
         }
+        // Registers 5 to 7 sometimes point at the last word of a mapped page whose next page has no
+        // pointer: a double-word access there starts on a page that is mapped and ends on one
+        // that is not (the second page check of Ldrd, Strd, VldrD and VstrD)
+        for (u32 p = 0; p < ARENA_PAGES; ++p) {
+            if (table[p] != nullptr && table[p + 1] == nullptr && rng() % 2 == 0) {
+                for (u32 i = 5; i < 8; ++i) {
+                    st.regs[i] = p * PAGE_BYTES + PAGE_BYTES - 4;
+                }
+                break;
+            }
+        }
         if (rng() % 2) {
             st.regs[1] &= ~7u; // aligned for the exclusives
             st.regs[2] = st.regs[1] ^ (rng() % 4 == 0 ? 8u : 0u);
@@ -520,6 +531,10 @@ int main(int argc, char** argv) {
                     d.opcode = pick == 0   ? VFP_OPS[rng() % std::size(VFP_OPS)]
                                : pick == 1 ? FUSED_OPS[rng() % std::size(FUSED_OPS)]
                                            : MISC_OPS[rng() % std::size(MISC_OPS)];
+                }
+                if (const char* only = std::getenv("FI_OPS_ONLY")) { // an index into OPS (ARM only)
+                    d.opcode = OPS[std::atoi(only) % std::size(OPS)];
+                    blk->flags = 0;
                 }
                 if (const char* only = std::getenv("FI_VFP_ONLY")) {
                     d.opcode = VFP_OPS[std::atoi(only) % std::size(VFP_OPS)];
@@ -636,6 +651,10 @@ int main(int argc, char** argv) {
                     d.vfp.rn = static_cast<u8>(rng() % 10);
                     d.vfp.flags = static_cast<u8>(rng() % 2);
                     d.vfp.offset = static_cast<s16>(4 * (static_cast<int>(rng() % 500) - 250));
+                    if ((d.opcode == Opcode::VldrD || d.opcode == Opcode::VstrD) && rng() % 2 == 0) {
+                        d.vfp.rn = static_cast<u8>(5 + rng() % 3); // the last word of a page (above)
+                        d.vfp.offset = 0;
+                    }
                     switch (d.opcode) {
                     case Opcode::Vmrs:
                         if (rng() % 3 == 0) {
@@ -779,6 +798,11 @@ int main(int argc, char** argv) {
                     }
                     d.ls.offset = static_cast<s32>(rng() % 3 == 0 ? static_cast<s32>(rng() % 4096) - 2048
                                                                   : static_cast<s32>(rng() % 64) - 32);
+                    if ((d.opcode == Opcode::Ldrd || d.opcode == Opcode::Strd) && rng() % 2 == 0) {
+                        d.ls.rn = static_cast<u8>(5 + rng() % 3); // the last word of a page (above)
+                        d.ls.rm = 0xFF;
+                        d.ls.offset = 0;
+                    }
                     break;
                 case Opcode::Mul:
                 case Opcode::MulS:

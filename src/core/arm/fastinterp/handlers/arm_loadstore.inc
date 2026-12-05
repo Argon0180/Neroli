@@ -344,22 +344,22 @@ HANDLE_BEGIN(Ldrd) {
             offset = -offset; // U==0 => subtract register offset
         }
     }
-    u32 effective_addr;
+    // Both pages are checked before the base register is written back (see Ldr)
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(Ldrd, effective_addr);
+    MT_PAGE_CHECK(Ldrd, effective_addr + 4);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
-    state_.regs[inst->rd] = MemRead32(effective_addr);
-    state_.regs[inst->ls.rt2] = MemRead32(effective_addr + 4);
+    state_.regs[inst->rd] = MemRead32P(effective_addr);
+    state_.regs[inst->ls.rt2] = MemRead32P(effective_addr + 4);
     executed += inst->ticks;
     // If Rt2 == PC it's a branch (decode rejects this; kept for safety)
     if (inst->ls.rt2 == 15) {
@@ -382,22 +382,21 @@ HANDLE_BEGIN(Strd) {
             offset = -offset; // U==0 => subtract register offset
         }
     }
-    u32 effective_addr;
+    const u32 effective_addr = inst->ls.mode == AddrMode::PostIndex ? addr : addr + offset;
+    MT_PAGE_CHECK(Strd, effective_addr);
+    MT_PAGE_CHECK(Strd, effective_addr + 4);
     switch (inst->ls.mode) {
     case AddrMode::Offset:
-        effective_addr = addr + offset;
         break;
     case AddrMode::PreIndex:
-        effective_addr = addr + offset;
         state_.regs[inst->ls.rn] = effective_addr;
         break;
     case AddrMode::PostIndex:
-        effective_addr = addr;
         state_.regs[inst->ls.rn] = addr + offset;
         break;
     }
-    MemWrite32(effective_addr, state_.regs[inst->rd]);
-    MemWrite32(effective_addr + 4, state_.regs[inst->ls.rt2]);
+    MemWrite32P(effective_addr, state_.regs[inst->rd]);
+    MemWrite32P(effective_addr + 4, state_.regs[inst->ls.rt2]);
     ADVANCE_AND_DISPATCH();
 }
 

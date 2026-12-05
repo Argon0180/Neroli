@@ -380,8 +380,10 @@ HANDLE_BEGIN(VldrD)
     CHECK_COND();
     {
         u32 addr = state_.regs[inst->vfp.rn] + inst->vfp.offset;
-        state_.vfp_regs[inst->vfp.sd * 2] = MemRead32(addr);
-        state_.vfp_regs[inst->vfp.sd * 2 + 1] = MemRead32(addr + 4);
+        MT_PAGE_CHECK(VldrD, addr);
+        MT_PAGE_CHECK(VldrD, addr + 4);
+        state_.vfp_regs[inst->vfp.sd * 2] = MemRead32P(addr);
+        state_.vfp_regs[inst->vfp.sd * 2 + 1] = MemRead32P(addr + 4);
     }
     ADVANCE_AND_DISPATCH();
 
@@ -389,8 +391,10 @@ HANDLE_BEGIN(VstrD)
     CHECK_COND();
     {
         u32 addr = state_.regs[inst->vfp.rn] + inst->vfp.offset;
-        MemWrite32(addr, state_.vfp_regs[inst->vfp.sd * 2]);
-        MemWrite32(addr + 4, state_.vfp_regs[inst->vfp.sd * 2 + 1]);
+        MT_PAGE_CHECK(VstrD, addr);
+        MT_PAGE_CHECK(VstrD, addr + 4);
+        MemWrite32P(addr, state_.vfp_regs[inst->vfp.sd * 2]);
+        MemWrite32P(addr + 4, state_.vfp_regs[inst->vfp.sd * 2 + 1]);
     }
     ADVANCE_AND_DISPATCH();
 
