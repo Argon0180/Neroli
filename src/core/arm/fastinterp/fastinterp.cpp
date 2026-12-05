@@ -86,6 +86,20 @@ void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
     if (now_ns - st.window_start_ns < WindowNs) {
         return;
     }
+    // How fast the interpreter runs, whatever the scene: host time per guest cycle. A real
+    // console's ARM11 runs 268 million cycles a second, so the interpreter keeps up when it needs
+    // less than 3.7 ns per cycle (and the game runs at full speed only with time to spare).
+    if (st.run_ticks >= 1'000'000) {
+        const double win_s = static_cast<double>(now_ns - st.window_start_ns) / 1e9;
+        const double run_s = static_cast<double>(st.run_ns) / 1e9;
+        LOG_INFO(Core_ARM11,
+                 "FastInterp core {}: {:.1f} s window: {:.1f} million guest cycles in {:.0f} ms of "
+                 "interpreter time ({:.2f} ns per cycle, {:.0f} million cycles per second of "
+                 "it; a console runs 268), {:.0f}% of the window",
+                 GetID(), win_s, static_cast<double>(st.run_ticks) / 1e6, run_s * 1e3,
+                 run_s * 1e9 / static_cast<double>(st.run_ticks),
+                 static_cast<double>(st.run_ticks) / run_s / 1e6, run_s / win_s * 100.0);
+    }
     // Quiet windows (steady play) say nothing: only report when code cost at least 2 ms.
     const u64 total_ns = st.decode_ns + st.invalidate_ns + st.clear_ns;
     if (total_ns >= 2'000'000ull) {
@@ -105,6 +119,8 @@ void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
 
 void ARM_FastInterp::Run() {
     halted_ = false;
+    const u64 run_t0 = NowNs();
+    const s64 run_downcount0 = timer->GetDowncount();
 
     // Run until the timer slice is exhausted, flushing ticks to the timer per block so the
     // downcount stays live. This mirrors Dynarmic (which flushes incrementally via its
@@ -146,7 +162,6 @@ void ARM_FastInterp::Run() {
             code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
             code_stats_.evictions += cache_.TakeEvictions();
             code_stats_.arena_flushes += cache_.TakeArenaFlushes();
-            ReportCodeStats(t1);
         }
 
         u64 executed = ExecuteBlock(block);
@@ -173,6 +188,14 @@ void ARM_FastInterp::Run() {
             timer->AddTicks(executed);
         }
     }
+
+    const u64 run_t1 = NowNs();
+    const s64 run_downcount1 = timer->GetDowncount();
+    code_stats_.run_ns += run_t1 - run_t0;
+    if (run_downcount0 > run_downcount1) {
+        code_stats_.run_ticks += static_cast<u64>(run_downcount0 - run_downcount1);
+    }
+    ReportCodeStats(run_t1);
 }
 
 void ARM_FastInterp::Step() {

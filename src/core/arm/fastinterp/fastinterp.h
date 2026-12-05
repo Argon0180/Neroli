@@ -163,6 +163,8 @@ private:
         u64 evictions = 0;      ///< decoded blocks dropped to make room
         u64 arena_flushes = 0;  ///< times the block arena was full and the cache flushed
         u64 mode_redecodes = 0; ///< blocks decoded again because the mode (ARM/Thumb) differed
+        u64 run_ns = 0;    ///< host time inside Run
+        u64 run_ticks = 0; ///< guest cycles run in it (the timer's downcount used up)
         u64 window_start_ns = 0;
     };
     CodeStats code_stats_;
