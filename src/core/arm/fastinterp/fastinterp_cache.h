@@ -54,6 +54,13 @@ public:
         decoded_pages_.fill(0);
     }
 
+    /// Blocks dropped because their set was full, since the last call.
+    u64 TakeEvictions() {
+        const u64 n = evictions_;
+        evictions_ = 0;
+        return n;
+    }
+
     /// Notes the guest pages a block was decoded from, so InvalidateRange can tell at once when a
     /// range holds no decoded code (the loader invalidates once per patched word).
     void NoteDecoded(const BasicBlock* block) {
@@ -131,6 +138,9 @@ public:
         was_hit = false;
         u32 victim_way = GetLRUVictim(set_idx);
         BasicBlock& block = blocks_[base + victim_way];
+        if (tags_[base + victim_way] != INVALID_TAG) {
+            ++evictions_; // a decoded block makes room (the set was full)
+        }
 
         tags_[base + victim_way] = pc;
         block.start_pc = pc;
@@ -186,6 +196,7 @@ private:
     std::array<BasicBlock, CACHE_SIZE> blocks_;
     std::array<u8, CACHE_SETS> lru_state_;
 
+    u64 evictions_ = 0;
     static constexpr u32 PAGE_BITS = 12;
     /// One bit per 4 KiB guest page: set when a block was decoded from it (and not cleared when
     /// the block is evicted or invalidated, which only costs a scan that finds nothing).

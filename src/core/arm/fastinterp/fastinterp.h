@@ -159,6 +159,8 @@ private:
         u64 invalidate_ns = 0;
         u64 clears = 0;
         u64 clear_ns = 0;
+        u64 evictions = 0;      ///< decoded blocks dropped to make room
+        u64 mode_redecodes = 0; ///< blocks decoded again because the mode (ARM/Thumb) differed
         u64 window_start_ns = 0;
     };
     CodeStats code_stats_;

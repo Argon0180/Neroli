@@ -92,11 +92,12 @@ void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
         LOG_INFO(Core_ARM11,
                  "FastInterp core {}: new code in the last {:.1f} s: {} blocks decoded ({} "
                  "instructions) in {:.1f} ms (slowest {} us); {} invalidations ({} needed a scan) "
-                 "in {:.1f} ms; {} cache flushes in {:.1f} ms",
+                 "in {:.1f} ms; {} cache flushes in {:.1f} ms; {} decoded blocks evicted from a full set, "
+                 "{} decoded again for the other mode",
                  GetID(), static_cast<double>(now_ns - st.window_start_ns) / 1e9, st.decodes,
                  st.decoded_insts, static_cast<double>(st.decode_ns) / 1e6, st.decode_max_ns / 1000,
                  st.invalidates, st.invalidate_scans, static_cast<double>(st.invalidate_ns) / 1e6,
-                 st.clears, static_cast<double>(st.clear_ns) / 1e6);
+                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.mode_redecodes);
     }
     st = CodeStats{};
     st.window_start_ns = now_ns;
@@ -129,6 +130,7 @@ void ARM_FastInterp::Run() {
         BasicBlock* block = cache_.LookupOrAllocate(pc, cache_hit);
         if (cache_hit && block->IsThumb() != state_.thumb_mode) {
             cache_hit = false; // Cached block is for wrong mode, re-decode
+            code_stats_.mode_redecodes++;
         }
         if (!cache_hit) {
             const u64 t0 = NowNs();
@@ -136,6 +138,7 @@ void ARM_FastInterp::Run() {
             cache_.NoteDecoded(block);
             const u64 t1 = NowNs();
             code_stats_.decodes++;
+            code_stats_.evictions += cache_.TakeEvictions();
             code_stats_.decoded_insts += block->inst_count;
             code_stats_.decode_ns += t1 - t0;
             code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
