@@ -26,3 +26,13 @@ OFF gives the original computed-goto loop. The startup log says which one is run
   VldrD, VstrD (several accesses or cold). Check with `objdump` after changes.
 * Test: `tests/run_integration_test.sh [iterations] [seed]` builds the interpreter both ways with
   clang (cross-compiling under qemu on x86_64) and compares everything the blocks leave behind.
+
+## Todo
+
+* Opcode profiles (`-DFASTINTERP_PROFILE=ON`, which logs the hottest opcodes and pairs): on hold.
+  A profile is game specific, and Mario Kart 7 is not one of the hardest games to emulate. Use it
+  later on the games that are hardest to run, then fuse the opcode pairs or speed up the opcodes
+  that show up there. (The option exists on the `full-assembly-rewrite` branch, not here yet.)
+* Compare builds with the frame limit raised until the thread is busy, not by "CPU ms per frame":
+  at a light load iOS lowers the clock and that figure goes up (see the 400% runs of the compact
+  block cache against the old one: 70% busy against 77%).
