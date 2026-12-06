@@ -13,6 +13,7 @@ struct EmulationView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showingMenu = false
+    @State private var confirmingRestart = false
     @State private var controllerVisible = true
     /// Keeps the on-screen controller up although a physical one is connected (until it changes).
     @State private var showDespiteHardware = false
@@ -306,6 +307,16 @@ struct EmulationView: View {
         .onReceive(NotificationCenter.default.publisher(for: .nextScreenLayout)) { _ in
             cycleLayout()
         }
+        .confirmationDialog("Restart the game?", isPresented: $confirmingRestart,
+                            titleVisibility: .visible) {
+            Button("Restart", role: .destructive) {
+                session.restartCurrentGame(settings: settings)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The game starts over from the beginning. Progress since your last save, in the "
+                + "game or a save state, is lost.")
+        }
         .alert("Save Screen Layout", isPresented: $savingLayout) {
             TextField("Name", text: $layoutName)
             Button("Save") {
@@ -370,6 +381,9 @@ extension EmulationView {
         add("amiibo", "Amiibo", "figure.stand") { showingAmiibo = true }
         add("multiplayer", "Multiplayer", "person.2") { showingMultiplayer = true }
         add("movies", "Movies", "film") { showingMovies = true }
+        add("restart", "Restart", "arrow.counterclockwise", isDestructive: true) {
+            confirmingRestart = true
+        }
         add("stop", "Stop", "stop.circle", isDestructive: true) { session.stop() }
         return actions
     }
@@ -389,7 +403,7 @@ extension EmulationView {
     /// multiplayer room is not part of it: the others in the room keep playing.
     fileprivate var menuVisible: Bool {
         showingMenu || showingSaveStates || showingLoadStates || showingCheats || showingAmiibo
-            || showingMovies || showingGameSettings || editingLayout
+            || showingMovies || showingGameSettings || editingLayout || confirmingRestart
     }
 
     /// Pauses the game while the menu is up and runs it again when it is gone.
