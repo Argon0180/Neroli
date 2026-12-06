@@ -1420,12 +1420,16 @@ const char* ThermalStateName() {
             const float volume = Settings::values.volume.GetValue();
             Settings::values.volume = 0;
             for (;;) {
+                // The audio output stops while paused, so iOS's audio session can idle (the
+                // volume alone left the stream running).
+                system.DSP().SetOutputPaused(true);
                 {
                     std::unique_lock lock{_mutex};
                     _cv.wait(lock, [self] {
                         return !_pauseRequested || _stopRequested || _stateOperation;
                     });
                 }
+                system.DSP().SetOutputPaused(false);
                 if (_stopRequested || !_pauseRequested) {
                     break;
                 }

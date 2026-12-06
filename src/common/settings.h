@@ -653,7 +653,14 @@ struct Values {
     SwitchableSetting<float> bg_green{0.f, Keys::bg_green};
     SwitchableSetting<float> bg_blue{0.f, Keys::bg_blue};
 
+#ifdef ANDROID
+    // On Android, whether Stereoscopic 3D is actually enabled is controlled by another setting:
+    // render_3d_which_display
+    SwitchableSetting<StereoRenderOption> render_3d{StereoRenderOption::SideBySideFull,
+                                                    Keys::render_3d};
+#else
     SwitchableSetting<StereoRenderOption> render_3d{StereoRenderOption::Off, Keys::render_3d};
+#endif
     SwitchableSetting<u32> factor_3d{0, Keys::factor_3d};
     SwitchableSetting<bool> swap_eyes_3d{false, Keys::swap_eyes_3d};
 
@@ -680,6 +687,7 @@ struct Values {
     // Audio
     bool audio_muted;
     SwitchableSetting<AudioEmulation> audio_emulation{AudioEmulation::HLE, Keys::audio_emulation};
+    SwitchableSetting<bool> enable_dsp_lle_jit{true, Keys::enable_dsp_lle_jit};
     SwitchableSetting<bool> enable_audio_stretching{false, Keys::enable_audio_stretching};
     SwitchableSetting<bool> enable_realtime_audio{false, Keys::enable_realtime_audio};
     SwitchableSetting<float, true> volume{1.f, 0.f, 1.f, Keys::volume};
@@ -690,7 +698,7 @@ struct Values {
 #endif
     Setting<AudioCore::InputType> input_type{AudioCore::InputType::Auto, Keys::input_type};
     Setting<std::string> input_device{"Auto", Keys::input_device};
-    SwitchableSetting<bool> simulate_headphones_plugged{false, Keys::simulate_headphones_plugged};
+    SwitchableSetting<bool> simulate_headphones_plugged{true, Keys::simulate_headphones_plugged};
 
     // Camera
     std::array<std::string, Service::CAM::NumCameras> camera_name;

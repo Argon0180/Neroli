@@ -162,6 +162,11 @@ public:
      * that forces it (Ocarina of Time 3D). It cannot work with the full fast math of Fast Math in
      * Vertex Shaders, which is then left off for the game. Call before LoadDiskCache.
      */
+    /// Fragment shaders truncate the color to the bits of a 16 bit color buffer as the PICA does
+    /// (a game hack: games that reinterpret those buffers between formats).
+    void SetAccurateColorTruncation(bool accurate) {
+        accurate_color_truncation = accurate;
+    }
     void SetAccurateMul(bool accurate);
 
     void LoadDiskCache(u64 title_id, const std::atomic_bool& stop_loading,
@@ -211,6 +216,7 @@ private:
     MTLCompileOptions* fragment_compile_options; ///< Like compile_options, optionally fast math
     /// Vertex shaders multiply accurately (see SetAccurateMul), and with it never use fast math.
     bool accurate_mul{};
+    bool accurate_color_truncation{};
     bool VertexFastMath() const;
     bool fragment_quaternion_fix{};
     ShaderHandle trivial_vertex_shader;

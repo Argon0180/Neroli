@@ -38,7 +38,8 @@ namespace {
 
 /// Disk cache file layout: a CacheHeader followed by records (RecordHeader + payload).
 constexpr u32 CACHE_MAGIC = 0x434C544D; // "MTLC"
-constexpr u32 CACHE_VERSION = 4; // 2: vertex shaders take VSDepth, 3: hardware scissor, 4: jitter
+constexpr u32 CACHE_VERSION = 5; // 2: vertex shaders take VSDepth, 3: hardware scissor, 4: jitter,
+                                  // 5: normalized FS configs, TEV and LUT scales as uniforms
 
 struct CacheHeader {
     u32 magic;
@@ -486,7 +487,7 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
                                                              bool has_color_attachment,
                                                              bool has_depth_attachment,
                                                              u8 motion_output) {
-    const Pica::Shader::FSConfig fs_config{regs};
+    const Pica::Shader::FSConfig fs_config{regs, true, accurate_color_truncation};
     MSL::MetalFSConfig metal_config{};
     // The game's motion vectors only go with a color attachment (and not into shadow maps).
     metal_config.motion_output =

@@ -75,6 +75,52 @@ fragment float4 d24s8_to_rgba8_fs(BlitVOut in [[stage_in]], depth2d<float> depth
     uint4 components = uint4(stencil_val, (uint3(depth_val) >> uint3(24u, 16u, 8u)) & 0xFFu);
     return float4(components) / 255.0f;
 }
+
+// Reinterprets the bits of a RGB565 (0), RGB5A1 (1) or RGBA4 (2) surface as another of these
+// formats (Azahar's color16_reinterpret.frag). They are all stored as RGBA8 with the PICA's bits
+// repeated into the low bits, so the 16 bits are taken from the high bits of each channel and
+// laid out again. src_rect.xy holds the offset to add to the destination pixel to get the source
+// pixel.
+template <int SRC, int DST>
+float4 color16_reinterpret(BlitVOut in, texture2d<float> source, constant BlitParams& p) {
+    uint2 coord = uint2(int2(in.position.xy) + int2(p.src_rect.xy));
+    uint4 color = uint4(round(source.read(coord) * 255.0f));
+    uint raw;
+    if (SRC == 0) {
+        uint3 src = (color.rgb >> uint3(3u, 2u, 3u)) << uint3(11u, 5u, 0u);
+        raw = src.r | src.g | src.b;
+    } else if (SRC == 1) {
+        uint4 src = (color >> uint4(3u, 3u, 3u, 7u)) << uint4(11u, 6u, 1u, 0u);
+        raw = src.r | src.g | src.b | src.a;
+    } else {
+        uint4 src = (color >> 4u) << uint4(12u, 8u, 4u, 0u);
+        raw = src.r | src.g | src.b | src.a;
+    }
+    // Repeat the bits as the PICA does.
+    uint4 result;
+    if (DST == 0) {
+        uint3 dst = (uint3(raw) >> uint3(11u, 5u, 0u)) & uint3(0x1Fu, 0x3Fu, 0x1Fu);
+        result = uint4((dst << uint3(3u, 2u, 3u)) | (dst >> uint3(2u, 4u, 2u)), 255u);
+    } else if (DST == 1) {
+        uint4 dst = (uint4(raw) >> uint4(11u, 6u, 1u, 0u)) & uint4(0x1Fu, 0x1Fu, 0x1Fu, 0x1u);
+        result = uint4((dst.rgb << 3u) | (dst.rgb >> 2u), dst.a * 255u);
+    } else {
+        result = ((uint4(raw) >> uint4(12u, 8u, 4u, 0u)) & 0xFu) * 17u;
+    }
+    return float4(result) / 255.0f;
+}
+
+#define COLOR16_REINTERPRET(name, src, dst)                                                       \
+    fragment float4 name(BlitVOut in [[stage_in]], texture2d<float> source [[texture(0)]],       \
+                         constant BlitParams& p [[buffer(0)]]) {                                 \
+        return color16_reinterpret<src, dst>(in, source, p);                                      \
+    }
+COLOR16_REINTERPRET(rgb565_to_rgb5a1_fs, 0, 1)
+COLOR16_REINTERPRET(rgb565_to_rgba4_fs, 0, 2)
+COLOR16_REINTERPRET(rgb5a1_to_rgb565_fs, 1, 0)
+COLOR16_REINTERPRET(rgb5a1_to_rgba4_fs, 1, 2)
+COLOR16_REINTERPRET(rgba4_to_rgb565_fs, 2, 0)
+COLOR16_REINTERPRET(rgba4_to_rgb5a1_fs, 2, 1)
 )";
 
 /// Depth-stencil blits, requires stencil export support ([[stencil]]).

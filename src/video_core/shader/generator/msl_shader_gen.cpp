@@ -44,6 +44,11 @@ std::string FloatLiteral(f32 value) {
     return s + "f";
 }
 
+/// Scale of a lighting LUT (0 to 6 for d0, d1, sp, fr, rr, rg, rb), from the uniforms
+std::string LutScale(u32 lut) {
+    return fmt::format("fs.lighting_lut_scale[{}].{}", lut / 4, "xyzw"[lut % 4]);
+}
+
 bool IsPassThroughTevStage(const TevStageConfig& stage) {
     return (stage.color_op == TevStageConfig::Operation::Replace &&
             stage.alpha_op == TevStageConfig::Operation::Replace &&
@@ -95,6 +100,8 @@ struct LightSrc {
     packed_float3 spot_direction;
     float dist_atten_bias;
     float dist_atten_scale;
+    int dist_atten_enable;
+    int spot_atten_enable;
 };
 
 struct FSUniforms {
@@ -128,6 +135,8 @@ struct FSUniforms {
     float3 tex_lod_bias;
     float4 tex_border_color[3];
     float4 blend_color;
+    float4 lighting_lut_scale[2]; // d0, d1, sp, fr, rr, rg, rb
+    float4 tev_scale[3]; // Color and alpha multipliers of stages 2i and 2i+1
 };
 )";
 
@@ -1427,11 +1436,13 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += ");\n";
             }
 
-            out +=
-                fmt::format("        combiner_output = float4("
-                            "clamp(color_output_{} * {}.0f, float3(0.0f), float3(1.0f)), "
-                            "clamp(alpha_output_{} * {}.0f, 0.0f, 1.0f));\n",
-                            index, stage.GetColorMultiplier(), index, stage.GetAlphaMultiplier());
+            // The multipliers are uniforms (FSUniformData::tev_scale), not in the config.
+            const char* const scale = index % 2 == 0 ? "xy" : "zw";
+            out += fmt::format("        combiner_output = float4("
+                               "clamp(color_output_{0} * fs.tev_scale[{1}].{2}, float3(0.0f), "
+                               "float3(1.0f)), "
+                               "clamp(alpha_output_{0} * fs.tev_scale[{1}].{3}, 0.0f, 1.0f));\n",
+                               index, index / 2, scale[0], scale[1]);
         }
 
         out += "        combiner_buffer = next_combiner_buffer;\n";
@@ -1700,38 +1711,33 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += "        clamp_highlights = sign(dot_product);\n";
             }
 
-            // If enabled, compute spot light attenuation value
-            std::string spot_atten = "1.0f";
-            if (light_config.spot_atten_enable &&
-                LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
-                const std::string value = get_lut_value(
-                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
-                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
-                spot_atten =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_sp.GetScale()), value);
-            }
-
-            // If enabled, compute distance attenuation value
-            std::string dist_atten = "1.0f";
-            if (light_config.dist_atten_enable) {
+            // The light's attenuation once (it was looked up twice, for the diffuse and the
+            // specular sum), and nothing more for a light that does not reach this pixel: a game
+            // with many local lights (Luigi's Mansion has 8) did all of their lookups everywhere.
+            // Whether the distance and spot attenuation are on is a uniform of the light
+            // (FSUniformData::LightSrc), so is the spot LUT's scale.
+            {
                 const std::string index = fmt::format("clamp({0}.dist_atten_scale * light_distance "
                                                       "+ {0}.dist_atten_bias, 0.0f, 1.0f)",
                                                       light_src);
                 const auto sampler = LightingRegs::DistanceAttenuationSampler(light_config.num);
-                dist_atten = fmt::format("LookupLightingLUTUnsigned({}, {})",
-                                         static_cast<u32>(sampler), index);
+                out += fmt::format("        light_atten = {0}.dist_atten_enable != 0 ? "
+                                   "LookupLightingLUTUnsigned({1}, {2}) : 1.0f;\n",
+                                   light_src, static_cast<u32>(sampler), index);
             }
-
-            // The light's attenuation once (it was looked up twice, for the diffuse and the
-            // specular sum), and nothing more for a light that does not reach this pixel: a game
-            // with many local lights (Luigi's Mansion has 8) did all of their lookups everywhere.
-            const bool attenuated = dist_atten != "1.0f" || spot_atten != "1.0f";
-            if (attenuated) {
-                out += fmt::format("        light_atten = {} * {};\n", dist_atten, spot_atten);
-                dist_atten = "light_atten";
-                spot_atten = "1.0f";
+            if (LightingRegs::IsLightingSamplerSupported(
+                    lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
+                const std::string value = get_lut_value(
+                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
+                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
+                out += fmt::format("        if ({}.spot_atten_enable != 0) {{\n"
+                                   "            light_atten *= {} * {};\n"
+                                   "        }}\n",
+                                   light_src, LutScale(2), value);
             }
+            const std::string dist_atten = "light_atten";
+            const std::string spot_atten = "1.0f";
+            const bool attenuated = true;
             // Fresnel (it does not depend on the attenuation).
             // Note: only the last entry in the light slots applies the Fresnel factor
             if (light_index == lighting.src_num - 1 && lighting.lut_fr.enable &&
@@ -1741,7 +1747,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
                                   lighting.lut_fr.type, lighting.lut_fr.abs_input);
-                value = fmt::format("({} * {})", FloatLiteral(lighting.lut_fr.GetScale()), value);
+                value = fmt::format("({} * {})", LutScale(3), value);
 
                 // Enabled for diffuse lighting alpha component
                 if (lighting.enable_primary_alpha) {
@@ -1772,8 +1778,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 const std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Distribution0, light_config.num,
                                   lighting.lut_d0.type, lighting.lut_d0.abs_input);
-                d0_lut_value =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_d0.GetScale()), value);
+                d0_lut_value = fmt::format("({} * {})", LutScale(0), value);
             }
             std::string specular_0 = fmt::format("({} * {}.specular_0)", d0_lut_value, light_src);
             if (light_config.geometric_factor_0) {
@@ -1782,25 +1787,25 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
 
             const auto write_reflect = [&](const LutConfig& lut,
                                            LightingRegs::LightingSampler sampler, char component,
-                                           std::string_view fallback) {
+                                           std::string_view fallback, u32 scale_index) {
                 if (lut.enable &&
                     LightingRegs::IsLightingSamplerSupported(lighting.config, sampler)) {
                     std::string value =
                         get_lut_value(sampler, light_config.num, lut.type, lut.abs_input);
-                    value = fmt::format("({} * {})", FloatLiteral(lut.GetScale()), value);
+                    value = fmt::format("({} * {})", LutScale(scale_index), value);
                     out += fmt::format("        refl_value.{} = {};\n", component, value);
                 } else {
                     out += fmt::format("        refl_value.{} = {};\n", component, fallback);
                 }
             };
             // If enabled, lookup ReflectRed value, otherwise, 1.0 is used
-            write_reflect(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed, 'r', "1.0f");
+            write_reflect(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed, 'r', "1.0f", 4);
             // If enabled, lookup ReflectGreen value, otherwise, ReflectRed value is used
             write_reflect(lighting.lut_rg, LightingRegs::LightingSampler::ReflectGreen, 'g',
-                          "refl_value.r");
+                          "refl_value.r", 5);
             // If enabled, lookup ReflectBlue value, otherwise, ReflectRed value is used
             write_reflect(lighting.lut_rb, LightingRegs::LightingSampler::ReflectBlue, 'b',
-                          "refl_value.r");
+                          "refl_value.r", 6);
 
             // Specular 1 component
             std::string d1_lut_value = "1.0f";
@@ -1811,8 +1816,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 const std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Distribution1, light_config.num,
                                   lighting.lut_d1.type, lighting.lut_d1.abs_input);
-                d1_lut_value =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_d1.GetScale()), value);
+                d1_lut_value = fmt::format("({} * {})", LutScale(1), value);
             }
             std::string specular_1 =
                 fmt::format("({} * refl_value * {}.specular_1)", d1_lut_value, light_src);
@@ -1960,6 +1964,26 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                                get_factor(config.framebuffer.requested_alpha_blend.src_factor),
                                get_factor(config.framebuffer.requested_alpha_blend.dst_factor));
         }
+    }
+
+    // The PICA truncates the color to the bits of a 16 bit color buffer, the GPU rounds it. The
+    // truncation is done here, with the high bits repeated into the low ones as the PICA stores
+    // them, so the GPU's rounding changes nothing (games that reinterpret those buffers between
+    // formats need the exact bits, FramebufferConfig::truncate_color).
+    void WriteColorTruncation() {
+        if (!config.framebuffer.truncate_color) {
+            return;
+        }
+        const auto factors = config.framebuffer.GetColorTruncation();
+        const auto vec4 = [](const std::array<u32, 4>& v) {
+            return fmt::format("float4({}.0f, {}.0f, {}.0f, {}.0f)", v[0], v[1], v[2], v[3]);
+        };
+        out += fmt::format(
+            "        float4 color_field = floor(round(combiner_output * 255.0f) / {});\n",
+            vec4(factors.divisor));
+        out += fmt::format("        combiner_output = (color_field * {} + floor(color_field / "
+                           "{})) / 255.0f;\n",
+                           vec4(factors.multiplier), vec4(factors.low_divisor));
     }
 
     void WriteLogicOp() {
@@ -2206,6 +2230,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Round the final fragment color to maintain the PICA's 8 bits of precision
             out += "        combiner_output = byteround(combiner_output);\n";
             WriteBlending();
+            WriteColorTruncation();
             out += "        fs_out.color = combiner_output;\n";
             WriteLogicOp();
         }

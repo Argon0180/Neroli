@@ -195,8 +195,8 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
     if (src_format == PixelFormat::D24S8 && dst_format == PixelFormat::RGBA8) {
         return blit_helper.ConvertDS24S8ToRGBA8(source, dest, copy);
-    } else if (src_format == PixelFormat::RGBA4 && dst_format == PixelFormat::RGB5A1) {
-        return blit_helper.ConvertRGBA4ToRGB5A1(source, dest, copy);
+    } else if (blit_helper.ReinterpretColor16(source, dest, copy)) {
+        return true;
     }
 
     LOG_WARNING(Render_OpenGL, "Unimplemented reinterpretation {}({:#x}) -> {}({:#x})",
@@ -570,6 +570,26 @@ void Surface::Download(const VideoCore::BufferTextureCopy& download,
 
     glPixelStorei(GL_PACK_ROW_LENGTH, 0);
 }
+
+#ifdef ENABLE_SURFACE_VIEWER
+void Surface::DownloadScaledForDebug(const VideoCore::BufferTextureCopy& download,
+                                     const VideoCore::StagingData& staging) {
+    const DebugScope scope(*runtime, Common::Vec4f{}, "Surface::DownloadScaledForDebug");
+
+    OpenGLState state = OpenGLState::GetCurState();
+    state.scissor.enabled = false;
+    state.draw.read_framebuffer = runtime->read_fbos[FboIndex(type)].handle;
+    state.Apply();
+
+    // Handle 1 is the upscaled texture
+    Attach(GL_READ_FRAMEBUFFER, download.texture_level, 0, 1);
+
+    const auto& tuple = runtime->GetFormatTuple(pixel_format);
+    const auto rect = download.texture_rect;
+    glReadPixels(rect.left, rect.bottom, rect.GetWidth(), rect.GetHeight(), tuple.format,
+                 tuple.type, staging.mapped.data());
+}
+#endif
 
 bool Surface::DownloadWithoutFbo(const VideoCore::BufferTextureCopy& download,
                                  const VideoCore::StagingData& staging) {

@@ -6,6 +6,9 @@
 #include <bit>
 #include <cstddef>
 #include <cstring>
+#include <optional>
+#include <utility>
+#include <boost/container/small_vector.hpp>
 #include "common/alignment.h"
 #include "common/hash.h"
 #include "common/literals.h"
@@ -129,6 +132,7 @@ void RasterizerMetal::LoadDefaultDiskResources(
     }
     // The accurate multiplication of the setting or of a game hack (GPU::ApplyPerProgramSettings).
     pipeline_cache.SetAccurateMul(accurate_mul);
+    pipeline_cache.SetAccurateColorTruncation(accurate_color_truncation);
     pipeline_cache.LoadDiskCache(program_id, stop_loading, callback);
     if (callback) {
         callback(VideoCore::LoadCallbackStage::Complete, 0, 0, "");
@@ -1222,29 +1226,48 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         }
     }
 
-    // Clamp the scissor to the render area.
-    u32 scissor_x = std::min(draw_rect.left, target.width);
-    u32 scissor_y = std::min(draw_rect.bottom, target.height);
-    u32 scissor_w = std::min(draw_rect.GetWidth(), target.width - scissor_x);
-    u32 scissor_h = std::min(draw_rect.GetHeight(), target.height - scissor_y);
-    // The PICA scissor test keeping the pixels inside the box is the GPU's own scissor
-    // rectangle (the fragment shaders leave it out, see MetalFSConfig::hardware_scissor). A
-    // discard in the fragment shader kept the GPU from skipping hidden pixels.
-    if (GetQualityOptions().draw_optimizations &&
-        regs.rasterizer.scissor_test.mode.Value() == Pica::RasterizerRegs::ScissorMode::Include) {
-        const s64 x1 = std::max<s64>(scissor_x, fs_data.scissor_x1);
-        const s64 y1 = std::max<s64>(scissor_y, fs_data.scissor_y1);
-        const s64 x2 = std::min<s64>(static_cast<s64>(scissor_x) + scissor_w, fs_data.scissor_x2);
-        const s64 y2 = std::min<s64>(static_cast<s64>(scissor_y) + scissor_h, fs_data.scissor_y2);
-        if (x2 <= x1 || y2 <= y1) {
-            return true;
+    // The scissor rectangle of a placement of the viewport: its part of the render area. The
+    // PICA scissor test keeping the pixels inside the box is the GPU's own scissor rectangle (the
+    // fragment shaders leave it out, see MetalFSConfig::hardware_scissor). A discard in the
+    // fragment shader kept the GPU from skipping hidden pixels.
+    const bool hardware_scissor =
+        GetQualityOptions().draw_optimizations &&
+        regs.rasterizer.scissor_test.mode.Value() == Pica::RasterizerRegs::ScissorMode::Include;
+    const auto clip = [&](const Common::Rectangle<u32>& rect) -> std::optional<MTLScissorRect> {
+        u32 x = std::min(rect.left, target.width);
+        u32 y = std::min(rect.bottom, target.height);
+        u32 w = std::min(rect.GetWidth(), target.width - x);
+        u32 h = std::min(rect.GetHeight(), target.height - y);
+        if (hardware_scissor) {
+            const s64 x1 = std::max<s64>(x, fs_data.scissor_x1);
+            const s64 y1 = std::max<s64>(y, fs_data.scissor_y1);
+            const s64 x2 = std::min<s64>(static_cast<s64>(x) + w, fs_data.scissor_x2);
+            const s64 y2 = std::min<s64>(static_cast<s64>(y) + h, fs_data.scissor_y2);
+            if (x2 <= x1 || y2 <= y1) {
+                return std::nullopt;
+            }
+            x = static_cast<u32>(x1);
+            y = static_cast<u32>(y1);
+            w = static_cast<u32>(x2 - x1);
+            h = static_cast<u32>(y2 - y1);
         }
-        scissor_x = static_cast<u32>(x1);
-        scissor_y = static_cast<u32>(y1);
-        scissor_w = static_cast<u32>(x2 - x1);
-        scissor_h = static_cast<u32>(y2 - y1);
+        if (w == 0 || h == 0) {
+            return std::nullopt;
+        }
+        return MTLScissorRect{x, y, w, h};
+    };
+    // The PICA's viewport wraps around (FramebufferHelper::Placements): a viewport reaching past
+    // the coordinate range lands on the framebuffer again from the other side. The draw is made
+    // once for every placement that reaches the render area, nearly always one. The first is
+    // the one the motion and jitter work with.
+    boost::container::small_vector<std::pair<VideoCore::ViewportInfo, MTLScissorRect>, 4>
+        placements;
+    for (const auto& placement : fb_helper.Placements()) {
+        if (const auto scissor = clip(placement.draw_rect)) {
+            placements.emplace_back(placement.viewport, *scissor);
+        }
     }
-    if (scissor_w == 0 || scissor_h == 0) {
+    if (placements.empty()) {
         return true;
     }
 
@@ -1303,7 +1326,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const auto blend_color = PicaToMTL::ColorRGBA8(output_merger.blend_const.raw);
     const std::array<f32, 4> blend_color_array{blend_color.x, blend_color.y, blend_color.z,
                                                blend_color.w};
-    const auto viewport = fb_helper.Viewport();
+    const auto& viewport = placements[0].first;
     const MTLViewport mtl_viewport{
         .originX = static_cast<double>(viewport.x),
         .originY = static_cast<double>(viewport.y),
@@ -1312,7 +1335,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         .znear = 0.0,
         .zfar = 1.0,
     };
-    const MTLScissorRect mtl_scissor{scissor_x, scissor_y, scissor_w, scissor_h};
+    const MTLScissorRect mtl_scissor = placements[0].second;
     if (!cache.state_valid || winding != cache.winding) {
         [encoder setFrontFacingWinding:winding];
         cache.winding = winding;
@@ -1471,22 +1494,62 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         NoteHardwareDraw(hw_draw->direct ? 0 : (regs.lighting.disable.Value() == 0 ? 1 : 2),
                          hw_draw->direct ? regs.pipeline.num_vertices : hw_draw->vertex_count);
     }
-    if (hw_draw && hw_draw->direct) {
-        const MTLPrimitiveType primitive =
-            hw_draw->strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
-        if (hw_draw->is_indexed) {
-            [encoder drawIndexedPrimitives:primitive
-                                indexCount:regs.pipeline.num_vertices
-                                 indexType:MTLIndexTypeUInt16
-                               indexBuffer:vertex_buffer.Handle()
-                         indexBufferOffset:hw_draw->data_offset + hw_draw->layout.index_offset];
+    const auto draw = [&] {
+        if (hw_draw && hw_draw->direct) {
+            const MTLPrimitiveType primitive =
+                hw_draw->strip ? MTLPrimitiveTypeTriangleStrip : MTLPrimitiveTypeTriangle;
+            if (hw_draw->is_indexed) {
+                [encoder
+                    drawIndexedPrimitives:primitive
+                               indexCount:regs.pipeline.num_vertices
+                                indexType:MTLIndexTypeUInt16
+                              indexBuffer:vertex_buffer.Handle()
+                        indexBufferOffset:hw_draw->data_offset + hw_draw->layout.index_offset];
+            } else {
+                [encoder drawPrimitives:primitive
+                            vertexStart:regs.pipeline.vertex_offset
+                            vertexCount:regs.pipeline.num_vertices];
+            }
         } else {
-            [encoder drawPrimitives:primitive
-                        vertexStart:regs.pipeline.vertex_offset
-                        vertexCount:regs.pipeline.num_vertices];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle
+                        vertexStart:0
+                        vertexCount:vertex_count];
         }
-    } else {
-        [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertex_count];
+    };
+    draw();
+    // The other placements of a wrapped viewport: the same draw at another place.
+    for (std::size_t i = 1; i < placements.size(); ++i) {
+        const auto& [other, scissor] = placements[i];
+        const MTLViewport other_viewport{
+            .originX = static_cast<double>(other.x),
+            .originY = static_cast<double>(other.y),
+            .width = static_cast<double>(other.width),
+            .height = static_cast<double>(other.height),
+            .znear = 0.0,
+            .zfar = 1.0,
+        };
+        [encoder setViewport:other_viewport];
+        [encoder setScissorRect:scissor];
+        cache.viewport = other_viewport;
+        cache.scissor = scissor;
+        // The motion shaders map the positions of the frame before with the viewport too.
+        const std::array<f32, 4> motion_viewport{
+            static_cast<f32>(other_viewport.width * 0.5),
+            static_cast<f32>(other_viewport.height * 0.5),
+            static_cast<f32>(other_viewport.originX + other_viewport.width * 0.5),
+            static_cast<f32>(other_viewport.originY + other_viewport.height * 0.5)};
+        if (hw_draw && hw_draw->motion) {
+            hw_motion.viewport = {motion_viewport[0], motion_viewport[1], motion_viewport[2],
+                                  motion_viewport[3]};
+            [encoder setVertexBytes:&hw_motion
+                             length:sizeof(hw_motion)
+                            atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
+        } else if (!hw_draw && uses_previous) {
+            [encoder setVertexBytes:motion_viewport.data()
+                             length:sizeof(motion_viewport)
+                            atIndex:MSL::VS_BUFFER_MOTION_VIEWPORT];
+        }
+        draw();
     }
     Stats().draws.fetch_add(1, std::memory_order_relaxed);
     scheduler.NoteDraw();
