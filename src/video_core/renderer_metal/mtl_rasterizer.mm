@@ -1294,6 +1294,9 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
     const f32 half_width = static_cast<f32>(mtl_viewport.width * 0.5);
     const f32 half_height = static_cast<f32>(mtl_viewport.height * 0.5);
     const bool jittered = jitter && half_width > 0.0f && half_height > 0.0f;
+    if (jittered) {
+        jitter_viewport = {half_width * 2.0f, half_height * 2.0f};
+    }
     const MSL::VSDepthData depth_data{
         .scale = depth_in_vs ? fs_data.depth_scale : 0.0f,
         .offset = depth_in_vs ? fs_data.depth_offset : 0.0f,

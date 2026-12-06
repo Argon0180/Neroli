@@ -3628,6 +3628,24 @@ void RendererMetal::ApplyTemporalAA() {
     taa_source = color;
     taa_frame = frame;
     screen.texture = taa_output;
+    if (taa_frames % 300 == 0) {
+        // Every number the jitter goes through on its way to MetalFX: drawn with jitter (pixels
+        // of the render target, the game's viewport there), the depth (the render target) and
+        // the picture's part of it, and what MetalFX gets (pixels of the picture).
+        const auto viewport = rasterizer.JitterViewport();
+        const auto target = screen.scene_color;
+        LOG_INFO(Render,
+                 "Temporal anti-aliasing jitter: drawn ({:.3f}, {:.3f}) in a {:.0f}x{:.0f} "
+                 "viewport of a {}x{} target; depth {}x{} motion {}x{}; picture {}x{} at u "
+                 "{:.4f}-{:.4f} v {:.4f}-{:.4f} of it, depth u {:.4f}-{:.4f} v {:.4f}-{:.4f} "
+                 "(su {:.4f}, sv {:.4f}, {}reversed); MetalFX gets ({:.3f}, {:.3f}) at {}%",
+                 jitter[0], jitter[1], viewport[0], viewport[1], target ? target.width : 0,
+                 target ? target.height : 0, screen.depth.width, screen.depth.height,
+                 screen.motion.width, screen.motion.height, color.width, color.height, t.top,
+                 t.bottom, t.left, t.right, d.top, d.bottom, d.left, d.right, su, sv,
+                 screen.depth_reversed ? "" : "not ", jitter_share * jitter_x,
+                 jitter_share * jitter_y, options.temporal_aa_jitter_percent);
+    }
     if (++taa_frames + taa_skipped >= 600) {
         LOG_INFO(Render, "Temporal anti-aliasing: {} of the last {} frames (the others had no "
                          "depth or motion of the game)",

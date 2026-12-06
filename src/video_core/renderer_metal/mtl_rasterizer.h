@@ -245,6 +245,11 @@ public:
     std::array<f32, 2> FrameJitter() const {
         return frame_jitter;
     }
+    /// The viewport (width, height, in pixels of the render target) of the last draw that got
+    /// the jitter: what the jitter's pixels are pixels of (for the temporal anti-aliasing log).
+    std::array<f32, 2> JitterViewport() const {
+        return jitter_viewport;
+    }
     /// Frames ended with the game's motion vectors on (a new one at each EndOverlayFrame that
     /// ended a frame with draws).
     u64 MotionFrame() const {
@@ -402,6 +407,7 @@ private:
     std::array<f32, 2> temporal_jitter{};
     std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
     bool jitter_paused = false;        ///< PauseJitter
+    std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
     std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
     id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
