@@ -745,6 +745,66 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
             jitter = (scene_now || scene_before) && !(overlay_draw && scene_now);
         }
     }
+    // A depth buffer keeps one jitter from clear to clear: a draw testing against depth drawn
+    // with another shift fails its test in whole triangles where it should pass (an equal or
+    // less-equal test of a second pass over the same mesh). Pokemon Y's battle models lost
+    // patches of their bodies, the background showing through, every few frames. So what is
+    // drawn testing the depth takes the jitter of the draws that wrote it: a depth-only pass
+    // (none of its own, it has no color), a draw pasting a jittered picture (none either), and
+    // draws after the picture's jitter moved on (the top screen copied out midway).
+    draw_jitter = temporal_jitter;
+    if (GetQualityOptions().temporal_jitter && has_depth) {
+        id<MTLTexture> depth = framebuffer->Attachment(SurfaceType::Depth);
+        void* const key = (__bridge void*)depth;
+        const u64 cleared = scheduler.DepthClears(depth);
+        using CompareFunc = Pica::FramebufferRegs::CompareFunc;
+        const CompareFunc func = output_merger.depth_test_func.Value();
+        const bool tests = output_merger.depth_test_enable != 0 && func != CompareFunc::Always &&
+                           func != CompareFunc::Never;
+        DepthJitter* entry = nullptr;
+        for (auto& candidate : depth_jitters) {
+            if (candidate.depth == key) {
+                entry = &candidate;
+                break;
+            }
+        }
+        const bool current =
+            entry != nullptr && entry->cleared == cleared && entry->picture + 2 >= picture_frame;
+        if (current && (tests || write_depth_fb)) {
+            if (entry->jittered != jitter || (jitter && entry->value != temporal_jitter)) {
+                const std::size_t reason = !has_color                  ? 0
+                                           : samples_jittered          ? 1
+                                           : jitter && entry->jittered ? 2
+                                                                       : 3;
+                depth_jitter_fixes[reason]++;
+            }
+            if (has_color) {
+                entry->wanted |= jitter;
+            }
+            jitter = entry->jittered;
+            draw_jitter = entry->value;
+        } else if (write_depth_fb) {
+            // The first draw into it since its clear. Drawing only depth, it has no jitter of
+            // its own: that the color draws over it wanted before (a depth pre-pass of the
+            // jittered scene).
+            const bool jittered = has_color ? jitter : entry != nullptr && entry->wanted;
+            if (entry == nullptr) {
+                entry = &depth_jitters[0];
+                for (auto& candidate : depth_jitters) {
+                    if (candidate.picture < entry->picture) {
+                        entry = &candidate;
+                    }
+                }
+            }
+            *entry = {.depth = key,
+                      .cleared = cleared,
+                      .picture = picture_frame,
+                      .jittered = jittered,
+                      .wanted = has_color && jitter,
+                      .value = temporal_jitter};
+            jitter = jittered;
+        }
+    }
     if ((jitter || samples_jittered) && has_color && !shadow_rendering) {
         // Pictures with the jitter in them this frame (samples_jittered): drawn with it, or made
         // from such a picture (a bloom: the scene shrunk and blurred, pasted back over it, which
@@ -1302,8 +1362,8 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         .offset = depth_in_vs ? fs_data.depth_offset : 0.0f,
         .enabled = depth_in_vs ? 1u : 0u,
         .w_buffer = conservative_depth ? 1u : 0u,
-        .jitter_x = jittered ? temporal_jitter[0] / half_width : 0.0f,
-        .jitter_y = jittered ? -temporal_jitter[1] / half_height : 0.0f,
+        .jitter_x = jittered ? draw_jitter[0] / half_width : 0.0f,
+        .jitter_y = jittered ? -draw_jitter[1] / half_height : 0.0f,
     };
     if (!cache.depth_valid || cache.depth.enabled != depth_data.enabled) {
         [encoder setDepthClipMode:depth_in_vs ? MTLDepthClipModeClamp : MTLDepthClipModeClip];
@@ -1895,11 +1955,15 @@ bool RasterizerMetal::EndOverlayFrame() {
                  "Temporal jitter over {} pictures: the top screen's buffer {} draws ({} jittered, "
                  "{} with depth, {} pasting a rendered picture, {} of them one with the jitter); "
                  "other buffers {} draws ({} jittered, {} with depth, {} pasting, {} of jittered "
-                 "ones), jittered ones:{}",
+                 "ones), jittered ones:{}; draws that took the jitter of their depth buffer: {} "
+                 "drawing only depth, {} pasting a jittered picture, {} after the jitter moved on "
+                 "(picture copied out midway), {} other",
                  jitter_stats_frames, top.draws, top.jittered, top.depth, top.pastes,
                  top.pastes_of_jittered, other.draws, other.jittered, other.depth, other.pastes,
-                 other.pastes_of_jittered, sizes.empty() ? " none" : sizes);
+                 other.pastes_of_jittered, sizes.empty() ? " none" : sizes, depth_jitter_fixes[0],
+                 depth_jitter_fixes[1], depth_jitter_fixes[2], depth_jitter_fixes[3]);
         jitter_stats = {};
+        depth_jitter_fixes = {};
         jitter_other_sizes = {};
         jitter_stats_frames = 0;
     }

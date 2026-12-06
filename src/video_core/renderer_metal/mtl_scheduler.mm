@@ -731,6 +731,7 @@ void Scheduler::ClearColor(id<MTLTexture> texture, u32 level, u32 slice, MTLClea
 
 void Scheduler::ClearDepthStencil(id<MTLTexture> texture, u32 level, bool stencil, double depth,
                                   u32 stencil_value) {
+    NoteDepthClear(texture);
     if (GetQualityOptions().draw_optimizations && render_encoder != nil && has_render_target &&
         current_target.depth == texture && current_target.depth_level == level &&
         (!stencil || current_target.has_stencil) && !HasPendingClearOn(texture)) {
@@ -843,6 +844,7 @@ void Scheduler::ClearColorRect(id<MTLTexture> texture, u32 level, u32 slice,
 void Scheduler::ClearDepthStencilRect(id<MTLTexture> texture, u32 level, bool stencil,
                                       const Common::Rectangle<u32>& rect, double depth,
                                       u32 stencil_value) {
+    NoteDepthClear(texture);
     const PendingClear clear{.texture = texture,
                              .level = level,
                              .is_depth = true,

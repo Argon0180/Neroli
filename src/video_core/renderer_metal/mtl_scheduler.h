@@ -308,6 +308,13 @@ public:
                                const Common::Rectangle<u32>& rect, double depth,
                                u32 stencil_value);
 
+    /// A number that changes each time the depth texture is cleared (whole or a rectangle): the
+    /// rasterizer keeps one temporal jitter for what is drawn into a depth buffer between clears.
+    u64 DepthClears(id<MTLTexture> texture) const {
+        const auto it = depth_clears.find((__bridge void*)texture);
+        return it == depth_clears.end() ? 0 : it->second;
+    }
+
     /// Names the next utility pass (BeginRendering with a descriptor) in the render pass
     /// statistics, so they say what asked for it. Utility passes draw their own quad, which is not
     /// counted as a draw of the game.
@@ -397,6 +404,15 @@ private:
                        bool cleared);
 
 private:
+    void NoteDepthClear(id<MTLTexture> texture) {
+        if (depth_clears.size() > 256) {
+            depth_clears.clear(); // Textures let go of; their clears start over
+        }
+        depth_clears[(__bridge void*)texture] = ++depth_clear_serial;
+    }
+    std::unordered_map<void*, u64> depth_clears; ///< DepthClears
+    u64 depth_clear_serial = 0;
+
     /// Per depth texture level: the last pass stored it (see NoteDepthPass).
     std::unordered_map<std::uintptr_t, bool> depth_stored;
     id<MTLCommandQueue> queue;

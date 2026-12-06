@@ -413,6 +413,23 @@ private:
     bool drew_jitter_target = false;                 ///< This frame drew into one of them
     u64 picture_frame = 0;                           ///< PictureFrame
     u32 jitter_index = 0;
+    /// One temporal jitter per depth buffer from clear to clear (Draw): what is drawn testing
+    /// its depth takes the jitter of the draws that wrote it, whatever its own would be.
+    struct DepthJitter {
+        void* depth = nullptr;
+        u64 cleared = 0; ///< Scheduler::DepthClears when it was first written
+        u64 picture = 0; ///< picture_frame then
+        bool jittered = false;
+        bool wanted = false; ///< The color draws over it would have had the jitter
+        std::array<f32, 2> value{};
+    };
+    std::array<DepthJitter, 8> depth_jitters{};
+    /// Draws that took the jitter of their depth buffer instead of their own, for the log
+    /// (EndOverlayFrame): drawing only depth, pasting a jittered picture, after the picture's
+    /// jitter moved on (copied out midway), any other reason.
+    std::array<u32, 4> depth_jitter_fixes{};
+    /// The jitter of this draw (temporal_jitter, or that of its depth buffer).
+    std::array<f32, 2> draw_jitter{};
     /// The draw samples one of scene_targets, or another rendered picture the size of its color
     /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
     bool samples_scene = false;
