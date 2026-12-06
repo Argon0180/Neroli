@@ -553,7 +553,10 @@ fragment float4 taa_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> rea
     if (m < 0.5f) {
         discard_fragment();
     }
-    return float4(real.sample(nearest_sampler, in.tex_coord).rgb, 1.0f);
+    // Filtered: with MetalFX Temporal the output is larger than the picture (at the same size
+    // this samples the texel centers, as nearest did).
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    return float4(real.sample(linear_sampler, in.tex_coord).rgb, 1.0f);
 }
 
 // Temporal anti-aliasing's output sharpened (cas_sharpen), pixel for pixel: MetalFX's temporal

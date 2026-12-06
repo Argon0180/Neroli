@@ -40,6 +40,10 @@ enum class UpscalerMode : int {
     /// MetalFX spatial upscaling: each screen is rendered at the game's internal resolution and
     /// scaled to its size on the display by the GPU's upscaler. Applies from the next frame.
     Spatial = 1,
+    /// MetalFX temporal upscaling of the top screen's 3D (with the game's motion and depth, and
+    /// the picture jittered from frame to frame: temporal anti-aliasing at the size the screen is
+    /// shown at); the other screens, and the top one without the game's motion, as Spatial.
+    Temporal = 2,
 };
 
 void SetUpscalerMode(UpscalerMode mode);

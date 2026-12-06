@@ -744,8 +744,10 @@ const char* ThermalStateName() {
     quality.wait_for_gpu = configuration.waitForGPU;
     quality.gpu_pass_timing = configuration.gpuPassTiming;
     quality.cost_probe = configuration.gpuCostProbe;
-    // Temporal anti-aliasing takes the jittered picture and the game's motion.
-    quality.temporal_aa = configuration.temporalAA && configuration.gameMotion;
+    // Temporal anti-aliasing takes the jittered picture and the game's motion. MetalFX Temporal
+    // upscaling is temporal anti-aliasing at the size the top screen is shown at.
+    quality.temporal_aa =
+        (configuration.temporalAA || configuration.upscaling == 2) && configuration.gameMotion;
     quality.temporal_jitter = configuration.temporalJitter || quality.temporal_aa;
     quality.temporal_aa_jitter_percent = static_cast<int>(configuration.taaJitterPercent);
     quality.temporal_aa_sharpness =
@@ -870,8 +872,9 @@ const char* ThermalStateName() {
     values.input_type = configuration.useMicrophone ? AudioCore::InputType::Custom
                                                     : AudioCore::InputType::Static;
     values.use_disk_shader_cache = configuration.diskShaderCache;
-    Metal::SetUpscalerMode(configuration.upscaling == 1 ? Metal::UpscalerMode::Spatial
-                                                        : Metal::UpscalerMode::Off);
+    Metal::SetUpscalerMode(configuration.upscaling == 2   ? Metal::UpscalerMode::Temporal
+                           : configuration.upscaling == 1 ? Metal::UpscalerMode::Spatial
+                                                          : Metal::UpscalerMode::Off);
     Metal::SetUpscaleFactor(static_cast<float>(configuration.upscaleFactorTenths) / 10.0f);
     Metal::SetSharpness(configuration.sharpPixels, static_cast<int>(configuration.sharpness));
     Metal::SetScreenStyle(static_cast<int>(configuration.sharpenMethod),

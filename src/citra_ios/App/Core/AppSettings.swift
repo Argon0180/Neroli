@@ -139,9 +139,16 @@ enum TextureCompressionOption: Int, CaseIterable, Identifiable {
 enum UpscalingOption: Int, CaseIterable, Identifiable {
     case off = 0
     case spatial = 1
+    case temporal = 2
 
     var id: Int { rawValue }
-    var title: String { self == .off ? "Off" : "MetalFX Spatial" }
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .spatial: return "MetalFX Spatial"
+        case .temporal: return "MetalFX Temporal"
+        }
+    }
 }
 
 /// Which camera of the device a camera of the 3DS shows. The values are the ones of AZConfiguration.

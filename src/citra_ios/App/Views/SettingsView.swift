@@ -446,7 +446,7 @@ struct GraphicsSettingsView: View {
                     set: { settings.taaSharpness = Int(($0 / 5).rounded()) * 5 }),
                     in: 0...100, step: 5)
             }
-            .disabled(!settings.temporalAA || !settings.gameMotion)
+            .disabled(!(settings.temporalAA || settings.upscaling == .temporal) || !settings.gameMotion)
             Picker("Anisotropic Filtering", selection: $settings.anisotropy) {
                 Text("Off").tag(1)
                 ForEach([2, 4, 8, 16], id: \.self) { Text("\($0)x").tag($0) }
@@ -509,7 +509,7 @@ struct GraphicsSettingsView: View {
         } header: {
             InfoHeader("Screen Scaling") {
                 HelpList([
-                    HelpItem("Upscaling", "MetalFX Spatial scales each screen up to the size it is shown at with Apple's GPU upscaler, which looks sharper than plain filtering and lets you use a lower Internal Resolution (1x or 2x) for the same picture. It applies to the next frame, no restart needed."),
+                    HelpItem("Upscaling", "MetalFX Spatial scales each screen up to the size it is shown at with Apple's GPU upscaler, which looks sharper than plain filtering and lets you use a lower Internal Resolution (1x or 2x) for the same picture. MetalFX Temporal does it for the top screen's 3D from several frames at once: the picture shifts by less than a pixel each frame and MetalFX puts the frames together with the game's motion and depth, which brings back real detail and smooths edges as well (it includes Temporal Anti-Aliasing, and TAA Sharpening applies). It needs Game Motion Vectors; without them, and for the bottom screen, it works as Spatial. MetalFX scales up to about 2x per side this way, the rest is filtered. It applies to the next frame, no restart needed."),
                     HelpItem("Scale", "How far it enlarges a screen (1.5x, 2x, ...); the result is then stretched to the size on the display. A lower scale costs less GPU time, Fit to Screen goes straight to the display size. Scales that would not enlarge the screen by at least a quarter use plain filtering."),
                     HelpItem("Linear Screen Filtering", "Smooths the screens when they are enlarged; off keeps hard pixels."),
                     HelpItem("Scaling Filter", "How a screen is enlarged: Bicubic and Lanczos keep edges crisper than Bilinear."),

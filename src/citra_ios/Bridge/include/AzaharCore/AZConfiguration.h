@@ -51,7 +51,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) NSInteger resolutionFactor;
 @property(nonatomic) BOOL linearFiltering;
 @property(nonatomic) NSInteger textureFilter;
-/// 0: off, 1: MetalFX spatial upscaling.
+/// 0: off, 1: MetalFX spatial upscaling, 2: MetalFX temporal upscaling of the top screen's 3D
+/// (needs gameMotion; the other screens spatial).
 @property(nonatomic) NSInteger upscaling;
 /// How far MetalFX scales, in tenths of the size a screen is drawn at (15 is 1.5x). 0: straight
 /// to the size on the display.
