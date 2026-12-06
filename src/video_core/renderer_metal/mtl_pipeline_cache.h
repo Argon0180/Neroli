@@ -50,7 +50,14 @@ struct PipelineKey {
     /// MSAA samples of the pass (RenderTarget::samples), 0 without MSAA so the keys of pipelines
     /// cached before MSAA existed stay the same.
     u8 samples;
-    u8 pad[2];
+    /// The game's motion vectors as color attachment 1 (RG16Float, see RenderTarget::motion):
+    /// 0 none, 1 written, 2 present but not written (draws without the output in such a pass),
+    /// 3 written blended by the shader's w (layers over the picture, MetalFSConfig::motion_output).
+    u8 motion;
+    /// The motion attachment is RGBA16Float (z: the depth of layers, for frame generation's depth,
+    /// see MetalFSConfig::motion_output) instead of RG16Float: only with the game's depth for
+    /// MetalFX (QualityOptions::frame_generation_depth), the only one that reads it.
+    u8 motion_wide;
 
     u64 Hash() const noexcept {
         return Common::ComputeHash64(this, sizeof(PipelineKey));
@@ -110,7 +117,7 @@ public:
     /// seen before. Compilation happens when a pipeline using it is built.
     ShaderHandle UseFragmentShader(const Pica::RegsInternal& regs,
                                    const Pica::Shader::UserConfig& user, bool has_color_attachment,
-                                   bool has_depth_attachment);
+                                   bool has_depth_attachment, u8 motion_output = 0);
 
     /**
      * Returns the hardware vertex program translated from the current PICA vertex shader. Returns
@@ -119,10 +126,14 @@ public:
      */
     ShaderHandle UseVertexShader(const Pica::RegsInternal& regs, Pica::ShaderSetup& setup);
 
-    /// The vertex program of the software vertex path.
-    const ShaderHandle& TrivialVertexShader() const {
-        return trivial_vertex_shader;
+    /// The vertex program of the software vertex path; with `motion` the one that also takes the
+    /// positions of the frame before (its pipelines have vs_hash 1).
+    const ShaderHandle& TrivialVertexShader(bool motion = false) const {
+        return motion ? trivial_motion_vertex_shader : trivial_vertex_shader;
     }
+
+    /// Whether the vertex shader of the game's motion vectors compiled.
+    bool MotionVertexShaderReady() const;
 
     /// Hash identifying a program, the value to store in PipelineKey::vs_hash/fs_hash.
     static u64 HashOf(const ShaderHandle& shader);
@@ -151,6 +162,11 @@ public:
      * that forces it (Ocarina of Time 3D). It cannot work with the full fast math of Fast Math in
      * Vertex Shaders, which is then left off for the game. Call before LoadDiskCache.
      */
+    /// Fragment shaders truncate the color to the bits of a 16 bit color buffer as the PICA does
+    /// (a game hack: games that reinterpret those buffers between formats).
+    void SetAccurateColorTruncation(bool accurate) {
+        accurate_color_truncation = accurate;
+    }
     void SetAccurateMul(bool accurate);
 
     void LoadDiskCache(u64 title_id, const std::atomic_bool& stop_loading,
@@ -200,9 +216,13 @@ private:
     MTLCompileOptions* fragment_compile_options; ///< Like compile_options, optionally fast math
     /// Vertex shaders multiply accurately (see SetAccurateMul), and with it never use fast math.
     bool accurate_mul{};
+    bool accurate_color_truncation{};
     bool VertexFastMath() const;
     bool fragment_quaternion_fix{};
     ShaderHandle trivial_vertex_shader;
+    ShaderHandle trivial_motion_vertex_shader;
+    /// vertex_descriptor with the positions of the frame before (attribute 8).
+    MTLVertexDescriptor* motion_vertex_descriptor = nil;
 
     // Only accessed from the GPU thread.
     std::unordered_map<u64, ShaderHandle> fragment_shaders;

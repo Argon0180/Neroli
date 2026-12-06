@@ -32,6 +32,7 @@ struct GameOverrides: Codable, Equatable {
     var vertexFastFunctions: Bool?
     var vertexFastMath: Bool?
     var cpuJIT: Bool?
+    var fastmem: Bool?
     var simulateGPUTimings: Bool?
     var gpuTimingPercent: Int?
     var gpuTimingMinMs: Int? // tenths of a ms; older saves held whole ms (under 100)
@@ -49,6 +50,13 @@ struct GameOverrides: Codable, Equatable {
     var frameGenerationBuffer: Bool?
     var frameGenerationDisplayPaced: Bool?
     var frameGenerationMetalFX: Bool?
+    var frameGenerationFlow: Bool?
+    var frameGenerationDepth: Bool?
+    var gameMotion: Bool?
+    /// Test: the share of the jitter temporal anti-aliasing gives MetalFX, in percent.
+    var taaJitterPercent: Int?
+    /// Sharpening of temporal anti-aliasing's output, in percent.
+    var taaSharpness: Int?
     var syncSpeedToDisplay: Bool?
     var pacingBufferMs: Int?
     var displaySync: Bool?
@@ -70,7 +78,9 @@ struct GameOverrides: Codable, Equatable {
     var preloadGame: Bool?
     var preloadGameCompressed: Bool?
     var hiddenSurfaceRemoval: Bool?
+    var earlyDiscard: Bool?
     var drawOptimizations: Bool?
+    var deferClears: Bool?
     var fastWBufferDepth: Bool?
     var antiAliasing: Int?
     var waitForGPU: Bool?
@@ -124,6 +134,7 @@ struct GameOverrides: Codable, Equatable {
         if let vertexFastFunctions { config.vertexFastFunctions = vertexFastFunctions }
         if let vertexFastMath { config.vertexFastMath = vertexFastMath }
         if let cpuJIT { config.useCPUJIT = cpuJIT }
+        if let fastmem { config.fastmem = fastmem }
         if let simulateGPUTimings { config.simulateGPUTimings = simulateGPUTimings }
         if let gpuTimingPercent { config.gpuTimingPercent = gpuTimingPercent }
         if let gpuTimingMinMs { config.gpuTimingMinMs = gpuTimingMinMs > 0 && gpuTimingMinMs < 100 ? gpuTimingMinMs * 10 : gpuTimingMinMs }
@@ -142,6 +153,11 @@ struct GameOverrides: Codable, Equatable {
         if let frameGenerationPause { config.frameGenerationPause = frameGenerationPause }
         if let frameGenerationBuffer { config.frameGenerationBuffer = frameGenerationBuffer }
         if let frameGenerationMetalFX { config.frameGenerationMetalFX = frameGenerationMetalFX }
+        if let frameGenerationFlow { config.frameGenerationFlow = frameGenerationFlow }
+        if let frameGenerationDepth { config.frameGenerationDepth = frameGenerationDepth }
+        if let gameMotion { config.gameMotion = gameMotion }
+        if let taaJitterPercent { config.taaJitterPercent = taaJitterPercent }
+        if let taaSharpness { config.taaSharpness = taaSharpness }
         if let syncSpeedToDisplay { config.syncSpeedToDisplay = syncSpeedToDisplay }
         if let pacingBufferMs { config.pacingBufferMs = pacingBufferMs }
         if let displaySync { config.displaySync = displaySync }
@@ -166,7 +182,9 @@ struct GameOverrides: Codable, Equatable {
         if let preloadGame { config.preloadGame = preloadGame }
         if let preloadGameCompressed { config.preloadGameCompressed = preloadGameCompressed }
         if let hiddenSurfaceRemoval { config.hiddenSurfaceRemoval = hiddenSurfaceRemoval }
+        if let earlyDiscard { config.earlyDiscard = earlyDiscard }
         if let drawOptimizations { config.drawOptimizations = drawOptimizations }
+        if let deferClears { config.deferClears = deferClears }
         if let fastWBufferDepth { config.fastWBufferDepth = fastWBufferDepth }
         if let antiAliasing { config.antiAliasing = antiAliasing }
         if let waitForGPU { config.waitForGPU = waitForGPU }

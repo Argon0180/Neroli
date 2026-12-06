@@ -101,6 +101,16 @@ extern NSErrorDomain const AZEmulatorErrorDomain;
 @property(nonatomic, readonly, nullable) NSString* thumbnailPath;
 @end
 
+/// The result of importing a save state file.
+@interface AZSaveStateImport : NSObject
+/// The slot the state went into (the first free numbered slot of its game), -1 when it could not
+/// be imported.
+@property(nonatomic, readonly) NSInteger slot;
+@property(nonatomic, readonly) uint64_t programID;
+/// Why it could not be imported.
+@property(nonatomic, readonly, nullable) NSString* message;
+@end
+
 /// A cheat of the running title.
 @interface AZCheat : NSObject
 @property(nonatomic, copy) NSString* name;
@@ -212,6 +222,10 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 /// Spread (standard deviation) of the time between frames reaching the display, in ms. Smooth
 /// motion needs this to be small, at 60 fps about 0.5 ms or less.
 @property(nonatomic, readonly) double paceJitterMilliseconds;
+/// Memory the app uses (its footprint, what iOS counts against its limit) and what iOS still lets it
+/// use before it is closed, in MiB. Read when asked: a system call, about a microsecond.
+@property(nonatomic, readonly) double memoryUsedMegabytes;
+@property(nonatomic, readonly) double memoryAvailableMegabytes;
 
 /// Called on the main thread when the emulated software asks for text.
 @property(nonatomic, copy, nullable) void (^onKeyboardRequest)(AZKeyboardRequest* request);
@@ -329,6 +343,15 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 + (NSArray<AZSaveStateEntry*>*)allSaveStates;
 /// Deletes one state and its picture. A state of the running game may be deleted too.
 + (BOOL)deleteSaveStateForProgram:(uint64_t)programID movie:(uint64_t)movieID slot:(NSInteger)slot;
+/// The file of a state, nil when there is none.
++ (nullable NSString*)saveStatePathForProgram:(uint64_t)programID
+                                        movie:(uint64_t)movieID
+                                         slot:(NSInteger)slot
+    NS_SWIFT_NAME(saveStatePath(forProgram:movie:slot:));
+/// Copies a state file (a .cst) into the first free numbered slot of the game it belongs to
+/// (read from the file). Refused, and nothing is kept, when the file is not a state, or was made
+/// by a version of the app that cannot load it.
++ (AZSaveStateImport*)importSaveStateAtPath:(NSString*)path NS_SWIFT_NAME(importSaveState(atPath:));
 
 // Cheats of the running title.
 

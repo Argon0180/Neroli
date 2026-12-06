@@ -473,7 +473,7 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 )") DECLARE_KEY(enable_realtime_audio) BOOST_HANA_STRING(R"(
 
 # Simulates whether headphones are plugged in to the emulated 3DS system
-# 0 (default): No, 1: Yes
+# 0: No, 1 (default): Yes
 )") DECLARE_KEY(simulate_headphones_plugged) BOOST_HANA_STRING(R"(
 
 # Output volume.
@@ -495,6 +495,13 @@ static const char* android_config_default_file_content = (BOOST_HANA_STRING(R"(
 # Which audio input device to use.
 # auto (default): Auto-select
 )") DECLARE_KEY(input_device) BOOST_HANA_STRING(R"(
+
+# Enable DSP LLE JIT
+# Translates the DSP code to native code instead of interpreting it, which makes LLE audio emulation
+# faster. Only used with LLE audio emulation.
+# 0: Off, 1: On (default)
+)") DECLARE_KEY(enable_dsp_lle_jit) BOOST_HANA_STRING(R"(
+
 
 [Data Storage]
 # Whether to create a virtual SD card.

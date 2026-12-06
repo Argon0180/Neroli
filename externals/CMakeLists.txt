@@ -142,6 +142,45 @@ if (IOS AND NOT USE_SYSTEM_OAKNUT AND NOT USE_SYSTEM_DYNARMIC)
         azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
                            ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-precompile.patch)
     endif()
+    # Fastmem (src/core/fastmem_arena.h): the exception handler that catches the faults of fastmem
+    # accesses is only set up for a JIT that uses fastmem, and one that can not be set up leaves
+    # fastmem off instead of stopping the app. After the patches above (same files).
+    azahar_apply_patch(${CMAKE_CURRENT_SOURCE_DIR}/dynarmic
+                       ${CMAKE_CURRENT_SOURCE_DIR}/patches/dynarmic-ios-fastmem.patch)
+    # dynarmic generates its Mach exception server from mach/mach_exc.defs, which the iOS SDK
+    # lacks; without it there is no fastmem. The definitions are the same on every Apple
+    # system, so the macOS SDK's copy on the build machine is used.
+    if (NOT MACH_EXC_DEFS_DIR)
+        execute_process(COMMAND xcrun --sdk macosx --show-sdk-path
+                        OUTPUT_VARIABLE azahar_macos_sdk OUTPUT_STRIP_TRAILING_WHITESPACE
+                        RESULT_VARIABLE azahar_macos_sdk_result ERROR_QUIET)
+        set(azahar_defs "${azahar_macos_sdk}/usr/include/mach/mach_exc.defs")
+        if (azahar_macos_sdk_result EQUAL 0 AND EXISTS "${azahar_defs}")
+            # dynarmic runs mig with these files and stops the configuration when it fails, so
+            # the same commands are tried here first; fastmem stays off if they fail.
+            set(azahar_mig_dir "${CMAKE_CURRENT_BINARY_DIR}/mig_test")
+            file(MAKE_DIRECTORY "${azahar_mig_dir}")
+            set(azahar_mig_ok TRUE)
+            foreach(azahar_mig_arch x86_64 arm64)
+                execute_process(COMMAND mig -arch ${azahar_mig_arch}
+                                        -user "${azahar_mig_dir}/u.c" -header "${azahar_mig_dir}/u.h"
+                                        -server "${azahar_mig_dir}/s.c"
+                                        -sheader "${azahar_mig_dir}/s.h" "${azahar_defs}"
+                                WORKING_DIRECTORY "${azahar_mig_dir}"
+                                RESULT_VARIABLE azahar_mig_result OUTPUT_QUIET ERROR_QUIET)
+                if (NOT azahar_mig_result EQUAL 0)
+                    set(azahar_mig_ok FALSE)
+                endif()
+            endforeach()
+            if (azahar_mig_ok)
+                set(MACH_EXC_DEFS_DIR "${azahar_macos_sdk}/usr/include" CACHE PATH
+                    "Directory with mach/mach_exc.defs (dynarmic's exception handler)" FORCE)
+                message(STATUS "Fastmem: mach_exc.defs from ${MACH_EXC_DEFS_DIR}")
+            else()
+                message(WARNING "Fastmem: mig failed on ${azahar_defs}, fastmem stays off")
+            endif()
+        endif()
+    endif()
 endif()
 
 # Oaknut
@@ -235,6 +274,11 @@ if (USE_SYSTEM_TEAKRA)
     message(STATUS "Using system Teakra")
 else()
     message(STATUS "Using bundled Teakra")
+    if ("x86_64" IN_LIST ARCHITECTURE)
+        set(TEAKRA_ENABLE_JIT ON)
+    else()
+        set(TEAKRA_ENABLE_JIT OFF)
+    endif()
     add_subdirectory(teakra EXCLUDE_FROM_ALL)
 endif()
 

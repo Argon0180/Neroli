@@ -37,6 +37,9 @@ struct SettingsView: View {
                 }
                 .listRowBackground(LGRowBackground())
                 Section {
+                    NavigationLink { DiagnosticsView() } label: {
+                        Label("Diagnostics", systemImage: "stethoscope")
+                    }
                     NavigationLink { AboutView() } label: {
                         Label("About", systemImage: "info.circle")
                     }
@@ -85,9 +88,6 @@ private struct JITStatusRow: View {
 
 struct GeneralSettingsView: View {
     @EnvironmentObject private var settings: AppSettings
-    @EnvironmentObject private var library: GameLibrary
-    @EnvironmentObject private var compressor: GameCompressor
-    @EnvironmentObject private var bundleMaker: BundleMaker
     @State private var helperReport: String?
     @State private var testingHelper = false
     @State private var importingPairing = false
@@ -123,15 +123,6 @@ struct GeneralSettingsView: View {
                     }
                     Button("Open Debugger Now") { JITLauncher.open(settings: settings) }
                 }
-                Button(testingHelper ? "Testing the JIT Helper…" : "Test the JIT Helper") {
-                    testingHelper = true
-                    helperReport = nil
-                    AZJITHelper.test { report in
-                        helperReport = report
-                        testingHelper = false
-                    }
-                }
-                .disabled(testingHelper)
                 LabeledContent("Pairing File", value: pairingStatus)
                 Button("Import Pairing File…") { importingPairing = true }
                 if pairingStatus == "Imported" {
@@ -140,44 +131,40 @@ struct GeneralSettingsView: View {
                         pairingStatus = AZJITHelper.pairingStatus()
                     }
                 }
-                Button("Check the Connection to the Debug Service") {
-                    testingHelper = true
-                    helperReport = nil
-                    AZJITHelper.checkConnection { report in
-                        helperReport = report
-                        testingHelper = false
-                    }
-                }
-                .disabled(testingHelper)
                 if let helperReport {
                     Text(helperReport)
                         .font(.footnote.monospaced())
                         .textSelection(.enabled)
                 }
+            } header: {
+                InfoHeader("JIT") {
+                    HelpList([
+                        HelpItem(note: "JIT recompilation needs the app to be started with JIT enabled. Without JIT the much slower interpreter is used."),
+                        HelpItem("Built-in JIT Helper", "Enables JIT by itself through a small app extension, using your device's pairing file (import it below). Enable JIT Now tries it right away."),
+                        HelpItem("Open Debugger to Enable JIT", "When the app starts without JIT, opens the debugger app you pick and asks it to attach. The debugger has to be set up already (its pairing file, VPN)."),
+                        HelpItem("Debugger App", "The app that attaches. The link formats are guesses: if the app doesn't react, choose Custom and enter the link from that app's documentation, with {pid} for this app."),
+                        HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
+                        HelpItem(note: "If JIT does not turn on, Settings › Diagnostics › JIT Helper Diagnostics reports what the helper and the debug service answer."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 Toggle("CPU JIT", isOn: $settings.cpuJIT)
                     .disabled(!AZEmulator.isJITAvailable)
-                Toggle("JIT Warm-Up", isOn: $settings.jitWarmup)
+                Toggle("Fastmem", isOn: $settings.fastmem)
                     .disabled(!settings.cpuJIT)
-                Toggle("Preload Game into Memory", isOn: $settings.preloadGame)
-                if settings.preloadGame {
-                    Toggle("Keep Compressed in Memory", isOn: $settings.preloadGameCompressed)
-                }
+                Toggle("Code Warm-Up", isOn: $settings.jitWarmup)
                 Stepper(value: $settings.cpuClockPercentage, in: 25...400, step: 25) {
                     LabeledContent("CPU Clock", value: "\(settings.cpuClockPercentage)%")
                 }
             } header: {
                 InfoHeader("CPU") {
                     HelpList([
-                        HelpItem(note: "JIT recompilation needs the app to be started with JIT enabled. Without JIT the much slower interpreter is used."),
-                        HelpItem("Built-in JIT Helper", "Enables JIT by itself through a small app extension, using your device's pairing file (import it below). Enable JIT Now tries it right away."),
-                        HelpItem("Open Debugger to Enable JIT", "When the app starts without JIT, opens the debugger app you pick and asks it to attach. The debugger has to be set up already (its pairing file, VPN)."),
-                        HelpItem("Debugger App", "The app that attaches. The link formats are guesses: if the app doesn't react, choose Custom and enter the link from that app's documentation, with {pid} for this app."),
-                        HelpItem("Test the JIT Helper / Check the Connection", "Report what the helper and the debug service answer, to find out why JIT does not turn on."),
-                        HelpItem("Pairing File", "Your device's pairing file, which the built-in JIT helper needs. Import it from Files; it stays on this device."),
                         HelpItem("CPU JIT", "Runs the game's code through the recompiler (much faster). Only available while JIT is enabled."),
-                        HelpItem("JIT Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame, so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
-                        HelpItem("Preload Game into Memory", "Reads the whole game into memory when it starts (a compressed game decompressed), so it is never read from storage while playing. Starting takes a few seconds longer and it uses as much memory as the game is big; a game too big for the memory iOS leaves the app is read as usual, with a message."),
-                        HelpItem("Keep Compressed in Memory", "Keeps a compressed game (.zcci, .zcxi) in memory as it is stored: much less memory and a faster start, still decompressed as the game reads it."),
+                        HelpItem("Fastmem", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
+                        HelpItem("Code Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame (compiled by the JIT, or decoded by the fast interpreter without JIT), so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
                         HelpItem("CPU Clock", "The speed of the emulated 3DS processor. Above 100% can smooth out games that slow down on a real 3DS, below 100% saves work; some games misbehave away from 100%."),
                     ])
                 }
@@ -197,6 +184,19 @@ struct GeneralSettingsView: View {
                     Text("Unlimited").tag(0)
                 }
                 Toggle("Hold to Fast Forward (Controller)", isOn: $settings.fastForwardHold)
+            } header: {
+                InfoHeader("Speed") {
+                    HelpList([
+                        HelpItem("Sync Speed to Display", "Runs the game at exactly the display's 60 frames per second instead of the 3DS's 59.83, so no frame has to be repeated or dropped. The difference in speed is too small to notice."),
+                        HelpItem("Limit Speed / Speed Limit", "Holds the game at the speed limit (100% is a real 3DS). Off runs as fast as the device can."),
+                        HelpItem("Fast Forward Speed", "How fast Fast Forward runs. Fast Forward is in the game menu, and on a controller button in Controls › Controller Mapping."),
+                        HelpItem("Hold to Fast Forward (Controller)", "The controller button only fast-forwards while it is held, instead of switching it on and off."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
                 Toggle("Simulate 3DS GPU Timing", isOn: $settings.simulateGPUTimings)
                 Stepper(value: $settings.gpuTimingPercent, in: 50...800, step: 25) {
                     LabeledContent("GPU Timing Strength", value: "\(settings.gpuTimingPercent)%")
@@ -207,29 +207,66 @@ struct GeneralSettingsView: View {
                                                    set: { settings.gpuTimingMinMs = $0 ?? 0 }))
                     .disabled(!settings.simulateGPUTimings)
             } header: {
-                InfoHeader("Speed") {
+                InfoHeader("GPU Timing") {
                     HelpList([
-                        HelpItem("Sync Speed to Display", "Runs the game at exactly the display's 60 frames per second instead of the 3DS's 59.83, so no frame has to be repeated or dropped. The difference in speed is too small to notice."),
-                        HelpItem("Limit Speed / Speed Limit", "Holds the game at the speed limit (100% is a real 3DS). Off runs as fast as the device can."),
-                        HelpItem("Fast Forward Speed", "How fast Fast Forward runs. Fast Forward is in the game menu, and on a controller button in Controls › Controller Mapping."),
-                        HelpItem("Hold to Fast Forward (Controller)", "The controller button only fast-forwards while it is held, instead of switching it on and off."),
                         HelpItem("Simulate 3DS GPU Timing", "Makes games see the graphics chip take as long as the real one. Games that adapt their frame rate to it (60 FPS where there is little to draw, 30 in heavy scenes) then run at the frame rate they have on a console; without it the emulated GPU is instant and they can run at 60 FPS everywhere."),
                         HelpItem("GPU Timing Strength", "How slow the simulated GPU is. The estimate is twice as fast as a console, so about 200% is the console; raise it if a game still runs at 60 FPS where the console would run 30."),
                         HelpItem("Minimum GPU Time", "Steadier than the estimate: the game never sees a frame's 3D work finish sooner than this after the vertical blank, so a game that switches between 30 and 60 holds 30. Try 20 ms; raise it if the game goes below 30, lower it if it never reaches 30."),
                     ])
                 }
             }
-
             .listRowBackground(LGRowBackground())
 
-            Section("Library") {
+            Section {
                 Picker("Library Style", selection: $settings.libraryStyle) {
                     ForEach(LibraryStyle.allCases) { Text($0.title).tag($0) }
                 }
+                Toggle("Preload Game into Memory", isOn: $settings.preloadGame)
+                if settings.preloadGame {
+                    Toggle("Keep Compressed in Memory", isOn: $settings.preloadGameCompressed)
+                }
+                Button("Show Games Folder in Files") {
+                    FileLocations.showInFiles(FileLocations.romsDirectory)
+                }
+                NavigationLink { GameToolsView() } label: {
+                    Label("Compress and Bundle Games", systemImage: "archivebox")
+                }
+            } header: {
+                InfoHeader("Games") {
+                    HelpList([
+                        HelpItem("Library Style", "How the game library shows your games."),
+                        HelpItem("Preload Game into Memory", "Reads the whole game into memory when it starts (a compressed game decompressed), so it is never read from storage while playing. Starting takes a few seconds longer and it uses as much memory as the game is big; a game too big for the memory iOS leaves the app is read as usual, with a message."),
+                        HelpItem("Keep Compressed in Memory", "Keeps a compressed game (.zcci, .zcxi) in memory as it is stored: much less memory and a faster start, still decompressed as the game reads it."),
+                        HelpItem("Compress and Bundle Games", "Tools that make smaller copies of your games (compression) or put a game together with its update and DLC in one file (ROM bundles)."),
+                    ])
+                }
             }
-
             .listRowBackground(LGRowBackground())
+        }
+        .fileImporter(isPresented: $importingPairing,
+                      allowedContentTypes: [.propertyList, .data, .item]) { result in
+            guard case .success(let url) = result else { return }
+            if let problem = AZJITHelper.importPairingFile(at: url) {
+                helperReport = problem
+            } else {
+                helperReport = "Pairing file imported."
+            }
+            pairingStatus = AZJITHelper.pairingStatus()
+        }
+        .navigationTitle("General")
+        .lgSettingsStyle()
+    }
+}
 
+/// Compression and ROM bundles: tools that write game files, not settings.
+struct GameToolsView: View {
+    @EnvironmentObject private var settings: AppSettings
+    @EnvironmentObject private var library: GameLibrary
+    @EnvironmentObject private var compressor: GameCompressor
+    @EnvironmentObject private var bundleMaker: BundleMaker
+
+    var body: some View {
+        Form {
             Section {
                 Toggle("Keep Original Files", isOn: $settings.keepOriginalsWhenCompressing)
                 Button("Compress Games…") {
@@ -252,9 +289,6 @@ struct GeneralSettingsView: View {
                             .truncationMode(.middle)
                         ProgressView(value: compressor.progress)
                     }
-                }
-                Button("Show Games Folder in Files") {
-                    FileLocations.showInFiles(FileLocations.romsDirectory)
                 }
             } header: {
                 InfoHeader("Compression") {
@@ -292,16 +326,6 @@ struct GeneralSettingsView: View {
 
             .listRowBackground(LGRowBackground())
         }
-        .fileImporter(isPresented: $importingPairing,
-                      allowedContentTypes: [.propertyList, .data, .item]) { result in
-            guard case .success(let url) = result else { return }
-            if let problem = AZJITHelper.importPairingFile(at: url) {
-                helperReport = problem
-            } else {
-                helperReport = "Pairing file imported."
-            }
-            pairingStatus = AZJITHelper.pairingStatus()
-        }
         .alert("ROM Bundle", isPresented: Binding(
             get: { bundleMaker.message != nil },
             set: { if !$0 { bundleMaker.message = nil } })) {
@@ -309,7 +333,7 @@ struct GeneralSettingsView: View {
         } message: {
             Text(bundleMaker.message ?? "")
         }
-        .navigationTitle("General")
+        .navigationTitle("Game Tools")
         .lgSettingsStyle()
     }
 
@@ -350,174 +374,315 @@ struct GraphicsSettingsView: View {
     @State private var postShaders = PostShaders.availableNames()
     @State private var clearedShaderCache = false
 
-    /// What each setting of the section does, for its info sheet (HelpList).
-    static var enhancementsHelp: [HelpItem] {
-        let items: [HelpItem] = [
-            HelpItem("Internal Resolution", "Renders the 3D at a multiple of the 3DS's resolution: sharper, more GPU work. With MetalFX, 1x or 2x often looks as good."),
-            HelpItem("Linear Screen Filtering", "Smooths the screens when they are enlarged; off keeps hard pixels."),
-            HelpItem("Texture Sampling", "Game Controlled uses each texture's own filtering; the others force nearest or linear filtering on all textures."),
-            HelpItem("Texture Filter", "Smooths the games' textures when Internal Resolution is above 1x: xBRZ and MMPX suit pixel art, Bicubic and ScaleForce are gentler."),
-            HelpItem("Anisotropic Filtering", "Keeps textures seen at an angle sharp; lower values are faster. On, textures use the GPU's own choice of mipmap level (plus the game's bias), which it needs; Off keeps the 3DS's exact formula."),
-            HelpItem("Anti-Aliasing (MSAA)", "Smooths the jagged edges of the 3D: each pixel is drawn with several samples along the edges (2x, 4x or 8x, capped at what the device supports). Cheap on Apple GPUs for what it does, but it costs GPU time and memory, more at higher Internal Resolution; most useful at 1x or 2x."),
-            HelpItem("Fast Shader Math", "Lets the shader compiler use faster math; can cause small graphical differences in some games."),
-            HelpItem("Fast Lighting Math", "Computes lighting in half precision, which helps games with a lot of lighting (Luigi's Mansion) and can shift highlights slightly."),
-            HelpItem("Fast Lighting Lookups", "Reads the lighting tables with the GPU's texture filtering, one step per lookup instead of several; the ends of the tables are held instead of extended, which can change the brightest highlights a little."),
-            HelpItem("Fast Color Math", "Does the color combiners in half precision, the same 8-bit result in practice."),
-            HelpItem("Fast Math Functions", "Uses faster versions of functions like normalize and pow (iOS 18), without the NaN assumptions of Fast Shader Math; it can be on together with it."),
-            HelpItem("Half Precision Colors Between Stages", "Passes the vertex color to the pixel shader in half precision, which saves a little bandwidth."),
-            HelpItem("Untracked Stream Buffers", "Stops Metal from tracking the buffers the emulator already keeps in order itself, which saves CPU time in games with many draws. Turn it off if a game flickers."),
-            HelpItem("Reuse Shaded Vertices", "Draws the models the GPU shades without lighting natively, so a vertex shared by several triangles is shaded once instead of once per triangle (several times cheaper; lit models are not affected). Turn it off if a game shows broken models."),
-            HelpItem("Fast Math Functions in Vertex Shaders", "Faster, less exact reciprocal, square root and the like in the vertex programs (iOS 18). A little cheaper, but may leave tiny cracks between models; turn it off if you see them."),
-            HelpItem("Fast Math in Vertex Shaders", "Goes further (the compiler may assume values are never NaN or infinite) and turns Accurate Multiplication off; it can break models in games that depend on that (exploding or missing geometry)."),
-            HelpItem("Texture Pool", "Keeps the textures of surfaces a game stopped using (up to 192 MB) and gives them to the next surface of the same size and format instead of creating new ones, which helps games that stream a lot. Turn it off if a game shows leftover pictures."),
-            HelpItem("Fast Depth Readback", "Answers the small depth checks some games do every frame (Mario Kart 7's sun glare) with the previous frame's values instead of waiting for the GPU."),
-            HelpItem("Wait for GPU Each Frame", "Keeps the emulation at most one frame ahead of the GPU, which keeps frame pacing even. Off lets it run further ahead, which can help a game whose CPU and GPU work are both heavy, at the cost of more input latency and less even pacing."),
-            HelpItem("Disable Right Eye Render", "Skips drawing the right eye's picture while 3D is off, which saves GPU work. Some games need it drawn (the game hacks know them)."),
-            HelpItem("Hidden Surface Removal", "Lets the GPU skip pixels hidden behind others (not for games using W-buffering)."),
-            HelpItem("Fast W-Buffer Depth (Experimental)", "Helps games that use the 3DS's W-buffer depth mode (Dragon Quest VIII for most of its draws), which Hidden Surface Removal cannot: the depth stays exact, and the GPU can still skip pixels hidden behind ones already drawn. It relies on how games normally set up their 3D view; if parts of a scene go missing or flicker, turn it off for that game."),
-            HelpItem("Draw Optimizations", "Draws depth-only geometry (like shadow volumes) without a pixel shader, does the scissor test with the GPU's own scissor, drops blending that changes nothing and draws partial clears inside the game's own render passes. Turn it off if a game shows glitches it did not have before."),
-            HelpItem("Texture Compression", "Saves GPU memory bandwidth: Lossless looks identical, Lossy (A15 and later) saves more with a tiny loss of quality."),
-            HelpItem(note: "All of these apply the next time a game starts."),
-        ]
-        return items
-    }
-
     static func antiAliasingName(_ value: Int) -> String {
         value == 0 ? "Off" : "\(1 << value)x"
     }
 
-    @ViewBuilder private var rendererSections: some View {
-            Section {
-                LabeledContent("Renderer", value: "Metal")
-                Toggle("Hardware Shaders", isOn: $settings.hardwareShaders)
-                Toggle("Accurate Multiplication", isOn: $settings.accurateMultiplication)
-                    .disabled(settings.vertexFastMath)
-                    .disabled(!settings.hardwareShaders)
-                Toggle("Shader JIT", isOn: $settings.shaderJIT)
-                    .disabled(!AZEmulator.isJITAvailable)
-            } header: {
-                InfoHeader("Renderer") {
-                    HelpList([
-                        HelpItem("Renderer", "Neroli renders natively with Metal."),
-                        HelpItem("Hardware Shaders", "Runs the game's vertex shaders on the GPU. Draws that can't be translated, and games that use geometry shaders, still run on the CPU."),
-                        HelpItem("Accurate Multiplication", "Matches the 3DS's multiplication exactly, which fixes graphical glitches in some games at a small GPU cost."),
-                        HelpItem("Shader JIT", "Speeds up the shaders that still run on the CPU. Needs JIT."),
-                    ])
-                }
-            }
-            .listRowBackground(LGRowBackground())
-
-            Section {
-                Picker("Internal Resolution", selection: $settings.resolutionFactor) {
-                    ForEach(1...6, id: \.self) { factor in
-                        Text(factor == 1 ? "Native (1x)" : "\(factor)x").tag(factor)
-                    }
-                }
-                Toggle("Linear Screen Filtering", isOn: $settings.linearFiltering)
-                Picker("Texture Sampling", selection: $settings.textureSampling) {
-                    Text("Game Controlled").tag(0)
-                    Text("Nearest Neighbor").tag(1)
-                    Text("Linear").tag(2)
-                }
-                Picker("Texture Filter", selection: $settings.textureFilter) {
-                    ForEach(TextureFilterOption.allCases) { Text($0.title).tag($0) }
-                }
-                Picker("Anisotropic Filtering", selection: $settings.anisotropy) {
-                    Text("Off").tag(1)
-                    ForEach([2, 4, 8, 16], id: \.self) { Text("\($0)x").tag($0) }
-                }
-                Picker("Anti-Aliasing (MSAA)", selection: $settings.antiAliasing) {
-                    ForEach(0...3, id: \.self) { Text(Self.antiAliasingName($0)).tag($0) }
-                }
-                Toggle("Fast Shader Math", isOn: $settings.fastShaderMath)
-                Toggle("Fast Lighting Math", isOn: $settings.fastLighting)
-                Toggle("Fast Lighting Lookups", isOn: $settings.fastLightingLookups)
-                Toggle("Fast Color Math", isOn: $settings.fastColor)
-                Toggle("Fast Math Functions", isOn: $settings.fastMathFunctions)
-                Toggle("Half Precision Colors Between Stages", isOn: $settings.halfInterpolants)
-                Toggle("Untracked Stream Buffers", isOn: $settings.untrackedBuffers)
-                Toggle("Reuse Shaded Vertices", isOn: $settings.vertexReuse)
-                    .disabled(!settings.hardwareShaders)
-                Toggle("Fast Math Functions in Vertex Shaders", isOn: $settings.vertexFastFunctions)
-                    .disabled(!settings.hardwareShaders)
-                Toggle("Fast Math in Vertex Shaders", isOn: $settings.vertexFastMath)
-                    .disabled(!settings.hardwareShaders)
-                Toggle("Texture Pool", isOn: $settings.texturePool)
-                Toggle("Fast Depth Readback", isOn: $settings.fastDepthReadback)
-                Toggle("Wait for GPU Each Frame", isOn: $settings.waitForGPU)
-                Toggle("Disable Right Eye Render", isOn: $settings.disableRightEyeRender)
-                Toggle("Hidden Surface Removal", isOn: $settings.hiddenSurfaceRemoval)
-                Toggle("Fast W-Buffer Depth (Experimental)", isOn: $settings.fastWBufferDepth)
-                Toggle("Draw Optimizations", isOn: $settings.drawOptimizations)
-                Picker("Texture Compression", selection: $settings.textureCompression) {
-                    ForEach(TextureCompressionOption.allCases) { Text($0.title).tag($0) }
-                }
-            } header: {
-                InfoHeader("Enhancements") {
-                    HelpList(Self.enhancementsHelp)
-                }
-            }
-
-            .listRowBackground(LGRowBackground())
-
-            Section {
-                Toggle("Use External Display", isOn: $settings.useExternalDisplay)
-                Picker("External Display Shows", selection: $settings.secondaryDisplayLayout) {
-                    ForEach(0...7, id: \.self) {
-                        Text(SecondaryLayoutOption.title(for: $0)).tag($0)
-                    }
-                }
-                .disabled(!settings.useExternalDisplay)
-            } header: {
-                InfoHeader("External Display") {
-                    HelpList([
-                        HelpItem("Use External Display", "Uses a TV or AirPlay display while one is connected. Running inside another app (such as LiveContainer) may stop iOS from offering the display to Neroli."),
-                        HelpItem("External Display Shows", "Default shows the top screen on the display and the bottom screen with the controls on this device. The other choices give the display the screen layout you pick, while this device keeps its own layout. Takes effect when a game starts."),
-                    ])
-                }
-            }
-
-            .listRowBackground(LGRowBackground())
+    /// What each Frame Generation setting does, for its info sheet.
+    static var frameGenerationHelp: [HelpItem] {
+        let prefix: [HelpItem] = FrameGenerator.isSupported
+            ? []
+            : [HelpItem(note: "Frame generation is not available on this device or iOS version.")]
+        let items: [HelpItem] = [
+            HelpItem("Frame Generation (Experimental)", "Makes the frames between the real ones with Apple's frame interpolation, so a 30 FPS game looks like 60. It adds about half a frame of delay, can smear text and the 3D depth, and uses more GPU and battery. It turns on Frame Presentation Skip."),
+            HelpItem("Frame Generation Size", "The size the in-between frames are made at (the real frames are always full size): Full is sharpest and slowest, each step down is less work and heat with softer in-between frames. If the device can't make frames that size, frame generation stays off. Adaptive starts at Half and goes down to Quarter while in-between frames are being lost (heavy scenes such as water), then back up when there has been room for a while; each change of size makes the game stutter briefly."),
+            HelpItem("Top Screen Only", "Leaves the bottom screen at the game's own frame rate, which halves the work in most layouts."),
+            HelpItem("Pause When Behind", "Shows the game's own frames, at a steady rate, only while made frames are actually being lost (several a second) and no smaller size helps, and tries frame generation again after 5 seconds."),
+            HelpItem("Frame Buffer", "Keeps one more frame waiting before showing them, so a frame that comes a little late still makes its refresh: steadier (most noticeable at 120 Hz) for one refresh more input latency."),
+            HelpItem("Display-Driven Pacing", "Lets the display pick up each frame at its own refresh instead of timing the frames in advance (iOS 17 or later)."),
+            HelpItem("Also 60 FPS Games (120 Hz)", "Makes 60 FPS games show 120 frames per second; needs Display-Driven Pacing and the display at 120 Hz, adds about 8 ms of delay and twice the heat."),
+            HelpItem("Use MetalFX Interpolation (Experimental)", "Makes the in-between frames with MetalFX's frame interpolator instead of VideoToolbox's."),
+            HelpItem("Game Motion Vectors (Experimental)", "Experimental. Records how every part of the 3D picture really moved from one frame to the next, from the game's own geometry, and gives that to MetalFX frame interpolation instead of the motion it estimates from the pictures: characters, their arms and what is behind them should come out without smears. The top screen's 3D gets it; the rest keeps the estimate (Optical Flow Motion) or none. Text boxes, menus and HUDs drawn over the picture are shown from the game's real frames there, so they are never scrambled while the 3D keeps every made frame. Works with Hardware Shaders and MSAA on or off, and with frame generation off: Temporal Anti-Aliasing needs it too. Costs a little GPU time in every draw. In practice: turn it on for 3D games; Optical Flow Motion then only fills in what it does not cover (the bottom screen in the frame generation area), and is not run at all when it covers the whole area (Top Screen Only). Takes effect the next time a game starts. Settings › Diagnostics › Show Game Motion shows what it records."),
+            HelpItem("MetalFX: Game Depth (Experimental)", "Gives MetalFX the game's own depth for the top screen: how far away each pixel is. With it, MetalFX can tell what is in front of what, so things passing in front of each other and long surfaces such as stairs and floors are blended more cleanly. Neroli saves a copy of the depth when the game finishes each picture. Only with MetalFX interpolation and only for 3D scenes (2D screens and menus have no depth); with 3D side by side the screen gets none. If a game looks worse with it, turn it off for that game."),
+            HelpItem("MetalFX: Optical Flow Motion (Experimental)", "MetalFX needs to know how things move between the two real frames. Without this, it gets no motion information and guesses from the colors alone, which can smear text and ghost fast objects. With it, Neroli measures the motion itself by comparing the two frames (about 1–2 ms of GPU time per frame) and hands it to MetalFX. It is an estimate, one direction per block of 8×8 pixels: small things and fine edges share one, and repeating patterns (grass, tiles), see-through effects and text can fool it into smears or blocky warping. In practice: use it for 2D games, video and the bottom screen, or for a game where Game Motion Vectors misbehaves; with Game Motion Vectors on it only covers what they don't. Only with MetalFX interpolation; if the result looks worse in a game, turn it off for that game."),
+        ]
+        return prefix + items
     }
 
-    @ViewBuilder private var enhancementSections: some View {
-            Section {
-                Toggle("Custom Textures", isOn: $settings.customTextures)
-                Toggle("Preload Custom Textures", isOn: $settings.preloadTextures)
-                    .disabled(!settings.customTextures)
-                Toggle("Load Custom Textures in the Background", isOn: $settings.asyncCustomTextures)
-                    .disabled(!settings.customTextures)
-                Toggle("Dump Textures", isOn: $settings.dumpTextures)
-            } header: {
-                InfoHeader("Texture Packs") {
-                    HelpList([
-                        HelpItem("Custom Textures", "Replaces the textures of a game with the images in Files › Neroli › load › textures › the game's title ID."),
-                        HelpItem("Preload Custom Textures", "Loads all of a pack's images when the game starts: more memory and a longer start, no stutter when a texture first appears."),
-                        HelpItem("Load Custom Textures in the Background", "Without preloading, loads each image as it is needed without stopping the game."),
-                        HelpItem("Dump Textures", "Saves the textures a game uses to Files › Neroli › dump › textures, to make a pack."),
-                        HelpItem(note: "These apply the next time a game starts."),
-                    ])
+    // MARK: Sections
+
+    @ViewBuilder private var rendererSection: some View {
+        Section {
+            LabeledContent("Renderer", value: "Metal")
+            Toggle("Hardware Shaders", isOn: $settings.hardwareShaders)
+            NavigationLink { RenderingOptimizationsView() } label: {
+                Label("Rendering Optimizations", systemImage: "speedometer")
+            }
+            Toggle("Accurate Multiplication", isOn: $settings.accurateMultiplication)
+                .disabled(settings.vertexFastMath)
+                .disabled(!settings.hardwareShaders)
+            Toggle("Shader JIT", isOn: $settings.shaderJIT)
+                .disabled(!AZEmulator.isJITAvailable)
+        } header: {
+            InfoHeader("Renderer") {
+                HelpList([
+                    HelpItem("Renderer", "Neroli renders natively with Metal."),
+                    HelpItem("Rendering Optimizations", "Settings that trade a little accuracy, or take shortcuts in how the 3DS's graphics are drawn, for less GPU and CPU work: faster shader math, depth tricks, fewer render passes. The defaults suit most games; each can also be set per game."),
+                    HelpItem("Hardware Shaders", "Runs the game's vertex shaders on the GPU. Draws that can't be translated, and games that use geometry shaders, still run on the CPU."),
+                    HelpItem("Accurate Multiplication", "Matches the 3DS's multiplication exactly, which fixes graphical glitches in some games at a small GPU cost."),
+                    HelpItem("Shader JIT", "Speeds up the shaders that still run on the CPU. Needs JIT."),
+                ])
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
+
+    @ViewBuilder private var imageQualitySection: some View {
+        Section {
+            Picker("Internal Resolution", selection: $settings.resolutionFactor) {
+                ForEach(1...6, id: \.self) { factor in
+                    Text(factor == 1 ? "Native (1x)" : "\(factor)x").tag(factor)
                 }
             }
-            .listRowBackground(LGRowBackground())
+            Picker("Anti-Aliasing (MSAA)", selection: $settings.antiAliasing) {
+                ForEach(0...3, id: \.self) { Text(Self.antiAliasingName($0)).tag($0) }
+            }
+            Toggle("Temporal Anti-Aliasing (Experimental)", isOn: $settings.temporalAA)
+                .disabled(!settings.gameMotion)
+            VStack(alignment: .leading) {
+                Text("TAA Sharpening: " + (settings.taaSharpness == 0 ? "Off" : "\(settings.taaSharpness)%"))
+                Slider(value: Binding(
+                    get: { Double(settings.taaSharpness) },
+                    set: { settings.taaSharpness = Int(($0 / 5).rounded()) * 5 }),
+                    in: 0...100, step: 5)
+            }
+            .disabled(!(settings.temporalAA || settings.upscaling == .temporal) || !settings.gameMotion)
+            Picker("Anisotropic Filtering", selection: $settings.anisotropy) {
+                Text("Off").tag(1)
+                ForEach([2, 4, 8, 16], id: \.self) { Text("\($0)x").tag($0) }
+            }
+            Picker("Texture Sampling", selection: $settings.textureSampling) {
+                Text("Game Controlled").tag(0)
+                Text("Nearest Neighbor").tag(1)
+                Text("Linear").tag(2)
+            }
+            Picker("Texture Filter", selection: $settings.textureFilter) {
+                ForEach(TextureFilterOption.allCases) { Text($0.title).tag($0) }
+            }
+        } header: {
+            InfoHeader("Image Quality") {
+                HelpList([
+                    HelpItem("Internal Resolution", "Renders the 3D at a multiple of the 3DS's resolution: sharper, more GPU work. With MetalFX, 1x or 2x often looks as good."),
+                    HelpItem("Anti-Aliasing (MSAA)", "Smooths the jagged edges of the 3D: each pixel is drawn with several samples along the edges (2x, 4x or 8x, capped at what the device supports). Cheap on Apple GPUs for what it does, but it costs GPU time and memory, more at higher Internal Resolution; most useful at 1x or 2x."),
+                    HelpItem("Temporal Anti-Aliasing (Experimental)", "Experimental, needs Game Motion Vectors (under Frame Generation; frame generation itself can stay off). Smooths jagged edges and shimmering thin lines of the top screen's 3D picture with MetalFX temporal scaling at the same size: the 3D picture shifts by less than a pixel each frame, and the scaler combines the frames with the game's depth and motion. Text and the HUD are left out. Costs some GPU time per frame; fast motion can leave a slight trail where the game's motion is not exact."),
+                    HelpItem("TAA Sharpening", "MetalFX's temporal anti-aliasing comes out softer than the picture it is given. This sharpens its output (contrast adaptive, so strong edges get no halos) before text and the HUD are put back, at the picture's own size. 50% by default; raise it if the 3D still looks soft, lower it if edges start to sparkle."),
+                    HelpItem("Anisotropic Filtering", "Keeps textures seen at an angle sharp; lower values are faster. On, textures use the GPU's own choice of mipmap level (plus the game's bias), which it needs; Off keeps the 3DS's exact formula."),
+                    HelpItem("Texture Sampling", "Game Controlled uses each texture's own filtering; the others force nearest or linear filtering on all textures."),
+                    HelpItem("Texture Filter", "Smooths the games' textures when Internal Resolution is above 1x: xBRZ and MMPX suit pixel art, Bicubic and ScaleForce are gentler."),
+                    HelpItem(note: "These apply the next time a game starts."),
+                ])
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
 
-            Section {
-                Picker("Outer Cameras", selection: $settings.outerCamera) {
-                    ForEach(CameraSource.allCases) { Text($0.title).tag($0) }
+    @ViewBuilder private var screenScalingSection: some View {
+        Section {
+            Picker("Upscaling", selection: $settings.upscaling) {
+                ForEach(UpscalingOption.allCases) { Text($0.title).tag($0) }
+            }
+            .disabled(!AZEmulator.isUpscalingSupported)
+            if settings.upscaling != .off {
+                VStack(alignment: .leading) {
+                    Text("Scale: " + (settings.upscaleFactorTenths == 0
+                         ? "Fit to screen"
+                         : String(format: "%.1fx", Double(settings.upscaleFactorTenths) / 10)))
+                    // The last step (4.5) means "fit to screen".
+                    Slider(value: Binding(
+                        get: {
+                            settings.upscaleFactorTenths == 0
+                                ? 4.5 : Double(settings.upscaleFactorTenths) / 10
+                        },
+                        set: { settings.upscaleFactorTenths = $0 >= 4.5 ? 0 : Int(($0 * 10).rounded()) }),
+                        in: 1.0...4.5, step: 0.5)
                 }
-                Picker("Inner Camera", selection: $settings.innerCamera) {
-                    ForEach(CameraSource.allCases) { Text($0.title).tag($0) }
+                .disabled(!AZEmulator.isUpscalingSupported)
+            }
+            Toggle("Linear Screen Filtering", isOn: $settings.linearFiltering)
+            Picker("Scaling Filter", selection: $settings.scaleFilter) {
+                Text("Bilinear").tag(0)
+                Text("Bicubic").tag(1)
+                Text("Lanczos").tag(2)
+            }
+            .disabled(settings.sharpPixels)
+            Toggle("Sharp Pixels", isOn: $settings.sharpPixels)
+        } header: {
+            InfoHeader("Screen Scaling") {
+                HelpList([
+                    HelpItem("Upscaling", "MetalFX Spatial scales each screen up to the size it is shown at with Apple's GPU upscaler, which looks sharper than plain filtering and lets you use a lower Internal Resolution (1x or 2x) for the same picture. MetalFX Temporal does it for the top screen's 3D from several frames at once: the picture shifts by less than a pixel each frame and MetalFX puts the frames together with the game's motion and depth, which brings back real detail and smooths edges as well (it includes Temporal Anti-Aliasing, and TAA Sharpening applies). It needs Game Motion Vectors; without them, and for the bottom screen, it works as Spatial. MetalFX scales up to about 2x per side this way, the rest is filtered. It applies to the next frame, no restart needed."),
+                    HelpItem("Scale", "How far it enlarges a screen (1.5x, 2x, ...); the result is then stretched to the size on the display. A lower scale costs less GPU time, Fit to Screen goes straight to the display size. Scales that would not enlarge the screen by at least a quarter use plain filtering."),
+                    HelpItem("Linear Screen Filtering", "Smooths the screens when they are enlarged; off keeps hard pixels."),
+                    HelpItem("Scaling Filter", "How a screen is enlarged: Bicubic and Lanczos keep edges crisper than Bilinear."),
+                    HelpItem("Sharp Pixels", "Keeps the pixels of a screen crisp when it is enlarged; only the edge of a pixel is smoothed. Takes the place of the Scaling Filter."),
+                ])
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
+
+    @ViewBuilder private var postProcessingSection: some View {
+        Section {
+            Picker("Effect", selection: $settings.postEffect) {
+                Text("None").tag(0)
+                Text("Sharpen").tag(1)
+                Text("LCD Grid").tag(2)
+                Text("Scanlines").tag(3)
+            }
+            VStack(alignment: .leading) {
+                Text("LCD Grid Darkness: " + (settings.gridStrength == 0 ? "Default" : "\(settings.gridStrength)%"))
+                Slider(value: Binding(
+                    get: { Double(settings.gridStrength) },
+                    set: { settings.gridStrength = Int(($0 / 5).rounded()) * 5 }),
+                    in: 0...100, step: 5)
+            }
+            .disabled(settings.postEffect != 2)
+            VStack(alignment: .leading) {
+                Text("Sharpening: " + (settings.sharpness == 0 ? "Off" : "\(settings.sharpness)%"))
+                Slider(value: Binding(
+                    get: { Double(settings.sharpness) },
+                    set: { settings.sharpness = Int(($0 / 5).rounded()) * 5 }),
+                    in: 0...100, step: 5)
+            }
+            Picker("Sharpening Method", selection: $settings.sharpenMethod) {
+                Text("Unsharp Mask").tag(0)
+                Text("Contrast Adaptive").tag(1)
+            }
+            VStack(alignment: .leading) {
+                Text("Saturation: \(settings.saturation)%")
+                Slider(value: Binding(
+                    get: { Double(settings.saturation) },
+                    set: { settings.saturation = Int(($0 / 5).rounded()) * 5 }),
+                    in: -100...100, step: 5)
+                Text("Contrast: \(settings.contrast)%")
+                Slider(value: Binding(
+                    get: { Double(settings.contrast) },
+                    set: { settings.contrast = Int(($0 / 5).rounded()) * 5 }),
+                    in: -100...100, step: 5)
+                Text("Brightness: \(settings.brightness)%")
+                Slider(value: Binding(
+                    get: { Double(settings.brightness) },
+                    set: { settings.brightness = Int(($0 / 5).rounded()) * 5 }),
+                    in: -100...100, step: 5)
+            }
+            Picker("Custom Shader", selection: $settings.postShader) {
+                Text("None").tag("")
+                ForEach(postShaders, id: \.self) { Text($0).tag($0) }
+            }
+            Button("Show Shaders Folder in Files") {
+                _ = PostShaders.availableNames()
+                FileLocations.showInFiles(FileLocations.postShadersDirectory)
+            }
+        } header: {
+            InfoHeader("Post-Processing") {
+                HelpList([
+                    HelpItem("Effect", "An effect applied to the finished screens (such as LCD Grid). LCD Grid Darkness is how dark the gaps of the grid are; Saturation, Contrast and Brightness adjust the colors."),
+                    HelpItem("Sharpening Method", "Adds contrast at edges, after MetalFX; it can be combined with an effect. Contrast Adaptive only sharpens where the picture is soft and keeps edges free of halos."),
+                    HelpItem("Custom Shader", "Replaces the effect with your own: put a .metal file with a post_effect function in Files › Neroli › shaders › post (Example.metal shows how). A shader that does not compile is ignored, the log tells why."),
+                    HelpItem(note: "These apply when a game starts."),
+                ])
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
+
+    @ViewBuilder private var framePacingSection: some View {
+        Section {
+            Toggle("Sync to Display Refresh", isOn: $settings.displaySync)
+            if settings.displaySync {
+                if !settings.frameCap30 {
+                    Toggle("Steady 30 FPS", isOn: $settings.steadyThirty)
                 }
-            } header: {
-                InfoHeader("Cameras") {
-                    HelpList([
-                        HelpItem("Outer Cameras, Inner Camera", "Which camera of this device each camera of the 3DS shows. Off shows a black picture. The first time a game uses a camera, iOS asks for permission. Applies the next time a game starts."),
-                    ])
+                Toggle("Present Every Refresh", isOn: $settings.presentEveryRefresh)
+                Toggle("30 FPS Frame Cap", isOn: $settings.frameCap30)
+                if settings.frameCap30 {
+                    Toggle("Run Game at 30", isOn: $settings.frameCapHoldsGame)
                 }
             }
+            // The older pacing, only used when Sync to Display Refresh is off.
+            if !settings.displaySync {
+                Toggle("Frame Pacing", isOn: $settings.framePacing)
+                Picker("Frame Pacing Buffer", selection: $settings.pacingBufferMs) {
+                    Text("Off").tag(0)
+                    Text("8 ms").tag(8)
+                    Text("17 ms").tag(17)
+                    Text("25 ms").tag(25)
+                }
+                .disabled(!settings.framePacing)
+            }
+            Picker("Display Refresh Rate", selection: $settings.refreshRate) {
+                ForEach(RefreshRateOption.allCases) { Text($0.title).tag($0) }
+            }
+            Toggle("Frame Presentation Skip", isOn: $settings.skipDuplicateFrames)
+        } header: {
+            InfoHeader("Frame Pacing") {
+                HelpList([
+                    HelpItem("Sync to Display Refresh", "Frames go to the screen in step with the display's refreshes, and the game makes each frame just after a refresh, so they stay even."),
+                    HelpItem("Steady 30 FPS", "Notices when a game draws at 30 FPS and then shows each of its frames for exactly two 3DS refreshes, which removes the judder of games that hand over their frames unevenly. It follows the game again as soon as it draws faster, and does not slow it down."),
+                    HelpItem("Present Every Refresh", "Shows the current frame again at every refresh that has no new one, so a ProMotion display keeps its full rate between the frames of a 30 FPS game instead of slowing down, which can make frames land a refresh late. Costs a little GPU time and battery. Not used while Frame Generation is on, nor at 60 FPS."),
+                    HelpItem("30 FPS Frame Cap", "Shows every new frame of the game for exactly two refreshes and holds a faster game to 30. Best set per game, for games that run at 30 FPS but hand their frames over unevenly."),
+                    HelpItem("Run Game at 30", "With the cap, the game itself also runs at 30 (its 3D work never finishes within one refresh), so it hands over frames evenly and does not draw frames that would be thrown away. Turn it off for a game that slows down instead of dropping to 30."),
+                    HelpItem("Frame Pacing, Frame Pacing Buffer", "Without Sync to Display Refresh: shows each frame for the same amount of time, which makes motion smoother on displays that refresh faster than the game. The buffer adds a little delay so a slow frame still meets its slot. Not while fast-forwarding."),
+                    HelpItem("Display Refresh Rate", "Asks ProMotion displays to run at 60 Hz (saves power) or up to 120 Hz; games run at their own frame rate either way. iOS may ignore the request, especially inside another app."),
+                    HelpItem("Frame Presentation Skip", "Does not present a frame the game did not draw again, so a 30 FPS game shows 30 frames per second instead of every frame twice. The emulation speed and the audio stay the same. Meant for frame generation and interpolation tools that need the real frame rate."),
+                    HelpItem(note: "The performance overlay's Pace value is how much the time between frames varies (lower is smoother). These apply when a game starts."),
+                ])
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
 
-            .listRowBackground(LGRowBackground())
+    @ViewBuilder private var frameGenerationSection: some View {
+        Section {
+            Toggle("Frame Generation (Experimental)", isOn: Binding(
+                get: { settings.frameGeneration > 0 },
+                set: { settings.frameGeneration = $0 ? 1 : 0 }))
+                .disabled(!FrameGenerator.isSupported)
+            Picker("Frame Generation Size", selection: $settings.frameGenerationSize) {
+                Text("Adaptive").tag(5)
+                Text("Full").tag(0)
+                Text("3/4").tag(4)
+                Text("Half").tag(1)
+                Text("3/8").tag(2)
+                Text("Quarter").tag(3)
+            }
+            .disabled(settings.frameGeneration == 0)
+            Toggle("Top Screen Only", isOn: $settings.frameGenerationTopOnly)
+                .disabled(settings.frameGeneration == 0)
+            Toggle("Pause When Behind", isOn: $settings.frameGenerationPause)
+                .disabled(settings.frameGeneration == 0)
+            Toggle("Frame Buffer", isOn: $settings.frameGenerationBuffer)
+                .disabled(settings.frameGeneration == 0)
+            Toggle("Display-Driven Pacing", isOn: $settings.frameGenerationDisplayPaced)
+                .disabled(settings.frameGeneration == 0)
+            Toggle("Also 60 FPS Games (120 Hz)", isOn: $settings.frameGenerationAllGames)
+                .disabled(settings.frameGeneration == 0 || !settings.frameGenerationDisplayPaced)
+            Toggle("Use MetalFX Interpolation (Experimental)",
+                   isOn: $settings.frameGenerationMetalFX)
+                .disabled(settings.frameGeneration == 0)
+            // Also what Temporal Anti-Aliasing uses, so not tied to frame generation.
+            Toggle("Game Motion Vectors (Experimental)", isOn: $settings.gameMotion)
+            Toggle("MetalFX: Game Depth (Experimental)",
+                   isOn: $settings.frameGenerationDepth)
+                .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
+            Toggle("MetalFX: Optical Flow Motion (Experimental)",
+                   isOn: $settings.frameGenerationFlow)
+                .disabled(settings.frameGeneration == 0 || !settings.frameGenerationMetalFX)
+        } header: {
+            InfoHeader("Frame Generation") {
+                HelpList(Self.frameGenerationHelp)
+            }
+        }
+        .listRowBackground(LGRowBackground())
+    }
 
+    var body: some View {
+        Form {
+            rendererSection
+            imageQualitySection
+            screenScalingSection
+            postProcessingSection
+            framePacingSection
+            frameGenerationSection
             Section {
                 Picker("3D Mode", selection: $settings.stereoMode) {
                     ForEach(StereoModeOption.allCases) { Text($0.title).tag($0) }
@@ -568,159 +733,6 @@ struct GraphicsSettingsView: View {
             .listRowBackground(LGRowBackground())
 
             Section {
-                Picker("Upscaling", selection: $settings.upscaling) {
-                    ForEach(UpscalingOption.allCases) { Text($0.title).tag($0) }
-                }
-                .disabled(!AZEmulator.isUpscalingSupported)
-                if settings.upscaling != .off {
-                    VStack(alignment: .leading) {
-                        Text("Scale: " + (settings.upscaleFactorTenths == 0
-                             ? "Fit to screen"
-                             : String(format: "%.1fx", Double(settings.upscaleFactorTenths) / 10)))
-                        // The last step (4.5) means "fit to screen".
-                        Slider(value: Binding(
-                            get: {
-                                settings.upscaleFactorTenths == 0
-                                    ? 4.5 : Double(settings.upscaleFactorTenths) / 10
-                            },
-                            set: { settings.upscaleFactorTenths = $0 >= 4.5 ? 0 : Int(($0 * 10).rounded()) }),
-                            in: 1.0...4.5, step: 0.5)
-                    }
-                    .disabled(!AZEmulator.isUpscalingSupported)
-                }
-            } header: {
-                InfoHeader("MetalFX") {
-                    if AZEmulator.isUpscalingSupported {
-                        HelpList([
-                            HelpItem("Upscaling", "MetalFX Spatial scales each screen up to the size it is shown at with Apple's GPU upscaler, which looks sharper than plain filtering and lets you use a lower Internal Resolution (1x or 2x) for the same picture. It applies to the next frame, no restart needed."),
-                            HelpItem("Scale", "How far it enlarges a screen (1.5x, 2x, ...); the result is then stretched to the size on the display. A lower scale costs less GPU time, Fit to Screen goes straight to the display size. Scales that would not enlarge the screen by at least a quarter use plain filtering."),
-                        ])
-                    } else {
-                        HelpList([HelpItem(note: "MetalFX is not available on this device.")])
-                    }
-                }
-            }
-
-            .listRowBackground(LGRowBackground())
-    }
-
-    @ViewBuilder private var shaderSections: some View {
-            Section {
-                Picker("Effect", selection: $settings.postEffect) {
-                    Text("None").tag(0)
-                    Text("Sharpen").tag(1)
-                    Text("LCD Grid").tag(2)
-                    Text("Scanlines").tag(3)
-                }
-                Toggle("Sharp Pixels", isOn: $settings.sharpPixels)
-                VStack(alignment: .leading) {
-                    Text("Sharpening: " + (settings.sharpness == 0 ? "Off" : "\(settings.sharpness)%"))
-                    Slider(value: Binding(
-                        get: { Double(settings.sharpness) },
-                        set: { settings.sharpness = Int(($0 / 5).rounded()) * 5 }),
-                        in: 0...100, step: 5)
-                }
-                Picker("Sharpening Method", selection: $settings.sharpenMethod) {
-                    Text("Unsharp Mask").tag(0)
-                    Text("Contrast Adaptive").tag(1)
-                }
-                Picker("Scaling Filter", selection: $settings.scaleFilter) {
-                    Text("Bilinear").tag(0)
-                    Text("Bicubic").tag(1)
-                    Text("Lanczos").tag(2)
-                }
-                .disabled(settings.sharpPixels)
-                VStack(alignment: .leading) {
-                    Text("LCD Grid Darkness: " + (settings.gridStrength == 0 ? "Default" : "\(settings.gridStrength)%"))
-                    Slider(value: Binding(
-                        get: { Double(settings.gridStrength) },
-                        set: { settings.gridStrength = Int(($0 / 5).rounded()) * 5 }),
-                        in: 0...100, step: 5)
-                }
-                .disabled(settings.postEffect != 2)
-                VStack(alignment: .leading) {
-                    Text("Saturation: \(settings.saturation)%")
-                    Slider(value: Binding(
-                        get: { Double(settings.saturation) },
-                        set: { settings.saturation = Int(($0 / 5).rounded()) * 5 }),
-                        in: -100...100, step: 5)
-                    Text("Contrast: \(settings.contrast)%")
-                    Slider(value: Binding(
-                        get: { Double(settings.contrast) },
-                        set: { settings.contrast = Int(($0 / 5).rounded()) * 5 }),
-                        in: -100...100, step: 5)
-                    Text("Brightness: \(settings.brightness)%")
-                    Slider(value: Binding(
-                        get: { Double(settings.brightness) },
-                        set: { settings.brightness = Int(($0 / 5).rounded()) * 5 }),
-                        in: -100...100, step: 5)
-                }
-                Picker("Custom Shader", selection: $settings.postShader) {
-                    Text("None").tag("")
-                    ForEach(postShaders, id: \.self) { Text($0).tag($0) }
-                }
-                Button("Show Shaders Folder in Files") {
-                    _ = PostShaders.availableNames()
-                    FileLocations.showInFiles(FileLocations.postShadersDirectory)
-                }
-            } header: {
-                InfoHeader("Post-Processing") {
-                    HelpList([
-                        HelpItem("Effect", "An effect applied to the finished screens (such as LCD Grid). LCD Grid Darkness is how dark the gaps of the grid are; Saturation, Contrast and Brightness adjust the colors."),
-                        HelpItem("Sharp Pixels", "Keeps the pixels of a screen crisp when it is enlarged; only the edge of a pixel is smoothed. Takes the place of the Scaling Filter."),
-                        HelpItem("Sharpening Method", "Adds contrast at edges, after MetalFX; it can be combined with an effect. Contrast Adaptive only sharpens where the picture is soft and keeps edges free of halos."),
-                        HelpItem("Scaling Filter", "How a screen is enlarged: Bicubic and Lanczos keep edges crisper than Bilinear."),
-                        HelpItem("Custom Shader", "Replaces the effect with your own: put a .metal file with a post_effect function in Files › Neroli › shaders › post (Example.metal shows how). A shader that does not compile is ignored, the log tells why."),
-                        HelpItem(note: "These apply when a game starts."),
-                    ])
-                }
-            }
-            .listRowBackground(LGRowBackground())
-
-            Section {
-                Toggle("Sync to Display Refresh", isOn: $settings.displaySync)
-                if settings.displaySync {
-                    if !settings.frameCap30 {
-                        Toggle("Steady 30 FPS", isOn: $settings.steadyThirty)
-                    }
-                    Toggle("Present Every Refresh", isOn: $settings.presentEveryRefresh)
-                    Toggle("30 FPS Frame Cap", isOn: $settings.frameCap30)
-                    if settings.frameCap30 {
-                        Toggle("Run Game at 30", isOn: $settings.frameCapHoldsGame)
-                    }
-                }
-                // The older pacing, only used when Sync to Display Refresh is off.
-                if !settings.displaySync {
-                    Toggle("Frame Pacing", isOn: $settings.framePacing)
-                    Picker("Frame Pacing Buffer", selection: $settings.pacingBufferMs) {
-                        Text("Off").tag(0)
-                        Text("8 ms").tag(8)
-                        Text("17 ms").tag(17)
-                        Text("25 ms").tag(25)
-                    }
-                    .disabled(!settings.framePacing)
-                }
-                Picker("Display Refresh Rate", selection: $settings.refreshRate) {
-                    ForEach(RefreshRateOption.allCases) { Text($0.title).tag($0) }
-                }
-            } header: {
-                InfoHeader("Smoothness") {
-                    HelpList([
-                        HelpItem("Sync to Display Refresh", "Frames go to the screen in step with the display's refreshes, and the game makes each frame just after a refresh, so they stay even."),
-                        HelpItem("Steady 30 FPS", "Notices when a game draws at 30 FPS and then shows each of its frames for exactly two 3DS refreshes, which removes the judder of games that hand over their frames unevenly. It follows the game again as soon as it draws faster, and does not slow it down."),
-                        HelpItem("Present Every Refresh", "Shows the current frame again at every refresh that has no new one, so a ProMotion display keeps its full rate between the frames of a 30 FPS game instead of slowing down, which can make frames land a refresh late. Costs a little GPU time and battery. Not used while Frame Generation is on, nor at 60 FPS."),
-                        HelpItem("30 FPS Frame Cap", "Shows every new frame of the game for exactly two refreshes and holds a faster game to 30. Best set per game, for games that run at 30 FPS but hand their frames over unevenly."),
-                        HelpItem("Run Game at 30", "With the cap, the game itself also runs at 30 (its 3D work never finishes within one refresh), so it hands over frames evenly and does not draw frames that would be thrown away. Turn it off for a game that slows down instead of dropping to 30."),
-                        HelpItem("Frame Pacing, Frame Pacing Buffer", "Without Sync to Display Refresh: shows each frame for the same amount of time, which makes motion smoother on displays that refresh faster than the game. The buffer adds a little delay so a slow frame still meets its slot. Not while fast-forwarding."),
-                        HelpItem("Display Refresh Rate", "Asks ProMotion displays to run at 60 Hz (saves power) or up to 120 Hz; games run at their own frame rate either way. iOS may ignore the request, especially inside another app."),
-                        HelpItem(note: "The performance overlay's Pace value is how much the time between frames varies (lower is smoother). These apply when a game starts."),
-                    ])
-                }
-            }
-
-            .listRowBackground(LGRowBackground())
-
-            Section {
                 Toggle("Async Shader Compilation", isOn: $settings.asyncShaders)
                 Toggle("Hold Frame While Shaders Build", isOn: $settings.holdFramesForShaders)
                     .disabled(!settings.asyncShaders)
@@ -740,7 +752,7 @@ struct GraphicsSettingsView: View {
                         HelpItem("Hold Frame While Shaders Build", "Keeps showing the previous frame (up to three in a row) while a shader of a screen-sized picture is still building, so nothing flickers; the picture repeats for a moment instead."),
                         HelpItem("Wait for Shaders", "Lets a draw wait a few milliseconds for its shader first (at most four times that per frame), which avoids most missing objects for a tiny hitch."),
                         HelpItem("Disk Shader Cache", "Remembers the shaders of each game and builds them while it boots, so they don't need to be built again during play."),
-                        HelpItem("Clear Shader Cache", "Deletes the shader caches (and the JIT warm-up lists) of all games; they are built up again as you play."),
+                        HelpItem("Clear Shader Cache", "Deletes the shader caches (and the code warm-up lists) of all games; they are built up again as you play."),
                     ])
                 }
             }
@@ -749,75 +761,131 @@ struct GraphicsSettingsView: View {
             .alert("Shader Cache Cleared", isPresented: $clearedShaderCache) {
                 Button("OK", role: .cancel) {}
             }
-    }
-
-    /// What each setting of the section does, for its info sheet (HelpList).
-    static var performanceHelp: [HelpItem] {
-        let prefix: [HelpItem] = FrameGenerator.isSupported
-            ? []
-            : [HelpItem(note: "Frame generation is not available on this device or iOS version.")]
-        let items: [HelpItem] = [
-            HelpItem("Frame Presentation Skip", "Does not present a frame the game did not draw again, so a 30 FPS game shows 30 frames per second instead of every frame twice. The emulation speed and the audio stay the same. Meant for frame generation and interpolation tools that need the real frame rate."),
-            HelpItem("Frame Generation (Experimental)", "Makes the frames between the real ones with Apple's frame interpolation, so a 30 FPS game looks like 60. It adds about half a frame of delay, can smear text and the 3D depth, and uses more GPU and battery. It turns on Frame Presentation Skip."),
-            HelpItem("Frame Generation Size", "The size the in-between frames are made at (the real frames are always full size): Full is sharpest and slowest, each step down is less work and heat with softer in-between frames. If the device can't make frames that size, frame generation stays off. Adaptive starts at Half and goes down to Quarter while in-between frames are being lost (heavy scenes such as water), then back up when there has been room for a while; each change of size makes the game stutter briefly."),
-            HelpItem("Pause When Behind", "Shows the game's own frames, at a steady rate, only while made frames are actually being lost (several a second) and no smaller size helps, and tries frame generation again after 5 seconds."),
-            HelpItem("Frame Buffer", "Keeps one more frame waiting before showing them, so a frame that comes a little late still makes its refresh: steadier (most noticeable at 120 Hz) for one refresh more input latency."),
-            HelpItem("Use MetalFX Interpolation (Experimental)", "Makes the in-between frames with MetalFX's frame interpolator instead of VideoToolbox's."),
-            HelpItem("Top Screen Only", "Leaves the bottom screen at the game's own frame rate, which halves the work in most layouts."),
-            HelpItem("Display-Driven Pacing", "Lets the display pick up each frame at its own refresh instead of timing the frames in advance (iOS 17 or later)."),
-            HelpItem("Also 60 FPS Games (120 Hz)", "Makes 60 FPS games show 120 frames per second; needs Display-Driven Pacing and the display at 120 Hz, adds about 8 ms of delay and twice the heat."),
-            HelpItem("Show Performance Overlay", "Shows the frame rate, speed, GPU time and frame pacing over the game."),
-        ]
-        return prefix + items
-    }
-
-    @ViewBuilder private var performanceSections: some View {
             Section {
-                Toggle("Frame Presentation Skip", isOn: $settings.skipDuplicateFrames)
-                Toggle("Frame Generation (Experimental)", isOn: Binding(
-                    get: { settings.frameGeneration > 0 },
-                    set: { settings.frameGeneration = $0 ? 1 : 0 }))
-                Picker("Frame Generation Size", selection: $settings.frameGenerationSize) {
-                    Text("Adaptive").tag(5)
-                    Text("Full").tag(0)
-                    Text("3/4").tag(4)
-                    Text("Half").tag(1)
-                    Text("3/8").tag(2)
-                    Text("Quarter").tag(3)
-                }
-                .disabled(settings.frameGeneration == 0)
-                Toggle("Pause When Behind", isOn: $settings.frameGenerationPause)
-                    .disabled(settings.frameGeneration == 0)
-                Toggle("Frame Buffer", isOn: $settings.frameGenerationBuffer)
-                    .disabled(settings.frameGeneration == 0)
-                Toggle("Use MetalFX Interpolation (Experimental)",
-                       isOn: $settings.frameGenerationMetalFX)
-                    .disabled(settings.frameGeneration == 0)
-                Toggle("Top Screen Only", isOn: $settings.frameGenerationTopOnly)
-                    .disabled(settings.frameGeneration == 0)
-                Toggle("Display-Driven Pacing", isOn: $settings.frameGenerationDisplayPaced)
-                    .disabled(settings.frameGeneration == 0)
-                Toggle("Also 60 FPS Games (120 Hz)", isOn: $settings.frameGenerationAllGames)
-                    .disabled(settings.frameGeneration == 0 || !settings.frameGenerationDisplayPaced)
-                .disabled(!FrameGenerator.isSupported)
-                MetalFXProbeRow()
-                Toggle("Show Performance Overlay", isOn: $settings.showPerformanceOverlay)
+                Toggle("Custom Textures", isOn: $settings.customTextures)
+                Toggle("Preload Custom Textures", isOn: $settings.preloadTextures)
+                    .disabled(!settings.customTextures)
+                Toggle("Load Custom Textures in the Background", isOn: $settings.asyncCustomTextures)
+                    .disabled(!settings.customTextures)
+                Toggle("Dump Textures", isOn: $settings.dumpTextures)
             } header: {
-                InfoHeader("Performance") {
-                    HelpList(Self.performanceHelp)
+                InfoHeader("Texture Packs") {
+                    HelpList([
+                        HelpItem("Custom Textures", "Replaces the textures of a game with the images in Files › Neroli › load › textures › the game's title ID."),
+                        HelpItem("Preload Custom Textures", "Loads all of a pack's images when the game starts: more memory and a longer start, no stutter when a texture first appears."),
+                        HelpItem("Load Custom Textures in the Background", "Without preloading, loads each image as it is needed without stopping the game."),
+                        HelpItem("Dump Textures", "Saves the textures a game uses to Files › Neroli › dump › textures, to make a pack."),
+                        HelpItem(note: "These apply the next time a game starts."),
+                    ])
                 }
             }
             .listRowBackground(LGRowBackground())
+        }
+        .navigationTitle("Graphics")
+        .lgSettingsStyle()
     }
+}
+
+/// The rendering shortcuts of the Graphics settings, grouped by what they speed up.
+struct RenderingOptimizationsView: View {
+    @EnvironmentObject private var settings: AppSettings
 
     var body: some View {
         Form {
-            rendererSections
-            enhancementSections
-            shaderSections
-            performanceSections
+            Section {
+                Toggle("Fast Shader Math", isOn: $settings.fastShaderMath)
+                Toggle("Fast Math Functions", isOn: $settings.fastMathFunctions)
+                Toggle("Fast Lighting Math", isOn: $settings.fastLighting)
+                Toggle("Fast Lighting Lookups", isOn: $settings.fastLightingLookups)
+                Toggle("Fast Color Math", isOn: $settings.fastColor)
+                Toggle("Half Precision Colors Between Stages", isOn: $settings.halfInterpolants)
+            } header: {
+                InfoHeader("Pixel Shaders") {
+                    HelpList([
+                        HelpItem("Fast Shader Math", "Lets the shader compiler use faster math; can cause small graphical differences in some games."),
+                        HelpItem("Fast Math Functions", "Uses faster versions of functions like normalize and pow (iOS 18), without the NaN assumptions of Fast Shader Math; it can be on together with it."),
+                        HelpItem("Fast Lighting Math", "Computes lighting in half precision, which helps games with a lot of lighting (Luigi's Mansion) and can shift highlights slightly."),
+                        HelpItem("Fast Lighting Lookups", "Reads the lighting tables with the GPU's texture filtering, one step per lookup instead of several; the ends of the tables are held instead of extended, which can change the brightest highlights a little."),
+                        HelpItem("Fast Color Math", "Does the color combiners in half precision, the same 8-bit result in practice."),
+                        HelpItem("Half Precision Colors Between Stages", "Passes the vertex color to the pixel shader in half precision, which saves a little bandwidth."),
+                        HelpItem(note: "These apply the next time a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Toggle("Reuse Shaded Vertices", isOn: $settings.vertexReuse)
+                Toggle("Fast Math Functions in Vertex Shaders", isOn: $settings.vertexFastFunctions)
+                Toggle("Fast Math in Vertex Shaders", isOn: $settings.vertexFastMath)
+            } header: {
+                InfoHeader("Vertex Shaders") {
+                    HelpList([
+                        HelpItem("Reuse Shaded Vertices", "Draws the models the GPU shades without lighting natively, so a vertex shared by several triangles is shaded once instead of once per triangle (several times cheaper; lit models are not affected). Turn it off if a game shows broken models."),
+                        HelpItem("Fast Math Functions in Vertex Shaders", "Faster, less exact reciprocal, square root and the like in the vertex programs (iOS 18). A little cheaper, but may leave tiny cracks between models; turn it off if you see them."),
+                        HelpItem("Fast Math in Vertex Shaders", "Goes further (the compiler may assume values are never NaN or infinite) and turns Accurate Multiplication off; it can break models in games that depend on that (exploding or missing geometry)."),
+                        HelpItem(note: "These need Hardware Shaders, and apply the next time a game starts."),
+                    ])
+                }
+            }
+            .disabled(!settings.hardwareShaders)
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Toggle("Hidden Surface Removal", isOn: $settings.hiddenSurfaceRemoval)
+                Toggle("Early Pixel Discard", isOn: $settings.earlyDiscard)
+                Toggle("Fast W-Buffer Depth", isOn: $settings.fastWBufferDepth)
+            } header: {
+                InfoHeader("Depth") {
+                    HelpList([
+                        HelpItem("Hidden Surface Removal", "Lets the GPU skip pixels hidden behind others (not for games using W-buffering)."),
+                        HelpItem("Early Pixel Discard", "Lit see-through surfaces (grass, leaves, fences, smoke) work out which of their pixels are invisible before doing the lighting, and skip the lighting for those. Saves GPU time where such surfaces fill the screen. On by default; if a game shows missing or flickering edges on leaves or effects, or runs slower with it, turn it off for that game. Shaders are rebuilt when it changes."),
+                        HelpItem("Fast W-Buffer Depth", "Helps games that use the 3DS's W-buffer depth mode (Dragon Quest VIII for most of its draws), which Hidden Surface Removal cannot: the depth stays exact, and the GPU can still skip pixels hidden behind ones already drawn. It relies on how games normally set up their 3D view; if parts of a scene go missing or flicker, turn it off for that game."),
+                        HelpItem(note: "These apply the next time a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Toggle("Draw Optimizations", isOn: $settings.drawOptimizations)
+                Toggle("Defer Clears", isOn: $settings.deferClears)
+                Picker("Texture Compression", selection: $settings.textureCompression) {
+                    ForEach(TextureCompressionOption.allCases) { Text($0.title).tag($0) }
+                }
+                Toggle("Texture Pool", isOn: $settings.texturePool)
+                Toggle("Untracked Stream Buffers", isOn: $settings.untrackedBuffers)
+                Toggle("Disable Right Eye Render", isOn: $settings.disableRightEyeRender)
+            } header: {
+                InfoHeader("GPU Work and Memory") {
+                    HelpList([
+                        HelpItem("Draw Optimizations", "Draws depth-only geometry (like shadow volumes) without a pixel shader, does the scissor test with the GPU's own scissor, drops blending that changes nothing and draws partial clears inside the game's own render passes. Turn it off if a game shows glitches it did not have before."),
+                        HelpItem("Defer Clears", "When a game clears a buffer it is not drawing into right now, the clear waits for the next time the game draws into that buffer and is done as part of that, instead of costing a render pass of its own and interrupting the one in progress. Fewer passes means less memory traffic and less GPU heat. It is done earlier whenever anything reads the buffer. Turn it off for a game whose picture shows stale or wrong areas with it on."),
+                        HelpItem("Texture Compression", "Saves GPU memory bandwidth: Lossless looks identical, Lossy (A15 and later) saves more with a tiny loss of quality."),
+                        HelpItem("Texture Pool", "Keeps the textures of surfaces a game stopped using (up to 192 MB) and gives them to the next surface of the same size and format instead of creating new ones, which helps games that stream a lot. Turn it off if a game shows leftover pictures."),
+                        HelpItem("Untracked Stream Buffers", "Stops Metal from tracking the buffers the emulator already keeps in order itself, which saves CPU time in games with many draws. Turn it off if a game flickers."),
+                        HelpItem("Disable Right Eye Render", "Skips drawing the right eye's picture while 3D is off, which saves GPU work. Some games need it drawn (the game hacks know them)."),
+                        HelpItem(note: "These apply the next time a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Toggle("Wait for GPU Each Frame", isOn: $settings.waitForGPU)
+                Toggle("Fast Depth Readback", isOn: $settings.fastDepthReadback)
+            } header: {
+                InfoHeader("CPU and GPU in Step") {
+                    HelpList([
+                        HelpItem("Wait for GPU Each Frame", "Keeps the emulation at most one frame ahead of the GPU, which keeps frame pacing even. Off lets it run further ahead, which can help a game whose CPU and GPU work are both heavy, at the cost of more input latency and less even pacing."),
+                        HelpItem("Fast Depth Readback", "Answers the small depth checks some games do every frame (Mario Kart 7's sun glare) with the previous frame's values instead of waiting for the GPU."),
+                        HelpItem(note: "These apply the next time a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
         }
-        .navigationTitle("Graphics")
+        .navigationTitle("Rendering Optimizations")
         .lgSettingsStyle()
     }
 }
@@ -947,6 +1015,25 @@ struct LayoutSettingsView: View {
                 }
             }
             .listRowBackground(LGRowBackground())
+
+            Section {
+                Toggle("Use External Display", isOn: $settings.useExternalDisplay)
+                Picker("External Display Shows", selection: $settings.secondaryDisplayLayout) {
+                    ForEach(0...7, id: \.self) {
+                        Text(SecondaryLayoutOption.title(for: $0)).tag($0)
+                    }
+                }
+                .disabled(!settings.useExternalDisplay)
+            } header: {
+                InfoHeader("External Display") {
+                    HelpList([
+                        HelpItem("Use External Display", "Uses a TV or AirPlay display while one is connected. Running inside another app (such as LiveContainer) may stop iOS from offering the display to Neroli."),
+                        HelpItem("External Display Shows", "Default shows the top screen on the display and the bottom screen with the controls on this device. The other choices give the display the screen layout you pick, while this device keeps its own layout. Takes effect when a game starts."),
+                    ])
+                }
+            }
+
+            .listRowBackground(LGRowBackground())
         }
         .navigationTitle("Layout")
         .lgSettingsStyle()
@@ -1048,6 +1135,23 @@ struct SystemSettingsView: View {
                         HelpItem("Fixed Battery, Battery Level, Charging", "Reports this battery level to games instead of this device's battery."),
                         HelpItem("Steps per Hour", "Steps fed to games that count them (the Play Coins)."),
                         HelpItem("Region-Free Patch", "Lets a game run on a console of another region."),
+                    ])
+                }
+            }
+
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Picker("Outer Cameras", selection: $settings.outerCamera) {
+                    ForEach(CameraSource.allCases) { Text($0.title).tag($0) }
+                }
+                Picker("Inner Camera", selection: $settings.innerCamera) {
+                    ForEach(CameraSource.allCases) { Text($0.title).tag($0) }
+                }
+            } header: {
+                InfoHeader("Cameras") {
+                    HelpList([
+                        HelpItem("Outer Cameras, Inner Camera", "Which camera of this device each camera of the 3DS shows. Off shows a black picture. The first time a game uses a camera, iOS asks for permission. Applies the next time a game starts."),
                     ])
                 }
             }
@@ -1257,10 +1361,6 @@ struct ControlsSettingsView: View {
 }
 
 struct AboutView: View {
-    @EnvironmentObject private var settings: AppSettings
-    @State private var sharedLog: SharedFile?
-    @State private var showingNoLog = false
-
     var body: some View {
         List {
             Section {
@@ -1283,32 +1383,6 @@ struct AboutView: View {
             }
             .listRowBackground(LGRowBackground())
             Section {
-                Toggle("Write Log", isOn: $settings.loggingEnabled)
-                Toggle("GPU Pass Timing", isOn: $settings.gpuPassTiming)
-                    .disabled(!settings.loggingEnabled)
-                Toggle("Save Shaders for Analysis", isOn: $settings.dumpShaders)
-                Button {
-                    if let url = LogExporter.makeShareableLog() {
-                        sharedLog = SharedFile(url: url)
-                    } else {
-                        showingNoLog = true
-                    }
-                } label: {
-                    Label("Share Log", systemImage: "square.and.arrow.up")
-                }
-            } header: {
-                InfoHeader("Diagnostics") {
-                    HelpList([
-                        HelpItem("Share Log", "Shares the start and the end of the log and the last crash report, so the file stays small even when the full log is huge."),
-                        HelpItem("Write Log", "Off, only critical errors are written and the statistics line and its counters stop, which saves a little work. Turn it on before you play a game you want a log of."),
-                        HelpItem("GPU Pass Timing", "With Write Log on, adds the GPU time of every kind of render pass to the log. It costs GPU time and can cause stutter, so only turn it on to measure something."),
-                        HelpItem("Save Shaders for Analysis", "Writes the game's most used shaders to Files › Neroli › shader_dump › (game ID) every 10 seconds or so, with an index.txt of how often each is used. Leave it off for playing."),
-                        HelpItem(note: "GPU Pass Timing and Save Shaders apply when a game starts."),
-                    ])
-                }
-            }
-            .listRowBackground(LGRowBackground())
-            Section {
                 Text("Neroli is an iOS port of Azahar, the open-source Nintendo 3DS emulator "
                      + "that continues Citra, with a native Metal renderer. It is not affiliated "
                      + "with the Azahar developers or with Nintendo. Neroli is free software, "
@@ -1323,6 +1397,95 @@ struct AboutView: View {
             .listRowBackground(LGRowBackground())
         }
         .navigationTitle("About")
+        .lgSettingsStyle()
+    }
+}
+
+/// Logs, measurements and checks for finding out what goes wrong.
+struct DiagnosticsView: View {
+    @EnvironmentObject private var settings: AppSettings
+    @State private var helperReport: String?
+    @State private var testingHelper = false
+    @State private var sharedLog: SharedFile?
+    @State private var showingNoLog = false
+
+    var body: some View {
+        List {
+            Section {
+                Toggle("Show Performance Overlay", isOn: $settings.showPerformanceOverlay)
+                Toggle("Write Log", isOn: $settings.loggingEnabled)
+                Toggle("GPU Pass Timing", isOn: $settings.gpuPassTiming)
+                    .disabled(!settings.loggingEnabled)
+                Toggle("GPU Cost Breakdown", isOn: $settings.gpuCostProbe)
+                    .disabled(!settings.loggingEnabled)
+                // Not tied to the global Game Motion Vectors switch: a game can turn those on for
+                // itself in its own settings.
+                Toggle("Show Game Motion", isOn: $settings.showGameMotion)
+                Toggle("Temporal Jitter (Test)", isOn: $settings.temporalJitter)
+                Toggle("Save Shaders for Analysis", isOn: $settings.dumpShaders)
+                MetalFXProbeRow()
+                Button {
+                    if let url = LogExporter.makeShareableLog() {
+                        sharedLog = SharedFile(url: url)
+                    } else {
+                        showingNoLog = true
+                    }
+                } label: {
+                    Label("Share Log", systemImage: "square.and.arrow.up")
+                }
+            } header: {
+                InfoHeader("Diagnostics") {
+                    HelpList([
+                        HelpItem("Show Performance Overlay", "Shows the frame rate, speed, GPU time and frame pacing over the game."),
+                        HelpItem("MetalFX Interpolation Diagnostics", "Reports what this device's MetalFX offers for frame interpolation, for when frame generation does not start."),
+                        HelpItem("Share Log", "Shares the start and the end of the log and the last crash report, so the file stays small even when the full log is huge."),
+                        HelpItem("Write Log", "Off, only critical errors are written and the statistics line and its counters stop, which saves a little work. Turn it on before you play a game you want a log of."),
+                        HelpItem("Temporal Jitter (Test)", "Shifts the 3D picture by less than a pixel each frame, in a repeating pattern, as temporal upscaling needs it. On its own it makes the picture tremble slightly: it is a test before temporal upscaling uses it. With Show Game Motion on as well, the motion colors should stay as steady as without it (the game's motion leaves the jitter out), and text and the HUD should not tremble."),
+                        HelpItem("Show Game Motion", "With Game Motion Vectors on (in Settings or in a game's own settings), colors the top screen by how each part of the 3D picture moved since the frame before: red to the right, green downwards, stronger the further it moved; still parts stay clear. A check that the motion is right: walking, the ground should color evenly; turning the camera, everything should; a swinging arm should color differently from the body."),
+                        HelpItem("GPU Cost Breakdown", "A measurement for finding what makes a scene slow. While it is on, the game alternates every 2 seconds between drawing everything and leaving out a group of things (see-through cut-outs, blended effects, lit objects, then each of the most used shaders one by one) and writes to the log which. Parts of the picture disappear and come back while it runs; stand still in the slow spot, without touching the controls, for about a minute, then send the log. Turn it off afterwards. Needs Write Log, and GPU Pass Timing on too gives the most detail."),
+                        HelpItem("GPU Pass Timing", "With Write Log on, adds the GPU time of every kind of render pass to the log. It costs GPU time and can cause stutter, so only turn it on to measure something."),
+                        HelpItem("Save Shaders for Analysis", "Writes the game's most used shaders to Files › Neroli › shader_dump › (game ID) every 10 seconds or so, with an index.txt of how often each is used. Leave it off for playing."),
+                        HelpItem(note: "GPU Pass Timing and Save Shaders apply when a game starts."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+
+            Section {
+                Button(testingHelper ? "Testing the JIT Helper…" : "Test the JIT Helper") {
+                    testingHelper = true
+                    helperReport = nil
+                    AZJITHelper.test { report in
+                        helperReport = report
+                        testingHelper = false
+                    }
+                }
+                .disabled(testingHelper)
+                Button("Check the Connection to the Debug Service") {
+                    testingHelper = true
+                    helperReport = nil
+                    AZJITHelper.checkConnection { report in
+                        helperReport = report
+                        testingHelper = false
+                    }
+                }
+                .disabled(testingHelper)
+                if let helperReport {
+                    Text(helperReport)
+                        .font(.footnote.monospaced())
+                        .textSelection(.enabled)
+                }
+            } header: {
+                InfoHeader("JIT Helper Diagnostics") {
+                    HelpList([
+                        HelpItem("Test the JIT Helper / Check the Connection", "Report what the helper and the debug service answer, to find out why JIT does not turn on."),
+                        HelpItem(note: "The pairing file and the helper itself are set up in Settings › General › JIT."),
+                    ])
+                }
+            }
+            .listRowBackground(LGRowBackground())
+        }
+        .navigationTitle("Diagnostics")
         .lgSettingsStyle()
         .sheet(item: $sharedLog) { file in
             ShareSheet(url: file.url)

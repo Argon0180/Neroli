@@ -9,14 +9,14 @@
 //     (Bfc, Bfi, Sbfx, Ubfx), Movt, Rbit, Pkhbt, Pkhtb, Sel, Usad8, Usada8,
 //     synchronization (Ldrex/Strex{,b,h,d}, Clrex), and coprocessor (Mrc, Mcr)
 
-handle_Clz: {
+HANDLE_BEGIN(Clz) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     state_.regs[inst->rd] = val ? __builtin_clz(val) : 32;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Swi: {
+HANDLE_BEGIN(Swi) {
     CHECK_COND();
     // Software interrupt - dispatch to kernel SVC handler
     SET_PC(GET_PC() + inst->inst_size);
@@ -36,16 +36,18 @@ handle_Swi: {
     // block (context may have changed). Don't halt - PrepareReschedule
     // will set halted_ if the kernel needs a reschedule.
     local_pc = state_.regs[15];
-    goto done;
+    GOTO_DONE();
 }
 
-handle_Mrs: {
+HANDLE_BEGIN(Mrs) {
+    FLAGS_READY();
     CHECK_COND();
     state_.regs[inst->rd] = state_.GetCPSR();
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Msr: {
+HANDLE_BEGIN(Msr) {
+    FLAGS_READY();
     CHECK_COND();
     u32 value = (inst->dp.rm != 0xFF) ? state_.regs[inst->dp.rm] : inst->dp.imm;
     // Only update allowed fields (based on mask in flags)
@@ -62,7 +64,7 @@ handle_Msr: {
 // Extension Instructions
 // ----------------------------------------------------------------------------
 
-handle_Sxtb: {
+HANDLE_BEGIN(Sxtb) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     u8 rotation = inst->dp.shift_imm;
@@ -71,7 +73,7 @@ handle_Sxtb: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Sxth: {
+HANDLE_BEGIN(Sxth) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     u8 rotation = inst->dp.shift_imm;
@@ -80,7 +82,7 @@ handle_Sxth: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uxtb: {
+HANDLE_BEGIN(Uxtb) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     u8 rotation = inst->dp.shift_imm;
@@ -89,7 +91,7 @@ handle_Uxtb: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uxth: {
+HANDLE_BEGIN(Uxth) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     u8 rotation = inst->dp.shift_imm;
@@ -102,21 +104,21 @@ handle_Uxth: {
 // Byte Reversal
 // ----------------------------------------------------------------------------
 
-handle_Rev: {
+HANDLE_BEGIN(Rev) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     state_.regs[inst->rd] = __builtin_bswap32(val);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Rev16: {
+HANDLE_BEGIN(Rev16) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     state_.regs[inst->rd] = ((val & 0xFF00FF00) >> 8) | ((val & 0x00FF00FF) << 8);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Revsh: {
+HANDLE_BEGIN(Revsh) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     u16 swapped = ((val & 0xFF) << 8) | ((val >> 8) & 0xFF);
@@ -128,7 +130,7 @@ handle_Revsh: {
 // Saturating Arithmetic
 // ----------------------------------------------------------------------------
 
-handle_Qadd: {
+HANDLE_BEGIN(Qadd) {
     // QADD Rd, Rm, Rn - Signed saturating add
     CHECK_COND();
     s32 rm = static_cast<s32>(state_.regs[inst->dp.rm]);
@@ -146,7 +148,7 @@ handle_Qadd: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qsub: {
+HANDLE_BEGIN(Qsub) {
     // QSUB Rd, Rm, Rn - Signed saturating subtract
     CHECK_COND();
     s32 rm = static_cast<s32>(state_.regs[inst->dp.rm]);
@@ -164,7 +166,7 @@ handle_Qsub: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qdadd: {
+HANDLE_BEGIN(Qdadd) {
     // QDADD Rd, Rm, Rn - Signed saturating double and add
     // Rd = saturate(Rm + saturate(Rn * 2))
     CHECK_COND();
@@ -196,7 +198,7 @@ handle_Qdadd: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qdsub: {
+HANDLE_BEGIN(Qdsub) {
     // QDSUB Rd, Rm, Rn - Signed saturating double and subtract
     // Rd = saturate(Rm - saturate(Rn * 2))
     CHECK_COND();
@@ -228,7 +230,7 @@ handle_Qdsub: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ssat: {
+HANDLE_BEGIN(Ssat) {
     // SSAT Rd, #sat, Rm{, shift}
     // Saturate signed value to sat bits (-2^(sat-1) to 2^(sat-1)-1)
     CHECK_COND();
@@ -260,7 +262,7 @@ handle_Ssat: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Usat: {
+HANDLE_BEGIN(Usat) {
     // USAT Rd, #sat, Rm{, shift}
     // Saturate to unsigned value to sat bits (0 to 2^sat-1)
     CHECK_COND();
@@ -298,7 +300,7 @@ handle_Usat: {
 #define SET_GE(val) (state_.cpsr_other = (state_.cpsr_other & ~0x000F0000u) | (((val) & 0xF) << 16))
 #define GET_GE() ((state_.cpsr_other >> 16) & 0xF)
 
-handle_Sadd16: {
+HANDLE_BEGIN(Sadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -313,7 +315,7 @@ handle_Sadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ssub16: {
+HANDLE_BEGIN(Ssub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -328,7 +330,7 @@ handle_Ssub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Sadd8: {
+HANDLE_BEGIN(Sadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -346,7 +348,7 @@ handle_Sadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ssub8: {
+HANDLE_BEGIN(Ssub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -364,7 +366,7 @@ handle_Ssub8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uadd16: {
+HANDLE_BEGIN(Uadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -378,7 +380,7 @@ handle_Uadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Usub16: {
+HANDLE_BEGIN(Usub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -392,7 +394,7 @@ handle_Usub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uadd8: {
+HANDLE_BEGIN(Uadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -410,7 +412,7 @@ handle_Uadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Usub8: {
+HANDLE_BEGIN(Usub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -428,7 +430,7 @@ handle_Usub8: {
 }
 
 // Unsigned saturating parallel operations
-handle_Uqadd16: {
+HANDLE_BEGIN(Uqadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -440,7 +442,7 @@ handle_Uqadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uqsub16: {
+HANDLE_BEGIN(Uqsub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -452,7 +454,7 @@ handle_Uqsub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uqadd8: {
+HANDLE_BEGIN(Uqadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -468,7 +470,7 @@ handle_Uqadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uqsub8: {
+HANDLE_BEGIN(Uqsub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -484,7 +486,7 @@ handle_Uqsub8: {
 }
 
 // Signed saturating parallel operations
-handle_Qadd16: {
+HANDLE_BEGIN(Qadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -497,7 +499,7 @@ handle_Qadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qsub16: {
+HANDLE_BEGIN(Qsub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -510,7 +512,7 @@ handle_Qsub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qadd8: {
+HANDLE_BEGIN(Qadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -526,7 +528,7 @@ handle_Qadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Qsub8: {
+HANDLE_BEGIN(Qsub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -543,7 +545,7 @@ handle_Qsub8: {
 }
 
 // Signed halving parallel operations
-handle_Shadd16: {
+HANDLE_BEGIN(Shadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -554,7 +556,7 @@ handle_Shadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Shsub16: {
+HANDLE_BEGIN(Shsub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -565,7 +567,7 @@ handle_Shsub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Shadd8: {
+HANDLE_BEGIN(Shadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -579,7 +581,7 @@ handle_Shadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Shsub8: {
+HANDLE_BEGIN(Shsub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -594,7 +596,7 @@ handle_Shsub8: {
 }
 
 // Unsigned halving parallel operations
-handle_Uhadd16: {
+HANDLE_BEGIN(Uhadd16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -604,7 +606,7 @@ handle_Uhadd16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uhsub16: {
+HANDLE_BEGIN(Uhsub16) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -614,7 +616,7 @@ handle_Uhsub16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uhadd8: {
+HANDLE_BEGIN(Uhadd8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -628,7 +630,7 @@ handle_Uhadd8: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uhsub8: {
+HANDLE_BEGIN(Uhsub8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -643,7 +645,7 @@ handle_Uhsub8: {
 }
 
 // Extend with Add operations
-handle_Sxtab: {
+HANDLE_BEGIN(Sxtab) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -652,7 +654,7 @@ handle_Sxtab: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Sxtab16: {
+HANDLE_BEGIN(Sxtab16) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -664,7 +666,7 @@ handle_Sxtab16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Sxtah: {
+HANDLE_BEGIN(Sxtah) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -673,7 +675,7 @@ handle_Sxtah: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uxtab: {
+HANDLE_BEGIN(Uxtab) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -681,7 +683,7 @@ handle_Uxtab: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uxtab16: {
+HANDLE_BEGIN(Uxtab16) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -693,7 +695,7 @@ handle_Uxtab16: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Uxtah: {
+HANDLE_BEGIN(Uxtah) {
     CHECK_COND();
     u32 rm_val = state_.regs[inst->dp.rm];
     u32 rotated = std::rotr(rm_val, inst->dp.shift_imm);
@@ -702,7 +704,7 @@ handle_Uxtah: {
 }
 
 // Bit field operations
-handle_Bfc: {
+HANDLE_BEGIN(Bfc) {
     CHECK_COND();
     u32 lsb = inst->dp.imm;
     u32 width = inst->dp.shift_imm;
@@ -712,7 +714,7 @@ handle_Bfc: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Bfi: {
+HANDLE_BEGIN(Bfi) {
     CHECK_COND();
     u32 lsb = inst->dp.imm;
     u32 width = inst->dp.shift_imm;
@@ -722,7 +724,7 @@ handle_Bfi: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Sbfx: {
+HANDLE_BEGIN(Sbfx) {
     CHECK_COND();
     u32 lsb = inst->dp.imm;
     u32 width = inst->dp.shift_imm;
@@ -737,7 +739,7 @@ handle_Sbfx: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ubfx: {
+HANDLE_BEGIN(Ubfx) {
     CHECK_COND();
     u32 lsb = inst->dp.imm;
     u32 width = inst->dp.shift_imm;
@@ -747,7 +749,7 @@ handle_Ubfx: {
 }
 
 // MOVT - Move Top (set upper 16 bits, preserve lower 16)
-handle_Movt: {
+HANDLE_BEGIN(Movt) {
     CHECK_COND();
     u32 imm16 = inst->dp.imm;
     state_.regs[inst->rd] = (state_.regs[inst->rd] & 0xFFFF) | (imm16 << 16);
@@ -755,7 +757,7 @@ handle_Movt: {
 }
 
 // RBIT - Reverse bits
-handle_Rbit: {
+HANDLE_BEGIN(Rbit) {
     CHECK_COND();
     u32 val = state_.regs[inst->dp.rm];
     val = ((val & 0x55555555) << 1) | ((val & 0xAAAAAAAA) >> 1);
@@ -771,7 +773,7 @@ handle_Rbit: {
 // SIMD/Packed
 // ----------------------------------------------------------------------------
 
-handle_Pkhbt: {
+HANDLE_BEGIN(Pkhbt) {
     // PKHBT Rd, Rn, Rm{, LSL #imm}
     // Rd[15:0] = Rn[15:0], Rd[31:16] = (Rm << shift)[31:16]
     CHECK_COND();
@@ -782,7 +784,7 @@ handle_Pkhbt: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Pkhtb: {
+HANDLE_BEGIN(Pkhtb) {
     // PKHTB Rd, Rn, Rm{, ASR #imm}
     // Rd[31:16] = Rn[31:16], Rd[15:0] = (Rm >> shift)[15:0] (arithmetic shift)
     CHECK_COND();
@@ -797,7 +799,7 @@ handle_Pkhtb: {
 }
 
 // SEL: select bytes based on GE flags
-handle_Sel: {
+HANDLE_BEGIN(Sel) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -812,7 +814,7 @@ handle_Sel: {
 }
 
 // USAD8: unsigned sum of absolute differences
-handle_Usad8: {
+HANDLE_BEGIN(Usad8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -827,7 +829,7 @@ handle_Usad8: {
 }
 
 // USADA8: unsigned sum of absolute differences with accumulate
-handle_Usada8: {
+HANDLE_BEGIN(Usada8) {
     CHECK_COND();
     u32 rn = state_.regs[inst->dp.rn];
     u32 rm = state_.regs[inst->dp.rm];
@@ -881,47 +883,47 @@ handle_Usada8: {
     exclusive_.valid = false;                                                                       \
     state_.regs[inst->rd] = ok ? 0 : 1;
 
-handle_Ldrex: {
+HANDLE_BEGIN(Ldrex) {
     EXCLUSIVE_LOAD(32, u32, Read32);
     state_.regs[inst->rd] = value;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Strex: {
+HANDLE_BEGIN(Strex) {
     EXCLUSIVE_STORE(32, u32, WriteExclusive32, state_.regs[inst->dp.rm]);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ldrexb: {
+HANDLE_BEGIN(Ldrexb) {
     EXCLUSIVE_LOAD(8, u8, Read8);
     state_.regs[inst->rd] = value;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Strexb: {
+HANDLE_BEGIN(Strexb) {
     EXCLUSIVE_STORE(8, u8, WriteExclusive8, static_cast<u8>(state_.regs[inst->dp.rm]));
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ldrexh: {
+HANDLE_BEGIN(Ldrexh) {
     EXCLUSIVE_LOAD(16, u16, Read16);
     state_.regs[inst->rd] = value;
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Strexh: {
+HANDLE_BEGIN(Strexh) {
     EXCLUSIVE_STORE(16, u16, WriteExclusive16, static_cast<u16>(state_.regs[inst->dp.rm]));
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Ldrexd: {
+HANDLE_BEGIN(Ldrexd) {
     EXCLUSIVE_LOAD(64, u64, Read64);
     state_.regs[inst->rd] = static_cast<u32>(value);
     state_.regs[inst->rd + 1] = static_cast<u32>(value >> 32);
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Strexd: {
+HANDLE_BEGIN(Strexd) {
     const u64 dval = static_cast<u64>(state_.regs[inst->dp.rm]) |
                      (static_cast<u64>(state_.regs[inst->dp.rm + 1]) << 32);
     EXCLUSIVE_STORE(64, u64, WriteExclusive64, dval);
@@ -931,7 +933,7 @@ handle_Strexd: {
 #undef EXCLUSIVE_LOAD
 #undef EXCLUSIVE_STORE
 
-handle_Clrex:
+HANDLE_BEGIN(Clrex)
     exclusive_.valid = false;
     ADVANCE_AND_DISPATCH();
 
@@ -939,7 +941,8 @@ handle_Clrex:
 // Coprocessor (CP15) Instructions
 // ----------------------------------------------------------------------------
 
-handle_Mrc: {
+HANDLE_BEGIN(Mrc) {
+    FLAGS_READY();
     // MRC p15, opc1, Rt, CRn, CRm, opc2
     CHECK_COND();
     u32 crn = inst->dp.rn;       // CRn
@@ -964,7 +967,7 @@ handle_Mrc: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Mcr: {
+HANDLE_BEGIN(Mcr) {
     // MCR p15, opc1, Rt, CRn, CRm, opc2
     CHECK_COND();
     u32 crn = inst->dp.rn;

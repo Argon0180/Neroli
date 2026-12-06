@@ -103,6 +103,10 @@ struct PassStats {
     u32 depth_cleared = 0;
     u32 depth_store_unused = 0;
     u64 depth_store_unused_bytes = 0;
+    // Defer Clears: clears that waited and became the load action (or the first draw) of a later
+    // pass of their texture, and those done first because a draw sampled the texture.
+    u32 deferred_clears_folded = 0;
+    u32 deferred_clears_read = 0;
     // Hardware vertex shader draws: native ones (shared vertices shaded once), and the ones drawn
     // corner by corner (lit models, fans, or the setting off), with the vertices they draw.
     u32 hw_native = 0, hw_lit = 0, hw_other = 0;
@@ -155,6 +159,11 @@ std::vector<std::string> TakeRenderPassSummary(std::size_t max_lines) {
     if (stats.whole_clears_in_pass > 0) {
         lines.push_back(fmt::format("whole clears drawn into the pass rendering to the texture: {}",
                                     stats.whole_clears_in_pass));
+    }
+    if (stats.deferred_clears_folded + stats.deferred_clears_read > 0) {
+        lines.push_back(fmt::format("deferred clears: {} done by a later pass of their texture, "
+                                    "{} done first because a draw sampled it",
+                                    stats.deferred_clears_folded, stats.deferred_clears_read));
     }
     if (stats.rect_clears_merged + stats.rect_clears_alone > 0) {
         lines.push_back(fmt::format("partial clears: {} drawn in the game's passes, {} in a pass of "
@@ -622,14 +631,29 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
         // The presentation gets a command buffer of its own, see RendererMetal::RenderToLayer.
         const bool is_presentation = tick == presentation_tick;
         std::atomic<u64>* gpu_tick_ptr = &gpu_tick;
+        command_buffer_waits = std::make_shared<std::atomic<bool>>(false);
+        const std::shared_ptr<std::atomic<bool>> waits = command_buffer_waits;
         [command_buffer addCompletedHandler:^(id<MTLCommandBuffer> buffer) {
           if (buffer.status == MTLCommandBufferStatusError) {
               LOG_CRITICAL(Render, "Metal command buffer {} failed: {}", tick,
                            [buffer.error.localizedDescription UTF8String]);
           }
           ResolvePassTiming(batch, buffer.status == MTLCommandBufferStatusCompleted);
-          if (buffer.GPUEndTime > buffer.GPUStartTime) {
-              const u64 ns = static_cast<u64>((buffer.GPUEndTime - buffer.GPUStartTime) * 1e9);
+          const double end = buffer.GPUEndTime;
+          double start = buffer.GPUStartTime;
+          if (waits->load(std::memory_order_relaxed)) {
+              // Its work began once the made frame it waited for was done.
+              const double made_end = Stats().interpolation_end.load(std::memory_order_relaxed);
+              if (made_end > start && made_end < end) {
+                  start = made_end;
+              }
+          }
+          double known_end = Stats().game_end.load(std::memory_order_relaxed);
+          while (known_end < end && !Stats().game_end.compare_exchange_weak(
+                                        known_end, end, std::memory_order_relaxed)) {
+          }
+          if (end > start) {
+              const u64 ns = static_cast<u64>((end - start) * 1e9);
               Stats().gpu_ns.fetch_add(ns, std::memory_order_relaxed);
               Stats().adapt_gpu_ns.fetch_add(ns, std::memory_order_relaxed);
               if (is_presentation) {
@@ -643,6 +667,11 @@ id<MTLCommandBuffer> Scheduler::CommandBuffer() {
         }];
     }
     return command_buffer;
+}
+
+void Scheduler::NoteWaitForInterpolation() {
+    CommandBuffer();
+    command_buffer_waits->store(true, std::memory_order_relaxed);
 }
 
 void Scheduler::AddPendingClear(const PendingClear& clear) {
@@ -664,7 +693,7 @@ void Scheduler::ClearColor(id<MTLTexture> texture, u32 level, u32 slice, MTLClea
     // end (it would store the target and the next pass load it again).
     if (GetQualityOptions().draw_optimizations && render_encoder != nil && has_render_target &&
         current_target.color == texture && current_target.color_level == level &&
-        current_target.color_slice == slice && pending_clears.empty()) {
+        current_target.color_slice == slice && !HasPendingClearOn(texture)) {
         const u32 width = static_cast<u32>(std::max<NSUInteger>(texture.width >> level, 1));
         const u32 height = static_cast<u32>(std::max<NSUInteger>(texture.height >> level, 1));
         const PendingClear clear{.texture = texture,
@@ -687,17 +716,25 @@ void Scheduler::ClearColor(id<MTLTexture> texture, u32 level, u32 slice, MTLClea
     }
     // The texture may be in use by the active encoder (sampled), end it so the clear is ordered
     // after what was recorded.
-    end_reason = "a clear";
-    EndEncoding();
-    end_reason = nullptr;
-    AddPendingClear({.texture = texture, .level = level, .slice = slice, .color = color});
+    const bool keep_pass = DeferClearOf(texture);
+    if (!keep_pass) {
+        end_reason = "a clear";
+        EndPass();
+        end_reason = nullptr;
+    }
+    AddPendingClear({.texture = texture,
+                     .level = level,
+                     .slice = slice,
+                     .color = color,
+                     .deferred = keep_pass && render_encoder != nil});
 }
 
 void Scheduler::ClearDepthStencil(id<MTLTexture> texture, u32 level, bool stencil, double depth,
                                   u32 stencil_value) {
+    NoteDepthClear(texture);
     if (GetQualityOptions().draw_optimizations && render_encoder != nil && has_render_target &&
         current_target.depth == texture && current_target.depth_level == level &&
-        (!stencil || current_target.has_stencil) && pending_clears.empty()) {
+        (!stencil || current_target.has_stencil) && !HasPendingClearOn(texture)) {
         const u32 width = static_cast<u32>(std::max<NSUInteger>(texture.width >> level, 1));
         const u32 height = static_cast<u32>(std::max<NSUInteger>(texture.height >> level, 1));
         const PendingClear clear{.texture = texture,
@@ -718,15 +755,19 @@ void Scheduler::ClearDepthStencil(id<MTLTexture> texture, u32 level, bool stenci
         encoder_generation++;
         return;
     }
-    end_reason = "a clear";
-    EndEncoding();
-    end_reason = nullptr;
+    const bool keep_pass = DeferClearOf(texture);
+    if (!keep_pass) {
+        end_reason = "a clear";
+        EndPass();
+        end_reason = nullptr;
+    }
     AddPendingClear({.texture = texture,
                      .level = level,
                      .is_depth = true,
                      .has_stencil = stencil,
                      .depth = depth,
-                     .stencil = stencil_value});
+                     .stencil = stencil_value,
+                     .deferred = keep_pass && render_encoder != nil});
 }
 
 void Scheduler::NoteWholeClearInPass() {
@@ -775,7 +816,7 @@ void Scheduler::ClearColorRect(id<MTLTexture> texture, u32 level, u32 slice,
     // before it.
     if (render_encoder != nil && has_render_target && current_target.color == texture &&
         current_target.color_level == level && current_target.color_slice == slice &&
-        pending_clears.empty()) {
+        !HasPendingClearOn(texture)) {
         DrawRectClear(render_encoder, clear, texture.pixelFormat,
                       current_target.depth != nil ? current_target.depth.pixelFormat
                                                   : MTLPixelFormatInvalid,
@@ -789,15 +830,21 @@ void Scheduler::ClearColorRect(id<MTLTexture> texture, u32 level, u32 slice,
     }
     // The texture may be in use by the active encoder (sampled), end it so the clear is ordered
     // after what was recorded.
-    end_reason = "a clear";
-    EndEncoding();
-    end_reason = nullptr;
-    AddPendingClear(clear);
+    const bool keep_pass = DeferClearOf(texture);
+    if (!keep_pass) {
+        end_reason = "a clear";
+        EndPass();
+        end_reason = nullptr;
+    }
+    PendingClear waiting = clear;
+    waiting.deferred = keep_pass && render_encoder != nil;
+    AddPendingClear(waiting);
 }
 
 void Scheduler::ClearDepthStencilRect(id<MTLTexture> texture, u32 level, bool stencil,
                                       const Common::Rectangle<u32>& rect, double depth,
                                       u32 stencil_value) {
+    NoteDepthClear(texture);
     const PendingClear clear{.texture = texture,
                              .level = level,
                              .is_depth = true,
@@ -808,7 +855,7 @@ void Scheduler::ClearDepthStencilRect(id<MTLTexture> texture, u32 level, bool st
                              .rect = rect};
     if (render_encoder != nil && has_render_target && current_target.depth == texture &&
         current_target.depth_level == level && (!stencil || current_target.has_stencil) &&
-        pending_clears.empty()) {
+        !HasPendingClearOn(texture)) {
         DrawRectClear(render_encoder, clear,
                       current_target.color != nil ? current_target.color.pixelFormat
                                                   : MTLPixelFormatInvalid,
@@ -818,10 +865,15 @@ void Scheduler::ClearDepthStencilRect(id<MTLTexture> texture, u32 level, bool st
         encoder_generation++;
         return;
     }
-    end_reason = "a clear";
-    EndEncoding();
-    end_reason = nullptr;
-    AddPendingClear(clear);
+    const bool keep_pass = DeferClearOf(texture);
+    if (!keep_pass) {
+        end_reason = "a clear";
+        EndPass();
+        end_reason = nullptr;
+    }
+    PendingClear waiting = clear;
+    waiting.deferred = keep_pass && render_encoder != nil;
+    AddPendingClear(waiting);
 }
 
 void Scheduler::FlushPendingClears() {
@@ -830,7 +882,7 @@ void Scheduler::FlushPendingClears() {
     }
     std::vector<PendingClear> clears;
     clears.swap(pending_clears);
-    EndEncoding();
+    EndPass();
     for (const PendingClear& clear : clears) {
         // A whole clear of a texture that has a multisampled copy (MSAA) clears the copy too and
         // resolves it into the texture, so the copy stays up to date and is not refreshed from
@@ -928,7 +980,7 @@ void Scheduler::FlushPendingClears() {
             has_render_target = false;
             encoder_generation++;
             end_reason = "a clear that no pass could take over";
-            EndEncoding();
+            EndPass();
             end_reason = nullptr;
             continue;
         }
@@ -988,7 +1040,7 @@ void Scheduler::FlushPendingClears() {
         has_render_target = false;
         encoder_generation++;
         end_reason = "a clear that no pass could take over";
-        EndEncoding();
+        EndPass();
         end_reason = nullptr;
     }
 }
@@ -999,19 +1051,46 @@ id<MTLBlitCommandEncoder> Scheduler::BlitEncoder() {
     }
     FlushPendingClears();
     end_reason = "a blit (copy or upload)";
-    EndEncoding();
+    EndPass();
     end_reason = nullptr;
     blit_encoder = [CommandBuffer() blitCommandEncoder];
     Stats().blit_passes.fetch_add(1, std::memory_order_relaxed);
     return blit_encoder;
 }
 
+bool Scheduler::PassHasMotion(const RenderTarget& target) const {
+    if (IsRenderingTo(target) && !PendingClearsTouch(target)) {
+        return current_target.motion != nil;
+    }
+    if (target.motion == nil || (target.samples > 1 && motion_msaa_failed)) {
+        return false;
+    }
+    for (const PendingClear& clear : pending_clears) {
+        if (!clear.partial) {
+            continue;
+        }
+        const bool color_match = !clear.is_depth && target.color != nil &&
+                                 clear.texture == target.color &&
+                                 clear.level == target.color_level &&
+                                 clear.slice == target.color_slice;
+        const bool depth_match = clear.is_depth && target.depth != nil &&
+                                 clear.texture == target.depth &&
+                                 clear.level == target.depth_level;
+        if (color_match || depth_match) {
+            return false;
+        }
+    }
+    return true;
+}
+
 id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target) {
-    if (IsRenderingTo(target) && pending_clears.empty()) {
+    if (IsRenderingTo(target) && !PendingClearsTouch(target)) {
         return render_encoder;
     }
+    // Whether this pass has the motion attachment, decided before the clears are taken.
+    bool with_motion = PassHasMotion(target);
     end_reason = "another target";
-    EndEncoding();
+    EndPass();
     end_reason = nullptr;
 
     // Clears of this pass's attachments become its load actions, the others happen first.
@@ -1049,8 +1128,35 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
                 others.push_back(clear);
             }
         }
+        // Defer Clears: the clears of textures this pass does not draw into keep waiting for a
+        // pass that does, or until the texture is read (EndEncoding, BlitEncoder, the utility
+        // passes, Flush and FlushClearsBeforeSampling do them first).
+        std::vector<PendingClear> waiting;
+        if (GetQualityOptions().defer_clears) {
+            std::erase_if(others, [&](PendingClear& clear) {
+                if ((target.color != nil && clear.texture == target.color) ||
+                    (target.depth != nil && clear.texture == target.depth)) {
+                    return false;
+                }
+                clear.deferred = true;
+                waiting.push_back(clear);
+                return true;
+            });
+        }
         pending_clears.swap(others);
         FlushPendingClears();
+        pending_clears.swap(waiting);
+        if (StatisticsEnabled()) {
+            u32 folded = (color_clear && color_clear->deferred ? 1 : 0) +
+                         (depth_clear && depth_clear->deferred ? 1 : 0);
+            for (const PendingClear& clear : rect_clears) {
+                folded += clear.deferred ? 1 : 0;
+            }
+            if (folded > 0) {
+                std::scoped_lock lock{g_pass_mutex};
+                g_pass_stats.deferred_clears_folded += folded;
+            }
+        }
     }
 
     // MSAA: the pass draws into multisampled copies of its attachments, which it loads, stores
@@ -1085,7 +1191,31 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
         Stats().msaa_plain_passes.fetch_add(1, std::memory_order_relaxed);
     }
 
+    // MSAA: the pass draws the motion into a multisampled copy as well (the attachments of a pass
+    // have one sample count), resolved into the attachment at its end, which is what frame
+    // generation reads. The samples of a pixel are averaged there. Without a copy, no motion.
+    MotionMsaa* motion_copy = nullptr;
+    if (with_motion && target.samples > 1) {
+        motion_copy = MotionMsaaFor(target.motion, target.samples);
+        with_motion = motion_copy != nullptr;
+    }
     MTLRenderPassDescriptor* descriptor = [MTLRenderPassDescriptor renderPassDescriptor];
+    if (with_motion) {
+        MTLRenderPassColorAttachmentDescriptor* motion = descriptor.colorAttachments[1];
+        motion.texture = target.motion;
+        motion.loadAction = target.motion_clear ? MTLLoadActionClear : MTLLoadActionLoad;
+        motion.clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 0.0);
+        motion.storeAction = MTLStoreActionStore;
+        if (motion_copy != nullptr) {
+            motion.texture = motion_copy->msaa;
+            motion.resolveTexture = target.motion;
+            motion.storeAction = MTLStoreActionStoreAndMultisampleResolve;
+            if (!motion_copy->valid) {
+                motion.loadAction = MTLLoadActionClear;
+            }
+            motion_copy->valid = true;
+        }
+    }
     if (target.color != nil) {
         MTLRenderPassColorAttachmentDescriptor* color = descriptor.colorAttachments[0];
         color.texture = target.color;
@@ -1174,6 +1304,9 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(const RenderTarget& target
                       std::max(target.width, 1u), std::max(target.height, 1u));
     }
     current_target = target;
+    if (!with_motion) {
+        current_target.motion = nil;
+    }
     has_render_target = true;
     encoder_generation++;
     return render_encoder;
@@ -1184,7 +1317,7 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(MTLRenderPassDescriptor* d
     const char* label = pass_label;
     pass_label = nullptr;
     end_reason = "a utility pass (clear, blit, present)";
-    EndEncoding();
+    EndPass();
     end_reason = nullptr;
     FlushPendingClears();
     pass_label = label;
@@ -1212,6 +1345,40 @@ id<MTLRenderCommandEncoder> Scheduler::BeginRendering(MTLRenderPassDescriptor* d
     has_render_target = false;
     encoder_generation++;
     return render_encoder;
+}
+
+Scheduler::MotionMsaa* Scheduler::MotionMsaaFor(id<MTLTexture> motion, u32 samples) {
+    const auto key = reinterpret_cast<std::uintptr_t>((__bridge void*)motion);
+    if (motion_msaa.size() > 32 && motion_msaa.find(key) == motion_msaa.end()) {
+        motion_msaa.clear(); // Copies of old motion textures (the rasterizer remakes those too)
+    }
+    MotionMsaa& entry = motion_msaa[key];
+    id<MTLTexture> owner = entry.owner;
+    if (owner != motion || entry.msaa == nil || entry.msaa.sampleCount != samples ||
+        entry.msaa.width != motion.width || entry.msaa.height != motion.height) {
+        MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
+        desc.textureType = MTLTextureType2DMultisample;
+        desc.pixelFormat = motion.pixelFormat;
+        desc.width = motion.width;
+        desc.height = motion.height;
+        desc.sampleCount = samples;
+        desc.storageMode = MTLStorageModePrivate;
+        desc.usage = MTLTextureUsageRenderTarget;
+        entry.msaa = [queue.device newTextureWithDescriptor:desc];
+        entry.owner = motion;
+        entry.valid = false;
+        if (entry.msaa == nil) {
+            LOG_ERROR(Render,
+                      "Could not create a {}x{} multisampled motion texture ({} samples): the game's "
+                      "motion vectors are off with MSAA",
+                      motion.width, motion.height, samples);
+            motion_msaa_failed = true;
+            motion_msaa.erase(key);
+            return nullptr;
+        }
+        entry.msaa.label = @"MSAA motion";
+    }
+    return &entry;
 }
 
 id<MTLTexture> Scheduler::MsaaFor(id<MTLTexture> texture, id<MTLTexture> stencil_view,
@@ -1247,7 +1414,7 @@ id<MTLTexture> Scheduler::MsaaFor(id<MTLTexture> texture, id<MTLTexture> stencil
                                   : nil;
         msaa_refresher(texture, view, entry.msaa, is_depth);
         end_reason = "refreshing a multisampled copy";
-        EndEncoding();
+        EndPass();
         end_reason = nullptr;
         if (StatisticsEnabled()) {
             Stats().msaa_refreshes.fetch_add(1, std::memory_order_relaxed);
@@ -1291,6 +1458,60 @@ void Scheduler::SweepMsaaTextures() {
 }
 
 void Scheduler::EndEncoding() {
+    if (GetQualityOptions().defer_clears && !pending_clears.empty()) {
+        FlushPendingClears(); // Ends the active pass first
+    }
+    EndPass();
+}
+
+bool Scheduler::HasPendingClearOn(id<MTLTexture> texture) const {
+    if (texture == nil) {
+        return false;
+    }
+    id<MTLTexture> parent = texture.parentTexture;
+    for (const PendingClear& clear : pending_clears) {
+        if (clear.texture == texture || (parent != nil && clear.texture == parent)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Scheduler::PendingClearsTouch(const RenderTarget& target) const {
+    for (const PendingClear& clear : pending_clears) {
+        if ((target.color != nil && clear.texture == target.color) ||
+            (target.depth != nil && clear.texture == target.depth)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool Scheduler::DeferClearOf(id<MTLTexture> texture) const {
+    if (!GetQualityOptions().defer_clears) {
+        return false;
+    }
+    if (render_encoder == nil || !has_render_target) {
+        return true; // No pass to end
+    }
+    return current_target.color != texture && current_target.depth != texture &&
+           current_target.motion != texture;
+}
+
+void Scheduler::FlushClearsBeforeSampling(id<MTLTexture> texture) {
+    if (pending_clears.empty() || !HasPendingClearOn(texture)) {
+        return;
+    }
+    if (StatisticsEnabled()) {
+        std::scoped_lock lock{g_pass_mutex};
+        g_pass_stats.deferred_clears_read++;
+    }
+    end_reason = "a waiting clear of a texture a draw samples";
+    FlushPendingClears();
+    end_reason = nullptr;
+}
+
+void Scheduler::EndPass() {
     if (render_encoder != nil) {
         EndPassStats();
         [render_encoder endEncoding];
@@ -1351,7 +1572,7 @@ void Scheduler::Flush() {
         func();
     }
     end_reason = "a submit (readback, frame end)";
-    EndEncoding();
+    EndPass();
     end_reason = nullptr;
     FlushPendingClears();
     if (command_buffer == nil && pending_drawables.empty()) {

@@ -38,7 +38,8 @@ namespace {
 
 /// Disk cache file layout: a CacheHeader followed by records (RecordHeader + payload).
 constexpr u32 CACHE_MAGIC = 0x434C544D; // "MTLC"
-constexpr u32 CACHE_VERSION = 3; // 2: vertex shaders take VSDepth, 3: hardware scissor
+constexpr u32 CACHE_VERSION = 5; // 2: vertex shaders take VSDepth, 3: hardware scissor, 4: jitter,
+                                  // 5: normalized FS configs, TEV and LUT scales as uniforms
 
 struct CacheHeader {
     u32 magic;
@@ -182,10 +183,33 @@ PipelineCache::PipelineCache(const Instance& instance_, MTLVertexDescriptor* ver
     CompileShader(*trivial_vertex_shader);
     ASSERT_MSG(!trivial_vertex_shader->failed, "Failed to compile the Metal vertex shader");
 
+    // The software vertex path with the game's motion vectors: the positions of the frame before
+    // come from a buffer of their own, one float4 per vertex.
+    trivial_motion_vertex_shader = MakeShader(
+        1, true,
+        MSL::GenerateTrivialVertexShader(GetProfile().has_clip_planes,
+                                         GetQualityOptions().half_interpolants, true));
+    CompileShader(*trivial_motion_vertex_shader);
+    if (trivial_motion_vertex_shader->failed) {
+        LOG_WARNING(Render, "The vertex shader for the game's motion vectors failed to compile");
+    }
+    vertex_shaders.try_emplace(1, trivial_motion_vertex_shader);
+    motion_vertex_descriptor = [vertex_descriptor copy];
+    motion_vertex_descriptor.attributes[8].format = MTLVertexFormatFloat4;
+    motion_vertex_descriptor.attributes[8].offset = 0;
+    motion_vertex_descriptor.attributes[8].bufferIndex = MSL::VS_BUFFER_VERTEX_PREVIOUS;
+    motion_vertex_descriptor.layouts[MSL::VS_BUFFER_VERTEX_PREVIOUS].stride = 16;
+    motion_vertex_descriptor.layouts[MSL::VS_BUFFER_VERTEX_PREVIOUS].stepFunction =
+        MTLVertexStepFunctionPerVertex;
+
     // Leave a core for the emulated CPU and one for the GPU thread.
     const u32 cores = std::max(std::thread::hardware_concurrency(), 2u);
     const std::size_t num_workers = std::clamp<u32>(cores - 2, 1, 4);
     workers = std::make_unique<Common::ThreadWorker>(num_workers, "MetalShaderWorker");
+}
+
+bool PipelineCache::MotionVertexShaderReady() const {
+    return trivial_motion_vertex_shader && !trivial_motion_vertex_shader->failed;
 }
 
 PipelineCache::~PipelineCache() {
@@ -461,9 +485,13 @@ u8 PipelineCache::ConservativeWDepth(const Pica::RegsInternal& regs,
 PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInternal& regs,
                                                              const Pica::Shader::UserConfig& user,
                                                              bool has_color_attachment,
-                                                             bool has_depth_attachment) {
-    const Pica::Shader::FSConfig fs_config{regs};
+                                                             bool has_depth_attachment,
+                                                             u8 motion_output) {
+    const Pica::Shader::FSConfig fs_config{regs, true, accurate_color_truncation};
     MSL::MetalFSConfig metal_config{};
+    // The game's motion vectors only go with a color attachment (and not into shadow maps).
+    metal_config.motion_output =
+        has_color_attachment && !regs.framebuffer.IsShadowRendering() ? motion_output : 0;
     metal_config.has_color_attachment = has_color_attachment;
     metal_config.has_depth_attachment = has_depth_attachment;
     metal_config.fast_lighting = GetQualityOptions().fast_lighting && fs_config.lighting.enable;
@@ -509,6 +537,79 @@ PipelineCache::ShaderHandle PipelineCache::UseFragmentShader(const Pica::RegsInt
     if (metal_config.half_interpolants) {
         hash = Common::HashCombine(hash, 0x4A1F'1177'0000'0005ULL);
     }
+    // Fully transparent pixels of a blended draw change nothing, see skip_transparent.
+    metal_config.early_discard = GetQualityOptions().early_discard;
+    if (!metal_config.early_discard) {
+        hash = Common::HashCombine(hash, 0xEA21'0FF0'0000'0013ULL);
+    }
+    if (metal_config.early_discard && fs_config.lighting.enable.Value() != 0 &&
+        fs_config.framebuffer.alphablend_enable) {
+        using Factor = Pica::FramebufferRegs::BlendFactor;
+        using Equation = Pica::FramebufferRegs::BlendEquation;
+        const auto& output_merger = regs.framebuffer.output_merger;
+        const auto& blending = output_merger.alpha_blending;
+        const auto& fb_regs = regs.framebuffer.framebuffer;
+        const bool keeps_destination = [](Factor factor) {
+            return factor == Factor::One || factor == Factor::OneMinusSourceAlpha;
+        }(blending.factor_dest_rgb) &&
+                                       (blending.factor_dest_a == Factor::One ||
+                                        blending.factor_dest_a == Factor::OneMinusSourceAlpha);
+        const bool writes_depth =
+            fb_regs.allow_depth_stencil_write != 0 && output_merger.depth_write_enable != 0;
+        const bool writes_stencil = fb_regs.allow_depth_stencil_write != 0 &&
+                                    output_merger.stencil_test.enable != 0 &&
+                                    output_merger.stencil_test.write_mask != 0;
+        metal_config.skip_transparent =
+            blending.blend_equation_rgb.Value() == Equation::Add &&
+            blending.blend_equation_a.Value() == Equation::Add &&
+            blending.factor_source_rgb == Factor::SourceAlpha && keeps_destination &&
+            !writes_depth && !writes_stencil && !fs_config.framebuffer.shadow_rendering;
+        if (metal_config.skip_transparent) {
+            hash = Common::HashCombine(hash, 0x7A2E'0000'0000'0012ULL);
+        }
+    }
+    if (metal_config.motion_output == 3) {
+        // How much a pixel of the layer shows, by the draw's blending (motion_contribution).
+        using Factor = Pica::FramebufferRegs::BlendFactor;
+        const auto& output_merger = regs.framebuffer.output_merger;
+        const auto& blending = output_merger.alpha_blending;
+        bool rgb_emulation = false;
+        bool alpha_emulation = false;
+        QueryBlendEmulation(regs, rgb_emulation, alpha_emulation);
+        u8 contribution = 3;
+        if (output_merger.alphablend_enable != 0) {
+            // Other blending (multiplied, by a constant, emulated) goes by the alpha: a
+            // see-through effect (ripples around a swimmer) is not drawn over everything it
+            // covers, and its own motion there would replace the surface's.
+            contribution = 0;
+            const Factor src = blending.factor_source_rgb.Value();
+            const Factor dst = blending.factor_dest_rgb.Value();
+            if (!rgb_emulation && src == Factor::SourceAlpha && dst == Factor::One) {
+                // Added by its alpha (a fairy's glow): a sprite whose alpha is 1 over all of
+                // its square shows only where its color is bright.
+                contribution = 4;
+            } else if (!rgb_emulation && dst == Factor::One) {
+                contribution = 1;
+            } else if (!rgb_emulation && src == Factor::One &&
+                       dst == Factor::OneMinusSourceAlpha) {
+                contribution = 2;
+            } else if (!rgb_emulation && src == Factor::One && dst == Factor::Zero) {
+                contribution = 3; // Replaces what is behind
+            }
+        }
+        metal_config.motion_contribution = contribution;
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0c00ULL + contribution);
+        // Drawn over everything (MetalFSConfig::motion_untested).
+        metal_config.motion_untested =
+            !has_depth_attachment || output_merger.depth_test_enable == 0 ||
+            output_merger.depth_test_func.Value() == Pica::FramebufferRegs::CompareFunc::Always;
+        if (metal_config.motion_untested) {
+            hash = Common::HashCombine(hash, 0x3071'0700'0000'0d01ULL);
+        }
+    }
+    if (metal_config.motion_output != 0) {
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0015ULL + metal_config.motion_output);
+    }
     // An explicit level in the shader turns off anisotropic filtering, see hardware_lod.
     metal_config.hardware_lod = GetQualityOptions().max_anisotropy > 1;
     if (metal_config.hardware_lod) {
@@ -533,10 +634,16 @@ PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInter
     const bool use_clip_planes = GetProfile().has_clip_planes;
     const bool sanitize_mul = accurate_mul;
     const bool half_interpolants = GetQualityOptions().half_interpolants;
+    // With the game's motion vectors the program also keeps its clip positions for the next frame
+    // and passes on those of the frame before (see MSL::VSHardwareMotion).
+    const bool motion = GetQualityOptions().game_motion;
     u64 hash = Common::HashCombine(config.Hash(), static_cast<u64>(use_clip_planes),
                                    static_cast<u64>(sanitize_mul),
                                    static_cast<u64>(half_interpolants),
                                    static_cast<u64>(fragment_quaternion_fix));
+    if (motion) {
+        hash = Common::HashCombine(hash, 0x3071'0700'0000'0e00ULL);
+    }
     // The program is made for the values of the bool uniforms its flow control tests, which do
     // not change within a draw (with Draw Optimizations): its branches are then constants for
     // the compiler. Big programs that handle many cases with them (Luigi's Mansion's run every
@@ -568,7 +675,7 @@ PipelineCache::ShaderHandle PipelineCache::UseVertexShader(const Pica::RegsInter
     Common::FrameCost::Scope frame_cost{Common::FrameCost::Kind::ShaderBuild};
     std::string source =
         MSL::GenerateVertexShader(setup, config, use_clip_planes, sanitize_mul, half_interpolants,
-                                  fragment_quaternion_fix, bools_mask, bools);
+                                  fragment_quaternion_fix, bools_mask, bools, motion);
     auto shader = MakeShader(hash, true, std::move(source));
     if (shader->source.empty()) {
         LOG_INFO(Render, "Vertex shader {:016x} cannot be translated, using the CPU for it",
@@ -604,6 +711,8 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             desc.vertexFunction = pipeline.vertex->function;
             if (key.vs_hash == 0) {
                 desc.vertexDescriptor = vertex_descriptor;
+            } else if (key.vs_hash == 1) {
+                desc.vertexDescriptor = motion_vertex_descriptor;
             }
             // Hardware vertex shaders fetch their inputs themselves.
             desc.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
@@ -621,6 +730,24 @@ void PipelineCache::BuildPipeline(Pipeline& pipeline) {
             color.destinationAlphaBlendFactor = static_cast<MTLBlendFactor>(key.dst_alpha);
             desc.depthAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.depth_format);
             desc.stencilAttachmentPixelFormat = static_cast<MTLPixelFormat>(key.stencil_format);
+            if (key.motion != 0) {
+                MTLRenderPipelineColorAttachmentDescriptor* motion = desc.colorAttachments[1];
+                motion.pixelFormat =
+                    key.motion_wide != 0 ? MTLPixelFormatRGBA16Float : MTLPixelFormatRG16Float;
+                motion.writeMask = key.motion != 2 ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
+                motion.blendingEnabled = NO;
+                if (key.motion == 3) {
+                    // A layer over the picture: the shader's w (0 or 1) says whether the pixel
+                    // writes its motion or leaves the one behind it (MetalFSConfig::motion_output).
+                    motion.blendingEnabled = YES;
+                    motion.rgbBlendOperation = MTLBlendOperationAdd;
+                    motion.alphaBlendOperation = MTLBlendOperationAdd;
+                    motion.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+                    motion.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+                    motion.sourceAlphaBlendFactor = MTLBlendFactorZero;
+                    motion.destinationAlphaBlendFactor = MTLBlendFactorOne;
+                }
+            }
 
             Common::FrameCost::Scope frame_cost{Common::FrameCost::Kind::ShaderBuild};
             id<MTLDevice> device = instance.GetDevice();

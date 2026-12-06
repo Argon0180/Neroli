@@ -3,6 +3,7 @@
 // Refer to the misc/licenses/gplv2.txt file included.
 
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 
@@ -32,7 +33,12 @@ ARM_FastInterp::ARM_FastInterp(Core::System& system, Memory::MemorySystem& memor
                                std::shared_ptr<Core::Timing::Timer> timer)
     : ARM_Interface(id, timer), memory_(memory),
       svc_context_(std::make_unique<Kernel::SVCContext>(system)) {
-    LOG_INFO(Core_ARM11, "FastInterp ARM interpreter created for core {}", id);
+#ifdef FASTINTERP_MUSTTAIL
+    LOG_INFO(Core_ARM11, "FastInterp ARM interpreter created for core {} (tail-call dispatch)", id);
+#else
+    LOG_INFO(Core_ARM11, "FastInterp ARM interpreter created for core {} (computed-goto dispatch)",
+             id);
+#endif
     state_.regs.fill(0);
     state_.vfp_regs.fill(0);
     state_.cpsr_other = 0x10; // User mode
@@ -64,8 +70,96 @@ void ARM_FastInterp::LogUnhandledInstruction(u32 pc) {
               pc, raw, state_.thumb_mode, GetCPSR());
 }
 
+static u64 NowNs() {
+    return static_cast<u64>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                std::chrono::steady_clock::now().time_since_epoch())
+                                .count());
+}
+
+void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
+    constexpr u64 WindowNs = 5'000'000'000ull;
+    CodeStats& st = code_stats_;
+    if (st.window_start_ns == 0) {
+        st.window_start_ns = now_ns;
+        return;
+    }
+    if (now_ns - st.window_start_ns < WindowNs) {
+        return;
+    }
+    // How fast the interpreter runs, whatever the scene: host time per guest cycle. A real
+    // console's ARM11 runs 268 million cycles a second, so the interpreter keeps up when it needs
+    // less than 3.7 ns per cycle (and the game runs at full speed only with time to spare).
+    if (st.run_ticks >= 1'000'000) {
+        const double win_s = static_cast<double>(now_ns - st.window_start_ns) / 1e9;
+        const double run_s = static_cast<double>(st.run_ns) / 1e9;
+        LOG_INFO(Core_ARM11,
+                 "FastInterp core {}: {:.1f} s window: {:.1f} million guest cycles in {:.0f} ms of "
+                 "interpreter time ({:.2f} ns per cycle, {:.0f} million cycles per second of "
+                 "it; a console runs 268), {:.0f}% of the window",
+                 GetID(), win_s, static_cast<double>(st.run_ticks) / 1e6, run_s * 1e3,
+                 run_s * 1e9 / static_cast<double>(st.run_ticks),
+                 static_cast<double>(st.run_ticks) / run_s / 1e6, run_s / win_s * 100.0);
+    }
+    // Quiet windows (steady play) say nothing: only report when code cost at least 2 ms.
+    const u64 total_ns = st.decode_ns + st.invalidate_ns + st.clear_ns;
+    if (total_ns >= 2'000'000ull) {
+        LOG_INFO(Core_ARM11,
+                 "FastInterp core {}: new code in the last {:.1f} s: {} blocks decoded ({} "
+                 "instructions) in {:.1f} ms (slowest {} us); {} invalidations ({} needed a scan) "
+                 "in {:.1f} ms; {} cache flushes in {:.1f} ms; {} decoded blocks evicted from a full set, "
+                 "{} of the oldest dropped to use their memory again ({} times from the front), {} "
+                 "decoded again for the other mode; {} decoded ahead of time",
+                 GetID(), static_cast<double>(now_ns - st.window_start_ns) / 1e9, st.decodes,
+                 st.decoded_insts, static_cast<double>(st.decode_ns) / 1e6, st.decode_max_ns / 1000,
+                 st.invalidates, st.invalidate_scans, static_cast<double>(st.invalidate_ns) / 1e6,
+                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.reclaimed, st.arena_wraps, st.mode_redecodes, st.ahead);
+    }
+    st = CodeStats{};
+    st.window_start_ns = now_ns;
+}
+
+int ARM_FastInterp::Precompile(u64 descriptor, std::size_t keep_free) {
+    if (running_) {
+        return 2;
+    }
+    if (cache_.FreshBytes() < keep_free) {
+        return 1;
+    }
+    const u32 pc = static_cast<u32>(descriptor);
+    const bool thumb = (descriptor >> 32) & 1;
+    if (!state_.page_pointers[pc >> 12]) {
+        return 0;
+    }
+    if (const BasicBlock* block = cache_.Lookup(pc); block && block->IsThumb() == thumb) {
+        return 0; // there already
+    }
+    // The decoder reads the mode from the state: lend it the block's own
+    const bool thumb_mode = state_.thumb_mode;
+    state_.thumb_mode = thumb;
+    const u64 t0 = NowNs();
+    scratch_.start_pc = pc;
+    scratch_.end_pc = pc;
+    scratch_.exec_count = 0;
+    scratch_.flags = 0;
+    DecodeBlockInto(&scratch_, pc);
+    cache_.Insert(scratch_);
+    const u64 t1 = NowNs();
+    state_.thumb_mode = thumb_mode;
+    code_stats_.ahead++;
+    code_stats_.evictions += cache_.TakeEvictions();
+    code_stats_.reclaimed += cache_.TakeReclaimed();
+    code_stats_.arena_wraps += cache_.TakeArenaWraps();
+    if (g_block_decode_hook != nullptr) {
+        g_block_decode_hook(descriptor, t1 - t0);
+    }
+    return 0;
+}
+
 void ARM_FastInterp::Run() {
     halted_ = false;
+    running_ = true;
+    const u64 run_t0 = NowNs();
+    const s64 run_downcount0 = timer->GetDowncount();
 
     // Run until the timer slice is exhausted, flushing ticks to the timer per block so the
     // downcount stays live. This mirrors Dynarmic (which flushes incrementally via its
@@ -87,13 +181,30 @@ void ARM_FastInterp::Run() {
             break;
         }
 
-        bool cache_hit;
-        BasicBlock* block = cache_.LookupOrAllocate(pc, cache_hit);
-        if (cache_hit && block->IsThumb() != state_.thumb_mode) {
-            cache_hit = false; // Cached block is for wrong mode, re-decode
+        BasicBlock* block = cache_.Lookup(pc);
+        if (block && block->IsThumb() != state_.thumb_mode) {
+            block = nullptr; // Cached block is for wrong mode, decode again
+            code_stats_.mode_redecodes++;
         }
-        if (!cache_hit) {
-            DecodeBlockInto(block, pc);
+        if (!block) {
+            const u64 t0 = NowNs();
+            scratch_.start_pc = pc;
+            scratch_.end_pc = pc;
+            scratch_.exec_count = 0;
+            scratch_.flags = 0;
+            DecodeBlockInto(&scratch_, pc);
+            block = cache_.Insert(scratch_);
+            const u64 t1 = NowNs();
+            code_stats_.decodes++;
+            code_stats_.decoded_insts += block->inst_count;
+            code_stats_.decode_ns += t1 - t0;
+            code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
+            code_stats_.evictions += cache_.TakeEvictions();
+            code_stats_.reclaimed += cache_.TakeReclaimed();
+            code_stats_.arena_wraps += cache_.TakeArenaWraps();
+            if (g_block_decode_hook != nullptr) {
+                g_block_decode_hook(Descriptor(pc, state_.thumb_mode), t1 - t0);
+            }
         }
 
         u64 executed = ExecuteBlock(block);
@@ -120,6 +231,15 @@ void ARM_FastInterp::Run() {
             timer->AddTicks(executed);
         }
     }
+
+    running_ = false;
+    const u64 run_t1 = NowNs();
+    const s64 run_downcount1 = timer->GetDowncount();
+    code_stats_.run_ns += run_t1 - run_t0;
+    if (run_downcount0 > run_downcount1) {
+        code_stats_.run_ticks += static_cast<u64>(run_downcount0 - run_downcount1);
+    }
+    ReportCodeStats(run_t1);
 }
 
 void ARM_FastInterp::Step() {
@@ -128,21 +248,25 @@ void ARM_FastInterp::Step() {
     // Decode single instruction block
     BasicBlock* block = cache_.Lookup(pc);
     if (!block || block->inst_count > 1) {
-        // Create a single-instruction block for stepping
-        bool was_hit;
-        block = cache_.LookupOrAllocate(pc, was_hit);
-        block->inst_count = 0;
+        // Create a single-instruction block for stepping (in the scratch block, then the cache)
+        BasicBlock* const tmp = &scratch_;
+        tmp->start_pc = pc;
+        tmp->end_pc = pc + 4;
+        tmp->exec_count = 0;
+        tmp->flags = 0;
+        tmp->chain_target = nullptr;
+        tmp->inst_count = 0;
 
         u32 inst = ReadMemory32(pc);
-        DecodeARM(inst, pc, block->instructions[0]);
+        DecodeARM(inst, pc, tmp->instructions[0]);
         u16 slot = 0;
         // Resolve PC-source reads (fold to constants or PcSetup prefix),
         // matching DecodeBlockInto. Step() always decodes ARM, so pc+8.
-        if (ReadsPcAsSource(block->instructions[0])) {
-            FoldPcSources(block->instructions[0], pc + 8);
-            if (ReadsPcAsSource(block->instructions[0])) {
-                block->instructions[1] = block->instructions[0];
-                DecodedInst& pfx = block->instructions[0];
+        if (ReadsPcAsSource(tmp->instructions[0])) {
+            FoldPcSources(tmp->instructions[0], pc + 8);
+            if (ReadsPcAsSource(tmp->instructions[0])) {
+                tmp->instructions[1] = tmp->instructions[0];
+                DecodedInst& pfx = tmp->instructions[0];
                 std::memset(&pfx, 0, sizeof(pfx));
                 pfx.opcode = Opcode::PcSetup;
                 pfx.cond = 0xE;
@@ -150,20 +274,497 @@ void ARM_FastInterp::Step() {
                 slot = 1;
             }
         }
-        block->instructions[slot].ticks = static_cast<u8>(Core::TicksForInstruction(false, inst));
+        tmp->instructions[slot].ticks = static_cast<u8>(Core::TicksForInstruction(false, inst));
         // Append the EndBlock terminator: DISPATCH has no bounds check, so a
         // non-block-ending instruction must run into the terminator.
-        DecodedInst& term = block->instructions[slot + 1];
+        DecodedInst& term = tmp->instructions[slot + 1];
         std::memset(&term, 0, sizeof(term));
         term.opcode = Opcode::EndBlock;
         term.cond = 0xE;
-        block->inst_count = slot + 1;
-        block->end_pc = pc + 4;
+        tmp->inst_count = slot + 1;
+        tmp->end_pc = pc + 4;
+        block = cache_.Insert(*tmp);
     }
 
     u64 executed = ExecuteBlock(block);
     timer->AddTicks(executed > 0 ? executed : 1);
 }
+
+// ============================================================================
+// Tail-Call Dispatch Loop (FASTINTERP_MUSTTAIL)
+// ============================================================================
+// Every handler is a function; each ends by tail-calling the next one through the table
+// ([[clang::musttail]], so the compiler must make it a jump or fail to build). The hot state
+// travels in the argument registers (the interpreter, the instruction, the PC, the ticks), and
+// the compiler allocates registers per handler instead of once for one very large function.
+//
+// The handler bodies are the same files as the computed-goto loop below uses: HANDLE_BEGIN
+// starts a function, GOTO_CHAIN / GOTO_DONE are tail calls, and the macros of the handler
+// environment (CHECK_COND, DISPATCH, MEM_*, MemRead*, GetOp2, ...) are defined for this form.
+#ifdef FASTINTERP_MUSTTAIL
+
+#if !defined(__clang__) || !__has_cpp_attribute(clang::musttail)
+#error "FASTINTERP_MUSTTAIL needs a compiler with [[clang::musttail]] (Clang 13 or newer)"
+#endif
+
+#define MT_PARAMS ARM_FastInterp *self, const DecodedInst *inst, u32 local_pc, u64 executed
+#define MT_TAIL(call)                                                                              \
+    do {                                                                                           \
+        [[clang::musttail]] return call;                                                           \
+    } while (0)
+// What the handler bodies name; the references cost nothing once inlined
+#define MT_PROLOGUE                                                                                \
+    [[maybe_unused]] auto& state_ = self->state_;                                                  \
+    [[maybe_unused]] auto& memory_ = self->memory_;                                                \
+    [[maybe_unused]] auto& exclusive_ = self->exclusive_;                                          \
+    [[maybe_unused]] auto& svc_context_ = self->svc_context_;                                      \
+    [[maybe_unused]] auto& timer = self->timer;                                                    \
+    [[maybe_unused]] u8** const local_page_ptrs = state_.page_pointers;
+
+// Every handler is a template on kSlow, but only a few ever use the true form (the others are
+// never instantiated): the handlers that access memory at one address start again as the kSlow
+// form when that page has no direct pointer. The fast form then has no call to make, so it needs
+// no stack frame; the slow form may call anything.
+#define HANDLE_BEGIN(name) } template <bool kSlow> static u64 mt_##name(MT_PARAMS) { MT_PROLOGUE
+// A handler that reads the old flags starts with the flags evaluated (when they are still lazy it
+// starts again after they were): the evaluation is out of line and the handler needs no frame
+#define FLAGS_READY()                                                                              \
+    do {                                                                                           \
+        if (__builtin_expect(state_.lazy_flags.op != FlagOp::None, 0)) {                           \
+            MT_TAIL(Mt::materialize_and_retry(self, inst, local_pc, executed));                    \
+        }                                                                                          \
+    } while (0)
+#define MT_RETRY_SLOW_IF(name, cond)                                                               \
+    do {                                                                                           \
+        if constexpr (!kSlow) {                                                                    \
+            if (__builtin_expect(!!(cond), 0)) {                                                   \
+                MT_TAIL(mt_##name<true>(self, inst, local_pc, executed));                          \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+#define MT_PAGE_CHECK(name, addr)                                                                  \
+    MT_RETRY_SLOW_IF(name, local_page_ptrs[static_cast<u32>(addr) >> FASTINTERP_PAGE_BITS] == nullptr)
+#define MemRead8P(addr) Mt::Rd8T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemRead16P(addr) Mt::Rd16T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemRead32P(addr) Mt::Rd32T<kSlow>(local_page_ptrs, memory_, (addr))
+#define MemWrite8P(addr, value) Mt::Wr8T<kSlow>(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite16P(addr, value) Mt::Wr16T<kSlow>(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite32P(addr, value) Mt::Wr32T<kSlow>(local_page_ptrs, memory_, (addr), (value))
+#define GOTO_CHAIN() MT_TAIL(Mt::chain(self, inst, local_pc, executed))
+#define GOTO_DONE() MT_TAIL(Mt::done(self, inst, local_pc, executed))
+
+#define GET_PC() local_pc
+#define SET_PC(val) (local_pc = (val))
+#define SYNC_PC() (state_.regs[15] = local_pc)
+
+// No bounds check: every block ends with an EndBlock terminator.
+#define DISPATCH()                                                                                 \
+    do {                                                                                           \
+        ++inst;                                                                                    \
+        MT_TAIL(Mt::table[static_cast<size_t>(inst->opcode)](self, inst, local_pc, executed));    \
+    } while (0)
+
+#define CheckCondition(cond) CondPassed((cond), state_.lazy_flags.nzcv) /* after FLAGS_READY() */
+
+// A condition needs the flags in their evaluated form. When they are still lazy, the handler is
+// started again after they were evaluated (out of line, so the common handler needs no frame).
+#define CHECK_COND()                                                                               \
+    do {                                                                                           \
+        if (inst->cond != 0xE) {                                                                   \
+            if (__builtin_expect(state_.lazy_flags.op != FlagOp::None, 0)) {                       \
+                MT_TAIL(Mt::materialize_and_retry(self, inst, local_pc, executed));                \
+            }                                                                                      \
+            if (!CondPassed(inst->cond, state_.lazy_flags.nzcv)) {                                 \
+                executed += inst->ticks;                                                           \
+                SET_PC(GET_PC() + inst->inst_size);                                                \
+                DISPATCH();                                                                        \
+            }                                                                                      \
+        }                                                                                          \
+    } while (0)
+
+#define ADVANCE_AND_DISPATCH()                                                                     \
+    do {                                                                                           \
+        executed += inst->ticks;                                                                   \
+        SET_PC(GET_PC() + inst->inst_size);                                                        \
+        DISPATCH();                                                                                \
+    } while (0)
+
+#define GetOp2(carry) Mt::Op2(*self, inst, (carry))
+#define GetOp2Fast() Mt::Op2Fast(*self, inst)
+#define MemRead8(addr) Mt::Rd8(local_page_ptrs, memory_, (addr))
+#define MemRead16(addr) Mt::Rd16(local_page_ptrs, memory_, (addr))
+#define MemRead32(addr) Mt::Rd32(local_page_ptrs, memory_, (addr))
+#define MemWrite8(addr, value) Mt::Wr8(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite16(addr, value) Mt::Wr16(local_page_ptrs, memory_, (addr), (value))
+#define MemWrite32(addr, value) Mt::Wr32(local_page_ptrs, memory_, (addr), (value))
+
+#define MEM_READ8(addr, result)                                                                    \
+    do {                                                                                           \
+        (result) = MemRead8(addr);                                                                 \
+    } while (0)
+#define MEM_READ16(addr, result)                                                                   \
+    do {                                                                                           \
+        (result) = MemRead16(addr);                                                                \
+    } while (0)
+#define MEM_READ32(addr, result)                                                                   \
+    do {                                                                                           \
+        (result) = MemRead32(addr);                                                                \
+    } while (0)
+#define MEM_WRITE8(addr, value)                                                                    \
+    do {                                                                                           \
+        MemWrite8((addr), (value));                                                                \
+    } while (0)
+#define MEM_WRITE16(addr, value)                                                                   \
+    do {                                                                                           \
+        MemWrite16((addr), (value));                                                               \
+    } while (0)
+#define MEM_WRITE32(addr, value)                                                                   \
+    do {                                                                                           \
+        MemWrite32((addr), (value));                                                               \
+    } while (0)
+
+struct ARM_FastInterp::Mt {
+    using Fn = u64 (*)(ARM_FastInterp*, const DecodedInst*, u32, u64);
+    static const Fn table[static_cast<size_t>(Opcode::OpcodeCount)];
+    static constexpr u32 MAX_CHAINS = 16;
+
+    // ---- The helpers of the handler environment -------------------------------------------
+
+    // Operand 2 with the carry of the barrel shifter (flag-setting forms)
+    [[gnu::always_inline]] static u32 Op2(ARM_FastInterp& self, const DecodedInst* inst, bool& carry) {
+        if (inst->dp.rm == 0xFF) {
+            // Immediate: flags bit 0 = carry-out is imm bit 31,
+            // bit 1 = complemented (ORN stores the inverted immediate)
+            if (inst->dp.flags & 1) {
+                carry = ((inst->dp.imm >> 31) ^ (inst->dp.flags >> 1)) & 1;
+            }
+            return inst->dp.imm;
+        }
+        u32 rm_val = self.state_.regs[inst->dp.rm];
+        if (inst->dp.rs != 0xFF) {
+            u8 shift_amt = self.state_.regs[inst->dp.rs] & 0xFF;
+            return self.ShiftReg(rm_val, inst->dp.shift_type, shift_amt, carry);
+        }
+        return self.ShiftImm(rm_val, inst->dp.shift_type, inst->dp.shift_imm, carry);
+    }
+
+    // Operand 2 for the non-flag-setting forms (skips the carry)
+    [[gnu::always_inline]] static u32 Op2Fast(ARM_FastInterp& self, const DecodedInst* inst) {
+        if (inst->dp.rm == 0xFF) {
+            return inst->dp.imm;
+        }
+        u32 rm_val = self.state_.regs[inst->dp.rm];
+        if (inst->dp.rs == 0xFF && inst->dp.shift_imm == 0 &&
+            inst->dp.shift_type == ShiftType::LSL) {
+            return rm_val;
+        }
+        if (inst->dp.rs != 0xFF) {
+            u8 shift_amt = self.state_.regs[inst->dp.rs] & 0xFF;
+            if (shift_amt == 0)
+                return rm_val;
+            return self.ShiftNoCarry(rm_val, inst->dp.shift_type, shift_amt);
+        }
+        return self.ShiftNoCarry(rm_val, inst->dp.shift_type, inst->dp.shift_imm);
+    }
+
+    // The forms for a handler that checked the page of its address before (MT_PAGE_CHECK): the fast
+    // form uses the page without looking, the slow form is the ordinary access
+    template <bool kSlow>
+    [[gnu::always_inline]] static u8 Rd8T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd8(pages, m, addr);
+        } else {
+            return pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK];
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static u16 Rd16T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd16(pages, m, addr);
+        } else {
+            u16 value;
+            std::memcpy(&value, &pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], 2);
+            return value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static u32 Rd32T(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        if constexpr (kSlow) {
+            return Rd32(pages, m, addr);
+        } else {
+            u32 value;
+            std::memcpy(&value, &pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], 4);
+            return value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr8T(u8** pages, Memory::MemorySystem& m, u32 addr, u8 value) {
+        if constexpr (kSlow) {
+            Wr8(pages, m, addr, value);
+        } else {
+            pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK] = value;
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr16T(u8** pages, Memory::MemorySystem& m, u32 addr, u16 value) {
+        if constexpr (kSlow) {
+            Wr16(pages, m, addr, value);
+        } else {
+            std::memcpy(&pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], &value, 2);
+        }
+    }
+    template <bool kSlow>
+    [[gnu::always_inline]] static void Wr32T(u8** pages, Memory::MemorySystem& m, u32 addr, u32 value) {
+        if constexpr (kSlow) {
+            Wr32(pages, m, addr, value);
+        } else {
+            std::memcpy(&pages[addr >> FASTINTERP_PAGE_BITS][addr & FASTINTERP_PAGE_MASK], &value, 4);
+        }
+    }
+
+    // ShiftNoCarry (the barrel shifter without the carry), inline in the fast form. The one case
+    // that needs the carry (RRX) is excluded there by MT_RETRY_SLOW_IF.
+    template <bool kSlow>
+    [[gnu::always_inline]] static u32 ShiftNC(ARM_FastInterp* self, u32 value, ShiftType type,
+                                              u8 amount) {
+        if constexpr (kSlow) {
+            return self->ShiftNoCarry(value, type, amount);
+        } else {
+            switch (type) {
+            case ShiftType::LSL:
+                return amount == 0 ? value : amount >= 32 ? 0 : value << amount;
+            case ShiftType::LSR:
+                return amount == 0 || amount >= 32 ? 0 : value >> amount;
+            case ShiftType::ASR:
+                return static_cast<u32>(static_cast<s32>(value) >>
+                                        (amount == 0 || amount >= 32 ? 31 : amount));
+            case ShiftType::ROR:
+                amount &= 31;
+                return amount == 0 ? value : (value >> amount) | (value << (32 - amount));
+            default:
+                return value;
+            }
+        }
+    }
+
+    // The slow paths (a page without a direct pointer) stay out of line, so the handlers that
+    // use them do not need a frame on the fast path
+    [[gnu::noinline, gnu::cold]] static u8 SlowRd8(Memory::MemorySystem& m, u32 a) { return m.Read8(a); }
+    [[gnu::noinline, gnu::cold]] static u16 SlowRd16(Memory::MemorySystem& m, u32 a) { return m.Read16(a); }
+    [[gnu::noinline, gnu::cold]] static u32 SlowRd32(Memory::MemorySystem& m, u32 a) { return m.Read32(a); }
+    [[gnu::noinline, gnu::cold]] static void SlowWr8(Memory::MemorySystem& m, u32 a, u8 v) { m.Write8(a, v); }
+    [[gnu::noinline, gnu::cold]] static void SlowWr16(Memory::MemorySystem& m, u32 a, u16 v) { m.Write16(a, v); }
+    [[gnu::noinline, gnu::cold]] static void SlowWr32(Memory::MemorySystem& m, u32 a, u32 v) { m.Write32(a, v); }
+
+    [[gnu::always_inline]] static u8 Rd8(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        const u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            return page[addr & FASTINTERP_PAGE_MASK];
+        }
+        return SlowRd8(m, addr);
+    }
+    [[gnu::always_inline]] static u16 Rd16(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        const u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            u16 value;
+            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 2);
+            return value;
+        }
+        return SlowRd16(m, addr);
+    }
+    [[gnu::always_inline]] static u32 Rd32(u8** pages, Memory::MemorySystem& m, u32 addr) {
+        const u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            u32 value;
+            std::memcpy(&value, &page[addr & FASTINTERP_PAGE_MASK], 4);
+            return value;
+        }
+        return SlowRd32(m, addr);
+    }
+    [[gnu::always_inline]] static void Wr8(u8** pages, Memory::MemorySystem& m, u32 addr, u8 value) {
+        u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            page[addr & FASTINTERP_PAGE_MASK] = value;
+            return;
+        }
+        SlowWr8(m, addr, value);
+    }
+    [[gnu::always_inline]] static void Wr16(u8** pages, Memory::MemorySystem& m, u32 addr, u16 value) {
+        u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 2);
+            return;
+        }
+        SlowWr16(m, addr, value);
+    }
+    [[gnu::always_inline]] static void Wr32(u8** pages, Memory::MemorySystem& m, u32 addr, u32 value) {
+        u8* page = pages[addr >> FASTINTERP_PAGE_BITS];
+        if (__builtin_expect(page != nullptr, 1)) {
+            std::memcpy(&page[addr & FASTINTERP_PAGE_MASK], &value, 4);
+            return;
+        }
+        SlowWr32(m, addr, value);
+    }
+
+#define ShiftNoCarry(...) Mt::ShiftNC<kSlow>(self, __VA_ARGS__)
+#define ShiftImm(...) self->ShiftImm(__VA_ARGS__)
+#define ShiftReg(...) self->ShiftReg(__VA_ARGS__)
+
+    // ---- The exits of a block --------------------------------------------------------------
+
+    // Chain to the next block instead of returning to Run(), as the computed-goto loop does
+    static u64 chain(MT_PARAMS) {
+        auto& state_ = self->state_;
+        state_.regs[15] = local_pc;
+        BasicBlock* block = self->mt_block_;
+
+        if (self->mt_chain_count_ < MAX_CHAINS) {
+            const u32 next_pc = local_pc;
+
+            // Self-loop fast path: branch back to the same block (tight loops)
+            if (next_pc == block->start_pc) {
+                self->mt_chain_count_++;
+                block->exec_count++;
+                inst = block->instructions.data();
+                if (block->inst_count != 0) {
+                    MT_TAIL(table[static_cast<size_t>(inst->opcode)](self, inst, local_pc, executed));
+                }
+            }
+
+            // Fast path: use cached chain target if it matches
+            BasicBlock* next = block->chain_target;
+            if (next && next->start_pc == next_pc && next->IsThumb() == state_.thumb_mode) {
+                self->mt_chain_count_++;
+                block->exec_count++;
+                self->mt_block_ = block = next;
+                inst = block->instructions.data();
+                if (block->inst_count != 0) {
+                    MT_TAIL(table[static_cast<size_t>(inst->opcode)](self, inst, local_pc, executed));
+                }
+            }
+
+            // Slow path: look up next block. Only cache it if there is no chain_target yet
+            // (don't thrash on alternating branches)
+            next = self->cache_.Lookup(next_pc);
+            if (next && next->IsThumb() == state_.thumb_mode) {
+                if (!block->chain_target) {
+                    block->chain_target = next;
+                }
+                self->mt_chain_count_++;
+                block->exec_count++;
+                self->mt_block_ = block = next;
+                inst = block->instructions.data();
+                if (block->inst_count != 0) {
+                    MT_TAIL(table[static_cast<size_t>(inst->opcode)](self, inst, local_pc, executed));
+                }
+            }
+        }
+        MT_TAIL(done(self, inst, local_pc, executed));
+    }
+
+    [[gnu::noinline]] static u64 materialize_and_retry(MT_PARAMS) {
+        self->state_.lazy_flags.Materialize();
+        MT_TAIL(table[static_cast<size_t>(inst->opcode)](self, inst, local_pc, executed));
+    }
+
+    static u64 done(MT_PARAMS) {
+        auto& state_ = self->state_;
+        state_.regs[15] = local_pc;
+        BasicBlock* block = self->mt_block_;
+        block->exec_count++;
+        // Track and reoptimize hot block when threshold is first reached. The chain
+        // paths increment exec_count without this check, so a self-chaining block
+        // strides past the exact threshold - compare with >= (IsHot() prevents
+        // repeat triggers).
+        if (block->exec_count >= HOT_BLOCK_THRESHOLD && !block->IsHot()) {
+            block->SetHot();
+            self->fusion_stats_.hot_blocks_detected++;
+            if (!self->disable_reoptimization_) {
+                self->ReoptimizeHotBlock(block);
+            }
+        }
+        return executed;
+    }
+
+    // ---- The handlers (handlers/*.inc): HANDLE_BEGIN closes the previous function ---------
+
+    static u64 mt_first(MT_PARAMS) {
+        return executed;
+#include "handlers/special.inc"
+#include "handlers/arm_alu.inc"
+#include "handlers/arm_alu_s.inc"
+#include "handlers/arm_multiply.inc"
+#include "handlers/arm_loadstore.inc"
+#include "handlers/arm_branch.inc"
+#include "handlers/arm_misc.inc"
+#include "handlers/arm_vfp.inc"
+#include "handlers/thumb16.inc"
+#include "handlers/thumb32.inc"
+#include "handlers/fused.inc"
+    }
+};
+
+#undef HANDLER
+#define HANDLER(name) &ARM_FastInterp::Mt::mt_##name<false>
+const ARM_FastInterp::Mt::Fn ARM_FastInterp::Mt::table[static_cast<size_t>(Opcode::OpcodeCount)] = {
+#include "fastinterp_optable.inc"
+};
+#undef HANDLER
+
+#undef CheckCondition
+#undef ShiftNoCarry
+#undef ShiftImm
+#undef ShiftReg
+#undef MT_PARAMS
+#undef MT_TAIL
+#undef MT_PROLOGUE
+#undef HANDLE_BEGIN
+#undef GOTO_CHAIN
+#undef GOTO_DONE
+#undef FLAGS_READY
+#undef MT_RETRY_SLOW_IF
+#undef MT_PAGE_CHECK
+#undef MemRead8P
+#undef MemRead16P
+#undef MemRead32P
+#undef MemWrite8P
+#undef MemWrite16P
+#undef MemWrite32P
+#undef GET_PC
+#undef SET_PC
+#undef SYNC_PC
+#undef DISPATCH
+#undef CHECK_COND
+#undef ADVANCE_AND_DISPATCH
+#undef GetOp2
+#undef GetOp2Fast
+#undef MemRead8
+#undef MemRead16
+#undef MemRead32
+#undef MemWrite8
+#undef MemWrite16
+#undef MemWrite32
+#undef MEM_READ8
+#undef MEM_READ16
+#undef MEM_READ32
+#undef MEM_WRITE8
+#undef MEM_WRITE16
+#undef MEM_WRITE32
+
+u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
+    mt_block_ = block;
+    mt_chain_count_ = 0;
+    const DecodedInst* inst = block->instructions.data();
+    const u32 pc = state_.regs[15];
+    // Entry guard: poisoned blocks (inst_count = 0 from InvalidateRange/Clear)
+    // must not execute their stale instructions.
+    if (block->inst_count == 0) {
+        return Mt::done(this, inst, pc, 0);
+    }
+    return Mt::table[static_cast<size_t>(inst->opcode)](this, inst, pc, 0);
+}
+
+#else // FASTINTERP_MUSTTAIL
 
 // ============================================================================
 // Computed-Goto Dispatch Loop
@@ -181,352 +782,7 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 // Must match Opcode order (the static_assert below checks the count)
 #define HANDLER(name) &&handle_##name
     static const void* dispatch_table[] = {
-        HANDLER(Invalid),
-        HANDLER(Nop),
-        HANDLER(EndBlock),
-
-        // Data Processing - ALU (no flags)
-        HANDLER(And),
-        HANDLER(Eor),
-        HANDLER(Sub),
-        HANDLER(Rsb),
-        HANDLER(Add),
-        HANDLER(Adc),
-        HANDLER(Sbc),
-        HANDLER(Rsc),
-        HANDLER(Tst),
-        HANDLER(Teq),
-        HANDLER(Cmp),
-        HANDLER(Cmn),
-        HANDLER(Orr),
-        HANDLER(Mov),
-        HANDLER(Bic),
-        HANDLER(Mvn),
-
-        // Data Processing - ALU (with flags)
-        HANDLER(AndS),
-        HANDLER(EorS),
-        HANDLER(SubS),
-        HANDLER(RsbS),
-        HANDLER(AddS),
-        HANDLER(AdcS),
-        HANDLER(SbcS),
-        HANDLER(RscS),
-        HANDLER(OrrS),
-        HANDLER(MovS),
-        HANDLER(BicS),
-        HANDLER(MvnS),
-
-        // Multiply
-        HANDLER(Mul),
-        HANDLER(MulS),
-        HANDLER(Mla),
-        HANDLER(MlaS),
-        HANDLER(Umull),
-        HANDLER(UmullS),
-        HANDLER(Umlal),
-        HANDLER(UmlalS),
-        HANDLER(Smull),
-        HANDLER(SmullS),
-        HANDLER(Smlal),
-        HANDLER(SmlalS),
-
-        // Load/Store
-        HANDLER(Ldr),
-        HANDLER(LdrB),
-        HANDLER(LdrH),
-        HANDLER(LdrSB),
-        HANDLER(LdrSH),
-        HANDLER(Str),
-        HANDLER(StrB),
-        HANDLER(StrH),
-
-        // Load/Store Multiple
-        HANDLER(Ldm),
-        HANDLER(Stm),
-
-        // Branch
-        HANDLER(B),
-        HANDLER(Bl),
-        HANDLER(Bx),
-        HANDLER(Blx),
-
-        // Miscellaneous
-        HANDLER(Clz),
-        HANDLER(Swi),
-        HANDLER(Mrs),
-        HANDLER(Msr),
-
-        // Extension
-        HANDLER(Sxtb),
-        HANDLER(Sxth),
-        HANDLER(Uxtb),
-        HANDLER(Uxth),
-
-        // Byte reversal
-        HANDLER(Rev),
-        HANDLER(Rev16),
-        HANDLER(Revsh),
-
-        // Saturating arithmetic
-        HANDLER(Qadd),
-        HANDLER(Qsub),
-        HANDLER(Qdadd),
-        HANDLER(Qdsub),
-        HANDLER(Ssat),
-        HANDLER(Usat),
-
-        // Parallel add/sub
-        HANDLER(Sadd16),
-        HANDLER(Ssub16),
-        HANDLER(Sadd8),
-        HANDLER(Ssub8),
-        HANDLER(Uadd16),
-        HANDLER(Usub16),
-        HANDLER(Uadd8),
-        HANDLER(Usub8),
-
-        // Unsigned saturating parallel
-        HANDLER(Uqadd16),
-        HANDLER(Uqsub16),
-        HANDLER(Uqadd8),
-        HANDLER(Uqsub8),
-
-        // Signed saturating parallel
-        HANDLER(Qadd16),
-        HANDLER(Qsub16),
-        HANDLER(Qadd8),
-        HANDLER(Qsub8),
-
-        // Signed halving parallel
-        HANDLER(Shadd16),
-        HANDLER(Shsub16),
-        HANDLER(Shadd8),
-        HANDLER(Shsub8),
-
-        // Unsigned halving parallel
-        HANDLER(Uhadd16),
-        HANDLER(Uhsub16),
-        HANDLER(Uhadd8),
-        HANDLER(Uhsub8),
-
-        // Extend with Add
-        HANDLER(Sxtab),
-        HANDLER(Sxtab16),
-        HANDLER(Sxtah),
-        HANDLER(Uxtab),
-        HANDLER(Uxtab16),
-        HANDLER(Uxtah),
-
-        // Bit field
-        HANDLER(Bfc),
-        HANDLER(Bfi),
-        HANDLER(Sbfx),
-        HANDLER(Ubfx),
-
-        // Bit reversal
-        HANDLER(Rbit),
-
-        // Move top halfword
-        HANDLER(Movt),
-
-        // SIMD/Packed
-        HANDLER(Pkhbt),
-        HANDLER(Pkhtb),
-        HANDLER(Sel),
-        HANDLER(Usad8),
-        HANDLER(Usada8),
-
-        // VFP Register Transfer
-        HANDLER(VmovArmToS),
-        HANDLER(VmovSToArm),
-        HANDLER(VmovArmToD),
-        HANDLER(VmovDToArm),
-        HANDLER(Vmrs),
-        HANDLER(Vmsr),
-
-        // VFP Data Processing (single precision)
-        HANDLER(VaddS),
-        HANDLER(VsubS),
-        HANDLER(VmulS),
-        HANDLER(VdivS),
-        HANDLER(VmlaS),
-        HANDLER(VmlsS),
-        HANDLER(VnmlaS),
-        HANDLER(VnmlsS),
-        HANDLER(VnmulS),
-        HANDLER(VabsS),
-        HANDLER(VnegS),
-        HANDLER(VsqrtS),
-        HANDLER(VmovS),
-        HANDLER(VmovImmS),
-
-        // VFP Data Processing (double precision)
-        HANDLER(VaddD),
-        HANDLER(VsubD),
-        HANDLER(VmulD),
-        HANDLER(VdivD),
-        HANDLER(VmlaD),
-        HANDLER(VmlsD),
-        HANDLER(VnmlaD),
-        HANDLER(VnmlsD),
-        HANDLER(VnmulD),
-        HANDLER(VabsD),
-        HANDLER(VnegD),
-        HANDLER(VsqrtD),
-        HANDLER(VmovD),
-        HANDLER(VmovImmD),
-
-        // VFP Comparison
-        HANDLER(VcmpS),
-        HANDLER(VcmpD),
-        HANDLER(VcmpzS),
-        HANDLER(VcmpzD),
-
-        // VFP Conversion
-        HANDLER(VcvtSToInt),
-        HANDLER(VcvtIntToS),
-        HANDLER(VcvtDToS),
-        HANDLER(VcvtSToD),
-        HANDLER(VcvtDToInt),
-        HANDLER(VcvtIntToD),
-
-        // VFP Load/Store
-        HANDLER(VldrS),
-        HANDLER(VstrS),
-        HANDLER(VldrD),
-        HANDLER(VstrD),
-
-        // VFP Load/Store Multiple
-        HANDLER(VldmS),
-        HANDLER(VstmS),
-        HANDLER(VldmD),
-        HANDLER(VstmD),
-
-        // Native Thumb16 handlers
-        HANDLER(ThumbLslImm),
-        HANDLER(ThumbLsrImm),
-        HANDLER(ThumbAsrImm),
-        HANDLER(ThumbAddReg3),
-        HANDLER(ThumbSubReg3),
-        HANDLER(ThumbAddImm3),
-        HANDLER(ThumbSubImm3),
-        HANDLER(ThumbMovImm8),
-        HANDLER(ThumbCmpImm8),
-        HANDLER(ThumbAddImm8),
-        HANDLER(ThumbSubImm8),
-        HANDLER(ThumbAnd),
-        HANDLER(ThumbEor),
-        HANDLER(ThumbLslReg),
-        HANDLER(ThumbLsrReg),
-        HANDLER(ThumbAsrReg),
-        HANDLER(ThumbAdc),
-        HANDLER(ThumbSbc),
-        HANDLER(ThumbRor),
-        HANDLER(ThumbTst),
-        HANDLER(ThumbNeg),
-        HANDLER(ThumbCmpReg),
-        HANDLER(ThumbCmn),
-        HANDLER(ThumbOrr),
-        HANDLER(ThumbMul),
-        HANDLER(ThumbBic),
-        HANDLER(ThumbMvn),
-        HANDLER(ThumbAddHi),
-        HANDLER(ThumbCmpHi),
-        HANDLER(ThumbMovHi),
-        HANDLER(ThumbBx),
-        HANDLER(ThumbBlxReg),
-        HANDLER(ThumbLdrReg),
-        HANDLER(ThumbStrReg),
-        HANDLER(ThumbLdrImm5),
-        HANDLER(ThumbStrImm5),
-        HANDLER(ThumbLdrbReg),
-        HANDLER(ThumbStrbReg),
-        HANDLER(ThumbLdrbImm5),
-        HANDLER(ThumbStrbImm5),
-        HANDLER(ThumbLdrhReg),
-        HANDLER(ThumbStrhReg),
-        HANDLER(ThumbLdrhImm5),
-        HANDLER(ThumbStrhImm5),
-        HANDLER(ThumbLdrsb),
-        HANDLER(ThumbLdrsh),
-        HANDLER(ThumbLdrSp),
-        HANDLER(ThumbStrSp),
-        HANDLER(ThumbLdrPc),
-        HANDLER(ThumbAddPcImm),
-        HANDLER(ThumbAddSpImm),
-        HANDLER(ThumbAddSpImm7),
-        HANDLER(ThumbSubSpImm7),
-        HANDLER(ThumbPush),
-        HANDLER(ThumbPop),
-        HANDLER(ThumbLdmia),
-        HANDLER(ThumbStmia),
-        HANDLER(ThumbBCond),
-        HANDLER(ThumbB),
-        HANDLER(ThumbSwi),
-        HANDLER(ThumbSxth),
-        HANDLER(ThumbSxtb),
-        HANDLER(ThumbUxth),
-        HANDLER(ThumbUxtb),
-        HANDLER(ThumbRev),
-        HANDLER(ThumbRev16),
-        HANDLER(ThumbRevsh),
-
-        // Thumb32 handlers
-        HANDLER(ThumbBl),
-        HANDLER(ThumbBlxImm),
-
-        // Fused instruction handlers
-        HANDLER(FusedSubsBcc),
-        HANDLER(FusedSubsRegBcc),
-        HANDLER(FusedCmpBcc),
-        HANDLER(FusedCmpRegBcc),
-        HANDLER(FusedTstBcc),
-        HANDLER(FusedTstRegBcc),
-        HANDLER(FusedTeqBcc),
-        HANDLER(FusedTeqRegBcc),
-        HANDLER(ThumbFusedSubsBcc),
-        HANDLER(ThumbFusedCmpBcc),
-        HANDLER(ThumbFusedCmpRegBcc),
-        HANDLER(ThumbFusedTstBcc),
-        HANDLER(FusedAddCmpBcc),
-        // Unrolled loop handlers (hot block optimization)
-        HANDLER(ThumbUnrolledSubsLoop),
-        HANDLER(ArmUnrolledSubsLoop),
-        HANDLER(ThumbUnrolledCmpLoop),
-        // Coprocessor (CP15)
-        HANDLER(Mrc),
-        HANDLER(Mcr),
-        // Exclusive load/store
-        HANDLER(Ldrex),
-        HANDLER(Strex),
-        HANDLER(Ldrexb),
-        HANDLER(Strexb),
-        HANDLER(Ldrexh),
-        HANDLER(Strexh),
-        HANDLER(Ldrexd),
-        HANDLER(Strexd),
-        HANDLER(Clrex),
-        // Doubleword load/store
-        HANDLER(Ldrd),
-        HANDLER(Strd),
-        // Halfword multiplies
-        HANDLER(Smulxy),
-        HANDLER(Smlaxy),
-        HANDLER(Smulwy),
-        HANDLER(Smlawy),
-        HANDLER(Smlalxy),
-        // Decode-time specialized opcodes
-        HANDLER(LdrImm),
-        HANDLER(StrImm),
-        HANDLER(LdrBImm),
-        HANDLER(StrBImm),
-        HANDLER(LdrHImm),
-        HANDLER(StrHImm),
-        HANDLER(BlxImm),
-        // PC-source elimination
-        HANDLER(LdrLit),
-        HANDLER(PcSetup),
+#include "fastinterp_optable.inc"
     };
 #undef HANDLER
 
@@ -773,6 +1029,18 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 
     // clang-format off: arm_alu.inc defines ALU_DISPATCH for arm_alu_s.inc,
     // so these are not sortable
+#define HANDLE_BEGIN(name) handle_##name:
+#define FLAGS_READY() ((void)0)
+#define MT_RETRY_SLOW_IF(name, cond) ((void)0)
+#define MT_PAGE_CHECK(name, addr) ((void)0)
+#define MemRead8P(addr) MemRead8(addr)
+#define MemRead16P(addr) MemRead16(addr)
+#define MemRead32P(addr) MemRead32(addr)
+#define MemWrite8P(addr, value) MemWrite8((addr), (value))
+#define MemWrite16P(addr, value) MemWrite16((addr), (value))
+#define MemWrite32P(addr, value) MemWrite32((addr), (value))
+#define GOTO_CHAIN() goto chain
+#define GOTO_DONE() goto done
 #include "handlers/special.inc"
 #include "handlers/arm_alu.inc"
 #include "handlers/arm_alu_s.inc"
@@ -784,6 +1052,18 @@ u64 ARM_FastInterp::ExecuteBlock(BasicBlock* block) {
 #include "handlers/thumb16.inc"
 #include "handlers/thumb32.inc"
 #include "handlers/fused.inc"
+#undef FLAGS_READY
+#undef MT_RETRY_SLOW_IF
+#undef MT_PAGE_CHECK
+#undef MemRead8P
+#undef MemRead16P
+#undef MemRead32P
+#undef MemWrite8P
+#undef MemWrite16P
+#undef MemWrite32P
+#undef HANDLE_BEGIN
+#undef GOTO_CHAIN
+#undef GOTO_DONE
     // clang-format on
 
 chain:
@@ -865,6 +1145,8 @@ done:
 
     return executed;
 }
+
+#endif // FASTINTERP_MUSTTAIL
 
 // ============================================================================
 // Condition Check
@@ -994,11 +1276,26 @@ u32 ARM_FastInterp::ShiftNoCarry(u32 value, ShiftType type, u8 amount) {
 // Plain forwards to the memory system, for decode-time access (ExecuteBlock
 // uses the MEM_* fast paths instead).
 
+// Decode reads code a word at a time from mapped pages: take the page directly (what
+// MemorySystem::Read does first), and leave unmapped pages, MMIO and the like to it.
 u16 ARM_FastInterp::ReadMemory16(u32 addr) {
+    if (const u8* page = state_.page_pointers[addr >> FASTINTERP_PAGE_BITS]) {
+        u16 value;
+        std::memcpy(&value, page + (addr & FASTINTERP_PAGE_MASK), sizeof(value));
+        return value;
+    }
     return memory_.Read16(addr);
 }
 
 u32 ARM_FastInterp::ReadMemory32(u32 addr) {
+    // An access over the end of a page is left to the memory system
+    if ((addr & FASTINTERP_PAGE_MASK) <= FASTINTERP_PAGE_MASK - 3) {
+        if (const u8* page = state_.page_pointers[addr >> FASTINTERP_PAGE_BITS]) {
+            u32 value;
+            std::memcpy(&value, page + (addr & FASTINTERP_PAGE_MASK), sizeof(value));
+            return value;
+        }
+    }
     return memory_.Read32(addr);
 }
 
@@ -1007,11 +1304,18 @@ u32 ARM_FastInterp::ReadMemory32(u32 addr) {
 // ============================================================================
 
 void ARM_FastInterp::ClearInstructionCache() {
+    const u64 t0 = NowNs();
     cache_.Clear();
+    code_stats_.clears++;
+    code_stats_.clear_ns += NowNs() - t0;
 }
 
 void ARM_FastInterp::InvalidateCacheRange(u32 start_address, std::size_t length) {
-    cache_.InvalidateRange(start_address, static_cast<u32>(length));
+    const u64 t0 = NowNs();
+    const bool scanned = cache_.InvalidateRange(start_address, static_cast<u32>(length));
+    code_stats_.invalidates++;
+    code_stats_.invalidate_scans += scanned ? 1 : 0;
+    code_stats_.invalidate_ns += NowNs() - t0;
 }
 
 void ARM_FastInterp::ClearExclusiveState() {

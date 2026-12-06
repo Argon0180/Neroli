@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <mach/mach.h>
 #include <os/proc.h>
 #include <condition_variable>
 #include <exception>
@@ -24,6 +25,7 @@
 #include <pthread/qos.h>
 #include <unistd.h>
 
+#include "audio_core/dsp_interface.h"
 #include "audio_core/input_details.h"
 #include "citra_ios/Bridge/camera_ios.h"
 #include "common/hacks/hack_manager.h"
@@ -33,6 +35,9 @@
 #include "citra_ios/Bridge/emu_window_ios.h"
 #include "citra_ios/Bridge/input_ios.h"
 #include "citra_ios/Bridge/jit_warmup.h"
+#ifdef HAVE_FASTINTERP
+#include "core/arm/fastinterp/fastinterp.h"
+#endif
 #include "common/file_derived.h"
 #include "common/file_preload.h"
 #include "core/file_sys/ncch_container.h"
@@ -49,6 +54,9 @@ namespace Dynarmic {
 /// Defined by externals/patches/dynarmic-ios-jit-timing.patch.
 extern void (*g_block_compile_hook)(std::uint64_t descriptor, std::uint64_t nanoseconds);
 extern void (*g_cache_clear_hook)(int full, std::uint64_t used, std::uint64_t size);
+/// Defined by externals/patches/dynarmic-ios-fastmem.patch: 1 the exception handler fastmem
+/// needs runs, -1 it could not be set up, -2 the build has none, 0 not set up yet.
+extern int g_fastmem_handler_state;
 } // namespace Dynarmic
 #endif
 #include "core/core.h"
@@ -178,28 +186,75 @@ std::string PreloadGame(const std::string& filepath, bool keep_compressed,
     }
 
     const auto start = std::chrono::steady_clock::now();
-    for (u64 offset = 0; offset < image->size; offset += CHUNK) {
-        if (stop.load(std::memory_order_relaxed)) {
-            return {};
+    // A compressed game is decompressed on several threads (Grand Central Dispatch): its frames are
+    // independent, but a reader keeps one decompression state, so each thread gets a copy of the
+    // file of its own. Anything else is a plain read, which one thread does at storage speed.
+    u32 workers = 1;
+    std::vector<std::unique_ptr<FileUtil::IOFileBase>> readers;
+    readers.push_back(std::move(source));
+    if (image->kind == FileUtil::Preload::Image::Kind::Decompressed) {
+        // The performance cores; the rest would be efficiency cores, and the main threads of the
+        // app are busy with the UI while it boots.
+        workers = static_cast<u32>(std::clamp<NSUInteger>(
+            NSProcessInfo.processInfo.activeProcessorCount / 2, 1, 4));
+        while (readers.size() < workers) {
+            auto copy = readers.front()->OpenCopy();
+            if (copy == nullptr || !copy->IsGood()) {
+                break;
+            }
+            readers.push_back(std::move(copy));
         }
-        const u64 count = std::min(CHUNK, image->size - offset);
-        if (source->ReadAtBytes(image->data.get() + offset, count, offset) != count) {
-            LOG_WARNING(Frontend, "Preload: reading {} failed at {} MiB, it is read from storage "
-                                  "as usual",
-                        filepath, offset >> 20);
-            return not_preloaded;
+        workers = static_cast<u32>(readers.size());
+    }
+    std::atomic<u64> next_offset{0};
+    std::atomic<u64> done_bytes{0};
+    std::atomic<bool> failed{false};
+    std::atomic<u64> failed_at{0};
+    const u64 total = image->size;
+    u8* const destination = image->data.get();
+    const auto work = [&](std::size_t index) {
+        FileUtil::IOFileBase* const reader = readers[index].get();
+        while (!failed.load(std::memory_order_relaxed) && !stop.load(std::memory_order_relaxed)) {
+            const u64 offset = next_offset.fetch_add(CHUNK, std::memory_order_relaxed);
+            if (offset >= total) {
+                return;
+            }
+            const u64 count = std::min(CHUNK, total - offset);
+            if (reader->ReadAtBytes(destination + offset, count, offset) != count) {
+                failed_at.store(offset, std::memory_order_relaxed);
+                failed.store(true, std::memory_order_relaxed);
+                return;
+            }
+            const u64 done = done_bytes.fetch_add(count, std::memory_order_relaxed) + count;
+            progress = static_cast<double>(done) / static_cast<double>(total);
         }
-        progress = static_cast<double>(offset + count) / static_cast<double>(image->size);
+    };
+    if (workers > 1) {
+        dispatch_apply(workers, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                       ^(size_t index) {
+                         work(index);
+                       });
+    } else {
+        work(0);
+    }
+    if (stop.load(std::memory_order_relaxed)) {
+        return {};
+    }
+    if (failed.load()) {
+        LOG_WARNING(Frontend, "Preload: reading {} failed at {} MiB, it is read from storage as "
+                              "usual",
+                    filepath, failed_at.load() >> 20);
+        return not_preloaded;
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
-    LOG_INFO(Frontend, "Preload: {} MiB of game in memory{} in {:.1f} s ({} MiB of memory left)",
+    LOG_INFO(Frontend, "Preload: {} MiB of game in memory{} in {:.1f} s on {} thread(s) ({} MiB of memory left)",
              image->size >> 20,
              image->kind == FileUtil::Preload::Image::Kind::Decompressed
                  ? fmt::format(", decompressed from {} MiB", stored_size >> 20)
                  : (is_compressed ? std::string{" (kept compressed, decompressed as it is read)"}
                                   : std::string{}),
-             seconds, os_proc_available_memory() >> 20);
+             seconds, workers, os_proc_available_memory() >> 20);
     FileUtil::Preload::Add(std::move(image));
     return {};
 }
@@ -549,6 +604,20 @@ const char* ThermalStateName() {
     return _fps.load();
 }
 
+- (double)memoryUsedMegabytes {
+    task_vm_info_data_t info{};
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&info), &count) !=
+        KERN_SUCCESS) {
+        return 0.0;
+    }
+    return static_cast<double>(info.phys_footprint) / (1024.0 * 1024.0);
+}
+
+- (double)memoryAvailableMegabytes {
+    return static_cast<double>(os_proc_available_memory()) / (1024.0 * 1024.0);
+}
+
 - (double)displayFramesPerSecond {
     return _displayFps.load();
 }
@@ -639,6 +708,7 @@ const char* ThermalStateName() {
     values.use_cpu_jit = configuration.useCPUJIT && jit;
     values.use_shader_jit = configuration.useShaderJIT && jit;
     _jitFallback = configuration.useCPUJIT && !jit;
+    values.use_fastmem = configuration.fastmem && values.use_cpu_jit.GetValue();
     values.cpu_clock_percentage = static_cast<s32>(configuration.cpuClockPercentage);
 
     values.resolution_factor = static_cast<u32>(configuration.resolutionFactor);
@@ -667,10 +737,21 @@ const char* ThermalStateName() {
     quality.vertex_fast_math = configuration.vertexFastMath;
     quality.texture_pool = configuration.texturePool;
     quality.vertex_depth = configuration.hiddenSurfaceRemoval;
+    quality.early_discard = configuration.earlyDiscard;
     quality.conservative_w_depth = configuration.fastWBufferDepth;
     quality.draw_optimizations = configuration.drawOptimizations;
+    quality.defer_clears = configuration.deferClears;
     quality.wait_for_gpu = configuration.waitForGPU;
     quality.gpu_pass_timing = configuration.gpuPassTiming;
+    quality.cost_probe = configuration.gpuCostProbe;
+    // Temporal anti-aliasing takes the jittered picture and the game's motion. MetalFX Temporal
+    // upscaling is temporal anti-aliasing at the size the top screen is shown at.
+    quality.temporal_aa =
+        (configuration.temporalAA || configuration.upscaling == 2) && configuration.gameMotion;
+    quality.temporal_jitter = configuration.temporalJitter || quality.temporal_aa;
+    quality.temporal_aa_jitter_percent = static_cast<int>(configuration.taaJitterPercent);
+    quality.temporal_aa_sharpness =
+        static_cast<int>(std::clamp<NSInteger>(configuration.taaSharpness, 0, 100));
     quality.dump_shaders = configuration.dumpShaders;
     quality.texture_compression = static_cast<Metal::TextureCompression>(
         std::clamp<NSInteger>(configuration.textureCompression, 0, 2));
@@ -693,9 +774,22 @@ const char* ThermalStateName() {
     Core::System::GetInstance().frame_limiter.SetDeadlineSnap(
         configuration.displaySync ? &Metal::SnapDeadlineToDisplay : nullptr);
     quality.frame_generation_metalfx = configuration.frameGenerationMetalFX;
+    // The MetalFX options count only while frame generation uses MetalFX (their rows are greyed
+    // out otherwise): the depth, for one, made the motion buffer twice as wide for nothing.
+    const bool metalfx_frames = configuration.frameGeneration > 0 && configuration.frameGenerationMetalFX;
+    quality.frame_generation_flow = configuration.frameGenerationFlow && metalfx_frames;
+    quality.frame_generation_depth = configuration.frameGenerationDepth && metalfx_frames;
+    quality.game_motion = configuration.gameMotion;
+    quality.motion_view = configuration.gameMotion && configuration.showGameMotion;
     quality.shader_wait_us = static_cast<u32>(std::clamp<NSInteger>(configuration.shaderWaitMs, 0, 16)) * 1000;
     quality.max_anisotropy = static_cast<int>(configuration.anisotropy);
     Metal::SetQualityOptions(quality);
+    LOG_INFO(Frontend,
+             "Graphics: resolution {}x, MSAA setting {}, anisotropic filtering {}x (not for "
+             "alpha-tested draws), hidden surface removal {}, early pixel discard {}, fast "
+             "W-buffer depth {}",
+             configuration.resolutionFactor, configuration.antiAliasing, quality.max_anisotropy,
+             quality.vertex_depth, quality.early_discard, configuration.fastWBufferDepth);
     // Camera slots: 0 outer right, 1 inner, 2 outer left.
     const auto set_camera = [&](std::size_t slot, NSInteger choice) {
         values.camera_name[slot] = choice == 0 ? "blank" : Camera::IOS_CAMERA_NAME;
@@ -777,8 +871,9 @@ const char* ThermalStateName() {
     values.input_type = configuration.useMicrophone ? AudioCore::InputType::Custom
                                                     : AudioCore::InputType::Static;
     values.use_disk_shader_cache = configuration.diskShaderCache;
-    Metal::SetUpscalerMode(configuration.upscaling == 1 ? Metal::UpscalerMode::Spatial
-                                                        : Metal::UpscalerMode::Off);
+    Metal::SetUpscalerMode(configuration.upscaling == 2   ? Metal::UpscalerMode::Temporal
+                           : configuration.upscaling == 1 ? Metal::UpscalerMode::Spatial
+                                                          : Metal::UpscalerMode::Off);
     Metal::SetUpscaleFactor(static_cast<float>(configuration.upscaleFactorTenths) / 10.0f);
     Metal::SetSharpness(configuration.sharpPixels, static_cast<int>(configuration.sharpness));
     Metal::SetScreenStyle(static_cast<int>(configuration.sharpenMethod),
@@ -1263,12 +1358,27 @@ const char* ThermalStateName() {
         // The app already tells the user JIT is missing when it opens, the log notes it here.
         LOG_WARNING(Frontend, "JIT is not enabled: the game runs with the fast interpreter");
     }
-    // The blocks of game code compiled in earlier runs, compiled ahead of time in this one. Next
+    // The blocks of game code prepared in earlier runs (compiled by the JIT, or decoded by the
+    // fast interpreter, each with a profile of its own), prepared ahead of time in this one. Next
     // to the shader cache, so Clear Shader Cache clears it too.
-    JitWarmup::Start(system,
-                     fmt::format("{}metal/jit/{:016X}.bin",
-                                 FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), program_id),
-                     _jitWarmup && Settings::values.use_cpu_jit.GetValue());
+    {
+        const bool cpu_jit = Settings::values.use_cpu_jit.GetValue();
+        JitWarmup::Start(system,
+                         fmt::format("{}metal/jit/{:016X}{}.bin",
+                                     FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+                                     program_id, cpu_jit ? "" : ".interp"),
+                         _jitWarmup && (cpu_jit || Settings::values.use_fastinterp.GetValue()));
+    }
+#ifdef HAVE_FASTINTERP
+    // The fast interpreter reports each new block of game code it decodes, the same way.
+    Core::FastInterp::g_block_decode_hook = [](std::uint64_t descriptor,
+                                               std::uint64_t nanoseconds) {
+        const bool ahead_of_time = JitWarmup::OnBlockCompiled(descriptor, nanoseconds);
+        if (!ahead_of_time && Common::FrameCost::t_emulation_thread) {
+            Common::FrameCost::Add(Common::FrameCost::Kind::JitCompile, nanoseconds);
+        }
+    };
+#endif
     // The JIT reports each new block of game code and how long compiling it took (a patch of
     // dynarmic): for the slow frame log and the warm-up's profile.
     Dynarmic::g_block_compile_hook = [](std::uint64_t descriptor, std::uint64_t nanoseconds) {
@@ -1295,6 +1405,8 @@ const char* ThermalStateName() {
     // them once per second of wall time and publish the result.
     using StatsClock = std::chrono::steady_clock;
     auto last_stats_time = StatsClock::now();
+    bool fastmem_reported = false;
+    int fastmem_log_countdown = -1; ///< Seconds to the next coverage line (fastmem on)
     while (!_stopRequested) {
         if (_settingsDirty.exchange(false)) {
             system.ApplySettings();
@@ -1309,12 +1421,16 @@ const char* ThermalStateName() {
             const float volume = Settings::values.volume.GetValue();
             Settings::values.volume = 0;
             for (;;) {
+                // The audio output stops while paused, so iOS's audio session can idle (the
+                // volume alone left the stream running).
+                system.DSP().SetOutputPaused(true);
                 {
                     std::unique_lock lock{_mutex};
                     _cv.wait(lock, [self] {
                         return !_pauseRequested || _stopRequested || _stateOperation;
                     });
                 }
+                system.DSP().SetOutputPaused(false);
                 if (_stopRequested || !_pauseRequested) {
                     break;
                 }
@@ -1394,6 +1510,34 @@ const char* ThermalStateName() {
             const double window = std::chrono::duration<double>(now - last_stats_time).count();
             last_stats_time = now;
             JitWarmup::Tick();
+#if defined(__aarch64__)
+            // Once: whether fastmem works (the arena is in the log of the memory system).
+            if (Settings::values.use_fastmem.GetValue() && !fastmem_reported &&
+                Dynarmic::g_fastmem_handler_state != 0) {
+                fastmem_reported = true;
+                const int state = Dynarmic::g_fastmem_handler_state;
+                if (state == 1) {
+                    LOG_INFO(Frontend, "Fastmem: on (the JIT catches its faults)");
+                    fastmem_log_countdown = 5;
+                } else {
+                    LOG_WARNING(Frontend, "Fastmem: off, {}",
+                                state == -1 ? "the exception handler could not be set up"
+                                            : "this build has no exception handler for it");
+                }
+            }
+            // How much of the game's memory fastmem reaches: memory iOS can map in 16 KiB
+            // pieces only where four 3DS pages lie together; the rest takes the page table.
+            if (fastmem_log_countdown >= 0 && fastmem_log_countdown-- == 0) {
+                fastmem_log_countdown = 60;
+                const auto [fast, plain] = system.Memory().FastmemCoverage();
+                if (plain > 0) {
+                    LOG_INFO(Frontend,
+                             "Fastmem: {:.1f} of {:.1f} MiB of the game's memory reached directly "
+                             "({:.0f}%), the rest through the page table",
+                             fast / 1048576.0, plain / 1048576.0, 100.0 * fast / plain);
+                }
+            }
+#endif
             const auto stats = system.GetAndResetPerfStats();
             _speed = stats.emulation_speed * 100.0;
             _fps = stats.game_fps;
@@ -1439,9 +1583,16 @@ const char* ThermalStateName() {
                              : std::string{});
                 if (gpu.fg_made > 0 || gpu.fg_skipped > 0) {
                     LOG_INFO(Frontend,
-                             "Frame generation: {:.0f} frames made ({:.1f} ms each), {:.0f} game "
-                             "frames dropped because the previous ones were still on their way",
-                             gpu.fg_made, gpu.fg_ms, gpu.fg_skipped);
+                             "Frame generation: {:.0f} frames made ({:.1f} ms each; {}), {:.0f} "
+                             "game frames dropped because the previous ones were still on their "
+                             "way",
+                             gpu.fg_made, gpu.fg_ms,
+                             gpu.fg_made_vt <= 0.0 ? std::string{"all by MetalFX"}
+                             : gpu.fg_made_vt >= gpu.fg_made
+                                 ? std::string{"all by VideoToolbox"}
+                                 : fmt::format("{:.0f} by VideoToolbox, the rest by MetalFX",
+                                               gpu.fg_made_vt),
+                             gpu.fg_skipped);
                 }
             }
         }

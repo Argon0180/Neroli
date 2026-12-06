@@ -281,6 +281,8 @@ static_assert(sizeof(PresentUniforms) == 96);
 std::atomic<int> g_post_effect{0};
 std::atomic<int> g_sharp_pixels{0};
 std::atomic<int> g_sharpness{0};
+/// When MetalFX frame interpolation last asked for the game's depth (FrameGenerationDepthInUse).
+std::atomic<double> g_depth_asked_at{-10.0};
 std::atomic<int> g_sharpen_method{0};
 std::atomic<int> g_scale_filter{0};
 std::atomic<int> g_grid_strength{0};
@@ -347,12 +349,26 @@ bool MakeScreenVertices(std::array<ScreenRectVertex, 4>& vertices,
     }
 }
 
+/// How much the frames frame generation makes are sharpened (contrast adaptive sharpening,
+/// percent). A made frame is the screens shrunk to the size of the interpolation and scaled back
+/// up, which leaves it softer than the real frames around it; the difference shows as the picture
+/// going soft and sharp at the rate of the display. It gets the sharpening the real frames get
+/// (the sharpness setting, or the Sharpen effect) and a fixed amount on top for the round trip.
+s32 MadeFrameSharpness(bool videotoolbox = false) {
+    const int sharpness = g_sharpness.load(std::memory_order_relaxed);
+    const int base = sharpness > 0 ? sharpness
+                                   : (g_post_effect.load(std::memory_order_relaxed) == 1 ? 53 : 0);
+    // VideoToolbox's frames are softer still: their color is stored at a quarter of the size.
+    return std::clamp(base + (videotoolbox ? 45 : 25), 0, 100);
+}
+
 /// Draws a texture into a rectangle of the target (in pixels) with the present pipeline, without
-/// an effect and at full opacity. `width` and `height` are the size of the target.
+/// an effect and at full opacity. `width` and `height` are the size of the target. `sharpness`
+/// (percent) sharpens it with contrast adaptive sharpening.
 void EncodeRect(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> pipeline,
                 id<MTLSamplerState> sampler, id<MTLTexture> texture, f32 width, f32 height,
                 f32 x, f32 y, f32 w, f32 h, f32 u0 = 0.0f, f32 v0 = 0.0f, f32 u1 = 1.0f,
-                f32 v1 = 1.0f) {
+                f32 v1 = 1.0f, s32 sharpness = 0) {
     [encoder setRenderPipelineState:pipeline];
     [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
     [encoder setBlendColorRed:0.0f green:0.0f blue:0.0f alpha:1.0f];
@@ -368,6 +384,8 @@ void EncodeRect(id<MTLRenderCommandEncoder> encoder, id<MTLRenderPipelineState> 
         .fill_color = {},
         .use_fill = 0,
         .effect = 0,
+        .sharpness = sharpness,
+        .sharpen_method = sharpness > 0 ? 1 : 0,
     };
     [encoder setVertexBytes:vertices.data()
                      length:sizeof(ScreenRectVertex) * vertices.size()
@@ -546,6 +564,22 @@ private:
     bool second_layer_dirty{true};
 
     id<MTLRenderPipelineState> present_pipeline = nil;
+    /// Draws a screen's depth buffer into the depth input of MetalFX frame interpolation.
+    id<MTLRenderPipelineState> depth_layout_pipeline = nil;
+    /// The same into a half precision depth input (fx_depth R16Float, when MetalFX takes it).
+    id<MTLRenderPipelineState> depth_layout_half_pipeline = nil;
+    /// Whether the depth input of MetalFX holds the game's depth (else one value everywhere).
+    bool fx_depth_real = false;
+    /// The 2D overlay of the frame being shown changed (RasterizerMetal::EndOverlayFrame).
+    bool fg_overlay_changed = false;
+    /// Nothing of the 3D picture of the frame being shown moved (RasterizerMetal::FrameStill).
+    bool fg_frame_still = false;
+    u32 fg_still_skips = 0; ///< Frames with no frame made before them for it, since the last log
+    u32 fg_overlay_frames = 0;
+    u32 fg_overlay_skips = 0;
+    /// Made frames with and without the game's depth since the last log line.
+    u32 fx_depth_with = 0;
+    u32 fx_depth_without = 0;
     /// A post-processing shader the user wrote (see SetCustomPostShader), or nil.
     id<MTLRenderPipelineState> custom_post_pipeline = nil;
     id<MTLRenderPipelineState> present_anaglyph_pipeline = nil;
@@ -575,6 +609,7 @@ private:
     /// back, in pixels of the screen: the screens, not the empty space around them.
     f32 fg_area_x{}, fg_area_y{}, fg_area_width{}, fg_area_height{};
     Common::Rectangle<u32> fg_screens{}; ///< The screens' area the slots were made for
+    std::array<u32, 12> fg_layout_signature{}; ///< Where the screens were, to notice a rotation
     int fg_size{-1};                     ///< frame_generation_size the slots were made with
     u32 fg_cur{};
     int fg_prev{-1};
@@ -616,6 +651,7 @@ private:
     /// callbacks of the interpolation (one frame at a time, so the values stay in order).
     id<MTLEvent> fg_event = nil;
     std::atomic<u64> fg_event_value{0};
+    u32 fg_swaps_before{0}; ///< Refreshes the game's frame before lasted (UseFrameGeneration)
     f32 fg_cadence{1.0f}; ///< Swaps per new frame of the game, smoothed: 2 for a 30 FPS game
     bool fg_hz_warned{};  ///< Logged that a 60 FPS game needs a 120 Hz display
     // Adaptive frame generation and pausing (AdaptFrameGeneration), on the emulation thread.
@@ -657,12 +693,110 @@ private:
     id fx_scaler = nil; ///< A temporal scaler at 1:1, only when the interpolator wants one
     std::array<id<MTLTexture>, 2> fx_scaled{};
     id<MTLTexture> fx_depth = nil;
+    /// Temporal anti-aliasing of the top screen (QualityOptions::temporal_aa): a MetalFX temporal
+    /// scaler at 1:1 over its picture, with the game's depth and motion laid out like the picture
+    /// and the 2D mask as its reactive mask (ApplyTemporalAA).
+    id taa_scaler = nil;
+    id<MTLLibrary> present_library = nil;          ///< Shaders::PRESENT
+    id<MTLRenderPipelineState> taa_overlay_pipeline = nil; ///< taa_overlay_fs, output format
+    MTLPixelFormat taa_overlay_format = MTLPixelFormatInvalid;
+    id<MTLTexture> taa_output = nil;
+    id<MTLTexture> taa_resolved = nil; ///< MetalFX's output before taa_sharpen_fs
+    /// MetalFX Temporal upscaling: the top screen's size on the display in the picture's
+    /// orientation (rows and columns of its texture), from the last frame drawn; 0 not known yet.
+    std::array<f32, 2> taa_shown{};
+    bool taa_upscaled = false;        ///< taa_output is larger than the picture it was made from
+    std::array<u32, 2> taa_tried{};   ///< Output size of the last scaler that could not be made
+    f32 taa_max_scale = 0.0f;         ///< Largest scale MetalFX's temporal scaler takes here
+    id<MTLRenderPipelineState> taa_sharpen_pipeline = nil; ///< taa_sharpen_fs, output format
+    MTLPixelFormat taa_sharpen_format = MTLPixelFormatInvalid;
+    id<MTLTexture> taa_depth = nil;
+    id<MTLTexture> taa_motion = nil;
+    id<MTLTexture> taa_mask = nil;
+    bool taa_reactive = false;      ///< The scaler takes the 2D mask as its reactive mask
+    bool taa_reset = true;          ///< Its history starts over at the next frame
+    bool taa_failed = false;        ///< The system made no scaler for this picture
+    id<MTLTexture> taa_source = nil; ///< The picture the output was made from
+    u64 taa_frame = ~0ULL;          ///< RasterizerMetal::MotionFrame of it
+    u32 taa_frames = 0;             ///< Frames anti-aliased since the last log
+    u32 taa_skipped = 0;            ///< and not (no depth or motion of the picture)
+    int taa_jitter_percent_logged = 100;
     id<MTLTexture> fx_motion = nil;
+    // Optical flow for the motion texture (QualityOptions::frame_generation_flow).
+    id<MTLComputePipelineState> fx_flow_down = nil;
+    id<MTLComputePipelineState> fx_flow_coarse = nil;
+    id<MTLComputePipelineState> fx_flow_refine = nil;
+    id<MTLComputePipelineState> fx_flow_expand = nil;
+    id<MTLComputePipelineState> fx_flow_median = nil;
+    /// The cleaned coarse vectors of this frame and the last one (a prediction for this one).
+    std::array<id<MTLTexture>, 2> fx_flow_coarse_filtered{};
+    u32 fx_flow_coarse_index = 0;
+    id<MTLTexture> fx_flow_blocks_filtered = nil;
+    std::array<id<MTLTexture>, 2> fx_luma{};
+    std::array<id<MTLTexture>, 2> fx_luma16{};
+    id<MTLTexture> fx_flow_top_tex = nil;
+    id<MTLTexture> fx_flow_top_filtered = nil;
+    id<MTLComputePipelineState> fx_flow_down_luma = nil;
+    id<MTLComputePipelineState> fx_flow_top = nil;
+    id<MTLTexture> fx_flow_coarse_tex = nil;
+    id<MTLTexture> fx_flow_blocks = nil;
+    /// Per 8x8 block, how far the best match is off (flow_refine), and whether it is this frame's.
+    id<MTLTexture> fx_flow_misfit = nil;
+    id<MTLTexture> fx_flow_changed = nil;       ///< Per block, the change in place
+    id<MTLTexture> fx_flow_misfit_final = nil;  ///< What the fallback uses (flow_in_place)
+    id<MTLComputePipelineState> fx_flow_in_place = nil;
+    id<MTLComputePipelineState> fx_flow_still_share = nil;
+    id<MTLTexture> fx_flow_still_tex = nil; ///< 1x1: the share of blocks that did not move
+    bool fx_misfit_valid = false;
+    /// Draws the real frame over the made one where no motion explains the change.
+    id<MTLRenderPipelineState> made_fallback_pipeline = nil;
+    /// Diagnostic: the game's motion vectors over a screen (QualityOptions::motion_view).
+    id<MTLRenderPipelineState> motion_view_pipeline = nil;
+    /// Draws a screen's game motion vectors into the motion input of MetalFX, and the per-pixel
+    /// 2D mask into fx_overlay_mask.
+    id<MTLRenderPipelineState> game_motion_pipeline = nil;
+    /// The real frame over a made one where the per-pixel 2D mask has text, menus or HUDs.
+    id<MTLRenderPipelineState> made_overlay_pipeline = nil;
+    /// How much of the real frame each pixel of a made one shows (R8, the masks' size), from the
+    /// 2D masks and the motion (made_overlay_alpha_fs), which made_overlay_pipeline looks up.
+    id<MTLRenderPipelineState> made_overlay_alpha_pipeline = nil;
+    id<MTLTexture> fx_overlay_alpha = nil;
+    /// The per-pixel 2D mask (R8, the size of the motion input) of the last two real frames that
+    /// made a frame, and which real frame (fx_real_frame) each one is of.
+    std::array<id<MTLTexture>, 2> fx_overlay_mask{};
+    std::array<u64, 2> fx_overlay_mask_frame{~0ULL, ~0ULL};
+    u32 fx_overlay_index = 0;
+    bool fx_overlay_now = false; ///< This frame's mask was drawn (EncodeGameMotion)
+    u64 fx_real_frame = 0;
+    u32 fx_overlay_used = 0;     ///< Made frames with the 2D mask over them (log)
+    u32 fx_overlay_unused = 0;
+    /// The top screen of this frame for frame generation (FrameGenerationTopScreen), and the
+    /// layout it is in.
+    const ScreenInfo* fx_top_screen = nullptr;
+    Layout::FramebufferLayout fx_layout{};
+    /// Whether the motion input of MetalFX holds the game's motion of an earlier frame.
+    bool fx_motion_from_game = false;
+    /// Where this frame's game motion went in the motion input (x, y, width, height as shares of
+    /// it, so of the frame generation area); zero width when it has none. The real-frame fallback
+    /// stays off it: the misfit of the optical flow there says nothing about the game's motion.
+    std::array<f32, 4> fx_game_motion_area{};
+    u32 fx_flow_skipped = 0; ///< Interpolated frames that needed no optical flow (log)
+    u32 fx_game_motion_with = 0;
+    u32 fx_game_motion_without = 0;
+    bool fx_flow_failed{false};
+    u32 fx_flow_frames{};
     /// The interpolation runs on a queue of its own, after the real picture (an event), so the
     /// next frames of the game do not wait behind it on the GPU.
     id<MTLCommandQueue> fx_queue = nil;
     id<MTLEvent> fx_event = nil;
     u64 fx_event_value{};
+    /// Signalled at the end of the interpolation's buffer; the game's next work waits for it.
+    id<MTLEvent> fx_done_event = nil;
+    /// This frame's last command buffer with the game's own work (the one the interpolation
+    /// waits for), 0 if no frame was made: WaitForPreviousFrame waits for it, not for the buffer
+    /// after it, which waits for the made frame.
+    u64 fg_game_tick = 0;
+    u64 fx_done_value{};
     u32 fx_width{}, fx_height{};             ///< Size the interpolator works at
     u32 fx_layout_width{}, fx_layout_height{}; ///< Screen size it was made for
     f32 fx_scale{1.0f};
@@ -678,7 +812,38 @@ private:
     u32 fx_scaled_index{};
     bool PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area_width, f32 area_height,
                         f32 scale);
-    bool EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> color, id<MTLTexture> previous,
+    /// Motion vectors from the previous to the current real frame into fx_motion, on `buffer`.
+    void EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
+                             id<MTLTexture> previous, bool zero);
+    void EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout);
+    /// Temporal anti-aliasing of the top screen's picture (QualityOptions::temporal_aa): its
+    /// texture becomes the scaler's output.
+    void ApplyTemporalAA();
+    bool CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height);
+    /// Upscaling is MetalFX Temporal (and MetalFX is there): temporal anti-aliasing makes the top
+    /// screen's picture at the size it is shown at.
+    bool TemporalUpscaling();
+    /// The largest scale per axis MetalFX's temporal scaler takes on this device.
+    f32 TemporalMaxScale();
+    const ScreenInfo* FrameGenerationTopScreen(const Layout::FramebufferLayout& layout) const;
+    bool TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w, f32 target_h, f32& x,
+                       f32& y, f32& w, f32& h, Layout::DisplayOrientation& orientation) const;
+    void EncodeGameMotion(id<MTLCommandBuffer> buffer, const Layout::FramebufferLayout& layout,
+                          bool flow_ran);
+    bool GameMotionCoversArea() const;
+    void DrawMotionView(id<MTLRenderCommandEncoder> encoder, const ScreenInfo& screen_info,
+                        float x, float y, float w, float h,
+                        Layout::DisplayOrientation orientation);
+    /// With the GPU Pass Timing diagnostic: the made frame's command buffer ends after the work of
+    /// one stage (FX_STAGE_NAMES), which is timed, and the next stage goes into a new one.
+    void EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage);
+    bool fx_time_stages = false; ///< This made frame's stages are timed (EndFxStage)
+    std::shared_ptr<std::atomic<double>> fx_frame_start; ///< When its GPU work began
+    /// When the last stage timed so far ended: a stage's command buffer starts on the GPU before
+    /// the one before it is done (it waits there for its results), so each stage counts from then.
+    std::shared_ptr<std::atomic<double>> fx_stage_end;
+    bool EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLTexture> color,
+                       id<MTLTexture> previous,
                        id<MTLTexture> output, double delta_time);
     /// Display-driven pacing: a CAMetalDisplayLink on a thread of its own shows the frames.
     std::shared_ptr<DisplayPacer> fg_pacer;
@@ -721,6 +886,7 @@ void RendererMetal::CompilePresentPipelines() {
                                                     error:&error];
     ASSERT_MSG(library, "Failed to compile Metal present shaders: {}",
                error ? [error.localizedDescription UTF8String] : "unknown error");
+    present_library = library;
 
     const auto make_pipeline = [&](MTLPixelFormat format, NSString* fragment = @"present_fs") {
         MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
@@ -744,6 +910,85 @@ void RendererMetal::CompilePresentPipelines() {
         return pipeline;
     };
     present_pipeline = make_pipeline(MTLPixelFormatBGRA8Unorm);
+    {
+        // Like the present pipeline, but blended by the alpha the shader gives each pixel.
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [library newFunctionWithName:@"made_fallback_fs"];
+        MTLRenderPipelineColorAttachmentDescriptor* color = desc.colorAttachments[0];
+        color.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        color.blendingEnabled = YES;
+        color.rgbBlendOperation = MTLBlendOperationAdd;
+        color.alphaBlendOperation = MTLBlendOperationAdd;
+        color.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+        color.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+        color.sourceAlphaBlendFactor = MTLBlendFactorZero;
+        color.destinationAlphaBlendFactor = MTLBlendFactorOne;
+        NSError* fallback_error = nil;
+        if (desc.fragmentFunction != nil) {
+            made_fallback_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                            error:&fallback_error];
+        }
+        if (made_fallback_pipeline == nil) {
+            LOG_WARNING(Render, "Frame generation: no fallback pipeline ({})",
+                        fallback_error ? fallback_error.localizedDescription.UTF8String
+                                       : "no shader");
+        }
+        desc.fragmentFunction = [library newFunctionWithName:@"motion_view_fs"];
+        if (desc.fragmentFunction != nil) {
+            motion_view_pipeline = [device newRenderPipelineStateWithDescriptor:desc error:nil];
+        }
+        desc.fragmentFunction = [library newFunctionWithName:@"made_overlay_fs"];
+        NSError* overlay_error = nil;
+        if (desc.fragmentFunction != nil) {
+            made_overlay_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                           error:&overlay_error];
+        }
+        MTLRenderPipelineDescriptor* alpha_desc = [MTLRenderPipelineDescriptor new];
+        alpha_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        alpha_desc.fragmentFunction = [library newFunctionWithName:@"made_overlay_alpha_fs"];
+        alpha_desc.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+        if (made_overlay_pipeline != nil && alpha_desc.fragmentFunction != nil) {
+            made_overlay_alpha_pipeline =
+                [device newRenderPipelineStateWithDescriptor:alpha_desc error:&overlay_error];
+        }
+        if (made_overlay_alpha_pipeline == nil) {
+            made_overlay_pipeline = nil; // The one cannot work without the other
+        }
+        if (made_overlay_pipeline == nil) {
+            LOG_WARNING(Render, "Frame generation: no 2D mask pipeline ({}), text boxes skip "
+                                "the made frame instead",
+                        overlay_error ? overlay_error.localizedDescription.UTF8String
+                                      : "no shader");
+        }
+        MTLRenderPipelineDescriptor* motion_desc = [MTLRenderPipelineDescriptor new];
+        motion_desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        motion_desc.fragmentFunction = [library newFunctionWithName:@"game_motion_layout_fs"];
+        motion_desc.colorAttachments[0].pixelFormat = MTLPixelFormatRG16Float;
+        motion_desc.colorAttachments[1].pixelFormat = MTLPixelFormatR8Unorm;
+        if (motion_desc.fragmentFunction != nil) {
+            game_motion_pipeline = [device newRenderPipelineStateWithDescriptor:motion_desc
+                                                                          error:nil];
+        }
+    }
+    {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [library newFunctionWithName:@"depth_layout_fs"];
+        desc.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+        NSError* depth_error = nil;
+        if (desc.fragmentFunction != nil) {
+            depth_layout_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                           error:&depth_error];
+            desc.colorAttachments[0].pixelFormat = MTLPixelFormatR16Float;
+            depth_layout_half_pipeline = [device newRenderPipelineStateWithDescriptor:desc
+                                                                                error:nil];
+        }
+        if (depth_layout_pipeline == nil) {
+            LOG_WARNING(Render, "Frame generation depth: no pipeline ({}), MetalFX gets none",
+                        depth_error ? depth_error.localizedDescription.UTF8String : "no shader");
+        }
+    }
 
     // A shader the user wrote: their post_effect function inside a fragment function of ours.
     std::string custom_path;
@@ -832,6 +1077,9 @@ void RendererMetal::AcquireLayer() {
 }
 
 void RendererMetal::PrepareRendertarget() {
+    // Every draw of the frame was seen: did its 2D overlay (text boxes, menus) change?
+    fg_overlay_changed = rasterizer.EndOverlayFrame();
+    fg_frame_still = rasterizer.FrameStill();
     const auto& framebuffer_config = pica.regs.framebuffer_config;
     const auto& regs_lcd = pica.regs_lcd;
     for (u32 i = 0; i < 3; i++) {
@@ -848,6 +1096,7 @@ void RendererMetal::PrepareRendertarget() {
         use_fill[i] = false;
         LoadFBToScreenInfo(framebuffer, screen_infos[i], i == 1);
     }
+    ApplyTemporalAA();
 }
 
 void RendererMetal::LoadFBToScreenInfo(const Pica::FramebufferConfig& framebuffer,
@@ -904,7 +1153,19 @@ void RendererMetal::DrawSingleScreen(id<MTLRenderCommandEncoder> encoder, u32 sc
 #if AZAHAR_HAS_METALFX
     if (upscale_pass == UpscalePass::Collect) {
         // Only records what would be drawn, the scaler runs before the actual draw.
-        upscale_jobs.push_back(MakeUpscaleJob(screen_id, w, h, orientation));
+        UpscaleJob job = MakeUpscaleJob(screen_id, w, h, orientation);
+        if (screen_id == 0) {
+            // MetalFX Temporal makes the top screen at this size (in the picture's orientation,
+            // the 3DS screens are stored turned) from the next picture on; one it made already
+            // is not scaled again.
+            const bool turned = orientation == Layout::DisplayOrientation::Landscape ||
+                                orientation == Layout::DisplayOrientation::LandscapeFlipped;
+            taa_shown = turned ? std::array<f32, 2>{h, w} : std::array<f32, 2>{w, h};
+            if (taa_upscaled && screen_info.texture == taa_output) {
+                job.eligible = false;
+            }
+        }
+        upscale_jobs.push_back(job);
         return;
     }
     if (upscale_pass == UpscalePass::Draw) {
@@ -912,6 +1173,7 @@ void RendererMetal::DrawSingleScreen(id<MTLRenderCommandEncoder> encoder, u32 sc
             const UpscaleJob& job = upscale_jobs[upscale_cursor++];
             if (job.ready) {
                 DrawUpscaled(encoder, job, x, y, w, h);
+                DrawMotionView(encoder, screen_info, x, y, w, h, orientation);
                 return;
             }
         }
@@ -941,6 +1203,34 @@ void RendererMetal::DrawSingleScreen(id<MTLRenderCommandEncoder> encoder, u32 sc
         .pad1 = 0,
     };
     DrawQuad(encoder, vertices, screen_info.texture, uniforms);
+    DrawMotionView(encoder, screen_info, x, y, w, h, orientation);
+}
+
+void RendererMetal::DrawMotionView(id<MTLRenderCommandEncoder> encoder,
+                                   const ScreenInfo& screen_info, float x, float y, float w,
+                                   float h, Layout::DisplayOrientation orientation) {
+    if (!GetQualityOptions().motion_view || screen_info.motion == nil ||
+        motion_view_pipeline == nil) {
+        return;
+    }
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!MakeScreenVertices(vertices, screen_info.depth_texcoords, x, y, w, h, orientation)) {
+        return;
+    }
+    const PresentUniforms uniforms = {
+        .o_resolution = o_resolution,
+    };
+    [encoder setRenderPipelineState:motion_view_pipeline];
+    [encoder setVertexBytes:vertices.data()
+                     length:sizeof(ScreenRectVertex) * vertices.size()
+                    atIndex:0];
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentTexture:screen_info.motion atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    // The other screens use the screen pipeline again (DrawQuad does not set one).
+    [encoder setRenderPipelineState:custom_post_pipeline != nil ? custom_post_pipeline
+                                                                : present_pipeline];
 }
 
 void RendererMetal::DrawSingleScreenStereo(id<MTLRenderCommandEncoder> encoder, u32 screen_id_l,
@@ -1059,7 +1349,11 @@ RendererMetal::UpscaleJob RendererMetal::MakeUpscaleJob(
 }
 
 bool RendererMetal::UpscalingActive() {
-    if (g_upscaler_mode.load(std::memory_order_relaxed) != static_cast<int>(UpscalerMode::Spatial)) {
+    // MetalFX Temporal upscales the top screen in temporal anti-aliasing; the spatial scaler does
+    // the other screens (and the top one when there is no game motion for it).
+    const int mode = g_upscaler_mode.load(std::memory_order_relaxed);
+    if (mode != static_cast<int>(UpscalerMode::Spatial) &&
+        mode != static_cast<int>(UpscalerMode::Temporal)) {
         return false;
     }
     if (metalfx_support < 0) {
@@ -1682,6 +1976,33 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
         }
     }
 
+    // A rotation or another change of the layout that keeps the size of the target (landscape
+    // turned over, the screens moved): what the interpolator remembers of the frame before is
+    // from another arrangement, and is not used for the first frames after the change.
+    {
+        const auto& top = layout.top_screen;
+        const auto& bottom = layout.bottom_screen;
+        const std::array<u32, 12> signature{
+            top.left,  top.top,    top.right, top.bottom,
+            bottom.left, bottom.top, bottom.right, bottom.bottom,
+            layout.is_rotated ? 1u : 0u,
+            (layout.top_screen_enabled ? 1u : 0u) | (layout.bottom_screen_enabled ? 2u : 0u),
+            layout.width, layout.height};
+        if (signature != fg_layout_signature) {
+            if (fg_layout_signature[10] != 0) {
+                LOG_INFO(Render,
+                         "Frame generation: the layout changed (target {}x{}, top {},{} {}x{}, "
+                         "bottom {},{} {}x{}, rotated {}): the interpolation starts over",
+                         layout.width, layout.height, top.left, top.top, top.GetWidth(),
+                         top.GetHeight(), bottom.left, bottom.top, bottom.GetWidth(),
+                         bottom.GetHeight(), layout.is_rotated);
+                fg_prev = -1;
+                fx_reset = true;
+            }
+            fg_layout_signature = signature;
+        }
+    }
+
     AdaptFrameGeneration();
     const int size = FrameGenerationSize();
     if (layout.width != fg_layout_width || layout.height != fg_layout_height ||
@@ -1806,8 +2127,16 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     // Whether the game draws at 30 FPS is counted in emulated time (how many 60 Hz refreshes go
     // by per new frame), not in real time: a game slowed down by anything must not look like a
     // 30 FPS game, or frame generation would keep it slow.
-    const u32 swaps = fg_swaps - fg_last_swaps;
+    u32 swaps = fg_swaps - fg_last_swaps;
     fg_last_swaps = fg_swaps;
+    // A hitch of a 30 FPS game is a frame that lasts 3 or more refreshes, often followed by one
+    // that lasts a single refresh (the game catching up). That one counts as a 30 FPS frame: two
+    // short ones were enough to turn frame generation off for the moment after every hitch.
+    const u32 lasted = swaps;
+    if (swaps == 1 && fg_swaps_before >= 3) {
+        swaps = 2;
+    }
+    fg_swaps_before = lasted;
     fg_cadence = fg_cadence * 0.8f + static_cast<f32>(std::min(swaps, 4u)) * 0.2f;
     const bool thirty_fps = fg_cadence >= 1.7f;
     // Only games that draw at 30 FPS: making a frame takes over 10 ms on an A18 Pro, which does
@@ -1844,6 +2173,342 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
 namespace {
 /// Converts the picture of a frame into the 4:2:0 YCbCr planes the interpolation takes (BT.709,
 /// video range), and draws such planes back onto the screen.
+/// Optical flow for MetalFX frame interpolation: block matching between the previous and the
+/// current real frame, coarse to fine, written as motion vectors in pixels that point from a pixel
+/// of the current frame to where its content was in the previous one (MetalFX's motion texture).
+/// 1. flow_down: both frames to quarter-size luma.
+/// 2. flow_coarse: one vector per 4x4 luma block (16x16 pixels), search +-8 luma pixels (+-32).
+/// 3. flow_refine: one vector per 8x8 pixel block, +-2 around the coarse vector.
+/// 4. flow_expand: the vectors of the blocks, interpolated, per pixel.
+/// A penalty on the length of a vector keeps flat areas, where every vector matches equally, still.
+constexpr const char* kOpticalFlowShaders = R"(
+#include <metal_stdlib>
+using namespace metal;
+
+constant float3 kLuma = float3(0.299, 0.587, 0.114);
+
+kernel void flow_down(texture2d<float, access::read> src [[texture(0)]],
+                      texture2d<float, access::write> dst [[texture(1)]],
+                      uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) {
+        return;
+    }
+    const uint2 last = uint2(src.get_width() - 1, src.get_height() - 1);
+    float sum = 0.0;
+    for (uint y = 0; y < 4; ++y) {
+        for (uint x = 0; x < 4; ++x) {
+            sum += dot(src.read(min(gid * 4 + uint2(x, y), last)).rgb, kLuma);
+        }
+    }
+    dst.write(float4(sum / 16.0), gid);
+}
+
+/// Averages 4x4 pixels of a luma texture (the second level of the pyramid, 1/16 of the size).
+kernel void flow_down_luma(texture2d<float, access::read> src [[texture(0)]],
+                           texture2d<float, access::write> dst [[texture(1)]],
+                           uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) {
+        return;
+    }
+    const uint2 last = uint2(src.get_width() - 1, src.get_height() - 1);
+    float sum = 0.0;
+    for (uint y = 0; y < 4; ++y) {
+        for (uint x = 0; x < 4; ++x) {
+            sum += src.read(min(gid * 4 + uint2(x, y), last)).x;
+        }
+    }
+    dst.write(float4(sum / 16.0), gid);
+}
+
+/// Sum of absolute differences of a window of `cur` at `origin` against `prev` moved by `v`.
+static float flow_sad(texture2d<float, access::read> cur, texture2d<float, access::read> prev,
+                      int2 origin, int2 v, int n, int2 size) {
+    float sad = 0.0;
+    for (int y = 0; y < n; ++y) {
+        for (int x = 0; x < n; ++x) {
+            const int2 p = clamp(origin + int2(x, y), int2(0), size - 1);
+            const int2 q = clamp(origin + int2(x, y) + v, int2(0), size - 1);
+            sad += abs(cur.read(uint2(p)).x - prev.read(uint2(q)).x);
+        }
+    }
+    return sad;
+}
+
+/// Top of the pyramid, 1/16 of the size: one vector per 2x2 pixels (32x32 of the picture),
+/// matched with a 6x6 window around them, up to 6 pixels (96 of the picture) each way. This is
+/// what catches a camera turning, which moves the whole picture far between two frames.
+kernel void flow_top(texture2d<float, access::read> cur [[texture(0)]],
+                     texture2d<float, access::read> prev [[texture(1)]],
+                     texture2d<float, access::write> out [[texture(2)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
+        return;
+    }
+    const int2 size = int2(cur.get_width(), cur.get_height());
+    const int2 origin = int2(gid) * 2 - 2;
+    float best = flow_sad(cur, prev, origin, int2(0), 6, size);
+    int2 best_vector = int2(0);
+    for (int dy = -6; dy <= 6; ++dy) {
+        for (int dx = -6; dx <= 6; ++dx) {
+            const float sad = flow_sad(cur, prev, origin, int2(dx, dy), 6, size) +
+                              0.02 * float(abs(dx) + abs(dy));
+            if (sad < best) {
+                best = sad;
+                best_vector = int2(dx, dy);
+            }
+        }
+    }
+    out.write(float4(float2(best_vector * 16), 0.0, 0.0), gid);
+}
+
+/// Middle of the pyramid, 1/4 of the size: one vector per 4x4 pixels (16x16 of the picture),
+/// matched with an 8x8 window around them (a window larger than the block is less easily fooled
+/// by repeating patterns such as stairs). It searches near three predictions: the top level's
+/// vector (a turning camera), this block's vector of the previous frame (motion goes on much as
+/// it was: walking up stairs moves them by about the same amount every frame, which tells the
+/// right step from the one above or below that looks the same), and no motion (things standing
+/// still). Moving away from the nearest prediction costs something, so a look-alike further away
+/// only wins when it matches clearly better.
+kernel void flow_coarse(texture2d<float, access::read> cur [[texture(0)]],
+                        texture2d<float, access::read> prev [[texture(1)]],
+                        texture2d<float, access::read> top [[texture(2)]],
+                        texture2d<float, access::write> out [[texture(3)]],
+                        texture2d<float, access::read> last [[texture(4)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
+        return;
+    }
+    const int2 size = int2(cur.get_width(), cur.get_height());
+    const int2 origin = int2(gid) * 4 - 2;
+    const uint2 top_id = min(gid / 2, uint2(top.get_width() - 1, top.get_height() - 1));
+    int2 predictions[3];
+    predictions[0] = int2(round(top.read(top_id).xy / 4.0));
+    predictions[1] = int2(round(last.read(min(gid, uint2(last.get_width() - 1,
+                                                          last.get_height() - 1))).xy / 4.0));
+    predictions[2] = int2(0);
+    // The texture of the last frame is not written before the first frame: whatever it holds is
+    // kept within the search area of the top level.
+    predictions[1] = clamp(predictions[1], int2(-32), int2(32));
+    float best = 1e9;
+    int2 best_vector = int2(0);
+    for (int pass = 0; pass < 3; ++pass) {
+        const int2 center = predictions[pass];
+        if ((pass >= 1 && all(center == predictions[0])) ||
+            (pass == 2 && all(center == predictions[1]))) {
+            continue;
+        }
+        for (int dy = -3; dy <= 3; ++dy) {
+            for (int dx = -3; dx <= 3; ++dx) {
+                const int2 v = center + int2(dx, dy);
+                int distance = 1 << 20;
+                for (int k = 0; k < 3; ++k) {
+                    distance = min(distance, abs(v.x - predictions[k].x) +
+                                                 abs(v.y - predictions[k].y));
+                }
+                const float sad = flow_sad(cur, prev, origin, v, 8, size) +
+                                  0.06 * float(distance);
+                if (sad < best) {
+                    best = sad;
+                    best_vector = v;
+                }
+            }
+        }
+    }
+    out.write(float4(float2(best_vector * 4), 0.0, 0.0), gid);
+}
+
+kernel void flow_refine(texture2d<float, access::read> cur [[texture(0)]],
+                        texture2d<float, access::read> prev [[texture(1)]],
+                        texture2d<float, access::read> coarse [[texture(2)]],
+                        texture2d<float, access::write> blocks [[texture(3)]],
+                        texture2d<float, access::write> misfit [[texture(4)]],
+                        texture2d<float, access::write> changed [[texture(5)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= blocks.get_width() || gid.y >= blocks.get_height()) {
+        return;
+    }
+    const int2 size = int2(cur.get_width(), cur.get_height());
+    const int2 origin = int2(gid) * 8;
+    const uint2 coarse_id = min(gid / 2, uint2(coarse.get_width() - 1, coarse.get_height() - 1));
+    const int2 center = int2(round(coarse.read(coarse_id).xy));
+    float block[64];
+    for (int i = 0; i < 64; ++i) {
+        block[i] = dot(cur.read(uint2(min(origin + int2(i & 7, i >> 3), size - 1))).rgb, kLuma);
+    }
+    float best = 1e9;
+    float best_error = 0.0;
+    float still_error = 0.0;
+    int2 best_vector = int2(0);
+    // Around the coarse vector, and no motion at all.
+    for (int k = -1; k < 25; ++k) {
+        const int2 v = k < 0 ? int2(0) : center + int2(k % 5 - 2, k / 5 - 2);
+        float error = 0.0;
+        for (int i = 0; i < 64; ++i) {
+            const int2 q = clamp(origin + int2(i & 7, i >> 3) + v, int2(0), size - 1);
+            error += abs(block[i] - dot(prev.read(uint2(q)).rgb, kLuma));
+        }
+        // Small steps away from the coarse vector cost a little, so a flat or repeating area
+        // keeps its neighbours' motion instead of jumping to another look-alike.
+        const float sad = error + 0.02 * float(abs(v.x - center.x) + abs(v.y - center.y));
+        if (k < 0) {
+            still_error = error;
+        }
+        if (sad < best) {
+            best = sad;
+            best_error = error;
+            best_vector = v;
+        }
+    }
+    blocks.write(float4(float2(best_vector), 0.0, 0.0), gid);
+    // How far even the best match is off (average luma per pixel): high where something appears
+    // or disappears that no motion explains (a text box opening, letters, a scene cut).
+    misfit.write(float4(best_error / 64.0), gid);
+    // How much the block changed in place (without motion), for flow_in_place.
+    changed.write(float4(still_error / 64.0), gid);
+}
+
+/// How much of the picture did not move at all: the share of blocks whose best vector is zero,
+/// counted by one threadgroup of 256 threads into a 1x1 texture.
+kernel void flow_still_share(texture2d<float, access::read> blocks [[texture(0)]],
+                             texture2d<float, access::write> share [[texture(1)]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup uint counts[256];
+    const uint width = blocks.get_width();
+    const uint total = width * blocks.get_height();
+    uint still = 0;
+    for (uint i = tid; i < total; i += 256) {
+        const float2 v = blocks.read(uint2(i % width, i / width)).xy;
+        still += (abs(v.x) + abs(v.y)) < 0.5 ? 1u : 0u;
+    }
+    counts[tid] = still;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint stride = 128; stride > 0; stride >>= 1) {
+        if (tid < stride) {
+            counts[tid] += counts[tid + stride];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (tid == 0) {
+        share.write(float4(float(counts[0]) / float(max(total, 1u))), uint2(0, 0));
+    }
+}
+
+/// The misfit the real-frame fallback uses: the block's own (how far its best match is off), and
+/// for content that appears or changes in place, how much it changed. Text in a text box finds a
+/// look-alike in the text before (or empty box between its lines) and seems to match, and so do
+/// the blocks around it. But text boxes and menus open over a picture that is still: when most of
+/// the picture did not move at all (dialog, a menu, a camera at rest), a block that changed in
+/// place by more than 10% and did not settle on no motion counts by its change. While the camera
+/// moves, little of the picture is still, so this stays off.
+kernel void flow_in_place(texture2d<float, access::read> blocks [[texture(0)]],
+                          texture2d<float, access::read> changed [[texture(1)]],
+                          texture2d<float, access::read> misfit [[texture(2)]],
+                          texture2d<float, access::write> out [[texture(3)]],
+                          texture2d<float, access::read> still_share [[texture(4)]],
+                          uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= out.get_width() || gid.y >= out.get_height()) {
+        return;
+    }
+    float m = misfit.read(gid).r;
+    const float change = changed.read(gid).r;
+    const float2 own = blocks.read(gid).xy;
+    if (change > 0.1 && (abs(own.x) + abs(own.y)) > 0.5 &&
+        still_share.read(uint2(0, 0)).r >= 0.6) {
+        m = max(m, change);
+    }
+    out.write(float4(m), gid);
+}
+
+/// Vector median of the 3x3 neighbourhood: the one vector of the nine that is closest to all of
+/// the others. A repeating texture (stairs, bricks, fences) matches at several offsets, and the
+/// block that picks the wrong one is an outlier among its neighbours that this removes.
+kernel void flow_median(texture2d<float, access::read> src [[texture(0)]],
+                        texture2d<float, access::write> dst [[texture(1)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) {
+        return;
+    }
+    const int2 last = int2(src.get_width() - 1, src.get_height() - 1);
+    float2 v[9];
+    for (int i = 0; i < 9; ++i) {
+        v[i] = src.read(uint2(clamp(int2(gid) + int2(i % 3 - 1, i / 3 - 1), int2(0), last))).xy;
+    }
+    float best = 1e9;
+    float2 pick = v[4];
+    for (int i = 0; i < 9; ++i) {
+        float sum = 0.0;
+        for (int j = 0; j < 9; ++j) {
+            sum += abs(v[i].x - v[j].x) + abs(v[i].y - v[j].y);
+        }
+        // The block's own vector wins a tie.
+        if (sum < best - 0.001 || (i == 4 && sum < best + 0.001)) {
+            best = sum;
+            pick = v[i];
+        }
+    }
+    dst.write(float4(pick, 0.0, 0.0), gid);
+}
+
+/// How far the 3x3 pixels around `p` (luma in `here`) are from the previous frame moved by `v`.
+static float flow_match(texture2d<float, access::read> prev, thread const float* here, int2 p,
+                        float2 v, int2 last) {
+    const int2 shift = int2(round(v));
+    float sad = 0.0;
+    for (int i = 0; i < 9; ++i) {
+        const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1) + shift, int2(0), last);
+        sad += abs(here[i] - dot(prev.read(uint2(q)).rgb, kLuma));
+    }
+    return sad;
+}
+
+/// One motion vector per pixel from the vectors of the 8x8 blocks. Blending the vectors of
+/// neighbouring blocks (bilinear) gives the pixels along the outline of something that moves
+/// differently from what is behind it (a character standing still while the camera turns) vectors
+/// that belong to neither, and MetalFX drags a ghost of the background over the outline. Each
+/// pixel instead takes, of the vectors of the nine blocks around it and the blended one, the one
+/// whose move matches it best in the previous frame (3x3 pixels compared); where they match about
+/// equally well (inside a surface) the blended one, which keeps smooth motion smooth.
+kernel void flow_expand(texture2d<float, access::sample> blocks [[texture(0)]],
+                        texture2d<float, access::write> motion [[texture(1)]],
+                        texture2d<float, access::read> cur [[texture(2)]],
+                        texture2d<float, access::read> prev [[texture(3)]],
+                        constant uint& zero [[buffer(0)]],
+                        uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= motion.get_width() || gid.y >= motion.get_height()) {
+        return;
+    }
+    float2 flow = float2(0.0);
+    if (zero == 0) {
+        constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
+        const float2 size = float2(blocks.get_width(), blocks.get_height());
+        const int2 block_last = int2(blocks.get_width() - 1, blocks.get_height() - 1);
+        const int2 last = int2(cur.get_width() - 1, cur.get_height() - 1);
+        const int2 p = int2(gid);
+        float here[9];
+        for (int i = 0; i < 9; ++i) {
+            const int2 q = clamp(p + int2(i % 3 - 1, i / 3 - 1), int2(0), last);
+            here[i] = dot(cur.read(uint2(q)).rgb, kLuma);
+        }
+        // Block centers are at (index + 0.5) * 8 pixels.
+        const float2 blended = blocks.sample(s, (float2(gid) + 0.5) / (size * 8.0)).xy;
+        // The blended vector wins unless another matches clearly better.
+        float best = flow_match(prev, here, p, blended, last) - 0.08;
+        flow = blended;
+        const int2 block = p / 8;
+        for (int k = 0; k < 9; ++k) {
+            const int2 b = clamp(block + int2(k % 3 - 1, k / 3 - 1), int2(0), block_last);
+            const float2 v = blocks.read(uint2(b)).xy;
+            const float c = flow_match(prev, here, p, v, last);
+            if (c < best) {
+                best = c;
+                flow = v;
+            }
+        }
+    }
+    motion.write(float4(flow, 0.0, 0.0), gid);
+}
+)";
+
 constexpr const char* kFrameGenerationShaders = R"(
 #include <metal_stdlib>
 using namespace metal;
@@ -1900,8 +2565,31 @@ fragment float4 from_ycbcr(FullscreenOut in [[stage_in]],
                            texture2d<float> luma [[texture(0)]],
                            texture2d<float> chroma [[texture(1)]],
                            sampler s [[sampler(0)]]) {
-    const float y = (luma.sample(s, in.uv).r * 255.0 - 16.0) / 219.0;
-    const float2 c = (chroma.sample(s, in.uv).rg * 255.0 - 128.0) / 224.0;
+    const float luma_here = luma.sample(s, in.uv).r;
+    const float y = (luma_here * 255.0 - 16.0) / 219.0;
+    // The color is stored at half the size (4:2:0). Plain filtering blends it across edges (a
+    // red bandana bleeds into the wall behind it); each of the four nearest color samples counts
+    // here by how close the brightness at its place is to the brightness here, so the color
+    // follows the edges of the brightness, which is stored at the full size.
+    constexpr sampler nearest(filter::nearest, address::clamp_to_edge);
+    const float2 chroma_size = float2(chroma.get_width(), chroma.get_height());
+    const float2 pos = in.uv * chroma_size - 0.5;
+    const float2 base = floor(pos);
+    const float2 f = pos - base;
+    float2 sum = float2(0.0);
+    float weight = 0.0;
+    for (int j = 0; j < 2; ++j) {
+        for (int i = 0; i < 2; ++i) {
+            const float2 uv = (base + float2(i, j) + 0.5) / chroma_size;
+            const float bilinear = (i == 0 ? 1.0 - f.x : f.x) * (j == 0 ? 1.0 - f.y : f.y);
+            // The brightness of the 2x2 pixels the color sample stands for.
+            const float there = luma.sample(s, uv).r;
+            const float w = bilinear * (exp(-abs(luma_here - there) * 24.0) + 0.002);
+            sum += chroma.sample(nearest, uv).rg * w;
+            weight += w;
+        }
+    }
+    const float2 c = (sum / max(weight, 1e-5) * 255.0 - 128.0) / 224.0;
     const float3 rgb = float3(y + 1.5748 * c.y, y - 0.1873 * c.x - 0.4681 * c.y,
                               y + 1.8556 * c.x);
     return float4(saturate(rgb), 1.0);
@@ -2038,6 +2726,19 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     fx_scaled = {};
     fx_depth = nil;
     fx_motion = nil;
+    fx_luma = {};
+    fx_luma16 = {};
+    fx_flow_top_tex = nil;
+    fx_flow_top_filtered = nil;
+    fx_flow_coarse_tex = nil;
+    fx_flow_blocks = nil;
+    fx_flow_misfit = nil;
+    fx_flow_changed = nil;
+    fx_flow_misfit_final = nil;
+    fx_flow_still_tex = nil;
+    fx_misfit_valid = false;
+    fx_flow_coarse_filtered = {};
+    fx_flow_blocks_filtered = nil;
     fx_small_color = {};
     fx_small_out = nil;
     fx_full_out = nil;
@@ -2079,7 +2780,8 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
                                                            width:width
                                                           height:height
                                                        mipmapped:NO];
-    motion_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    motion_desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead |
+                        MTLTextureUsageShaderWrite;
     motion_desc.storageMode = MTLStorageModePrivate;
     fx_depth = [device newTextureWithDescriptor:depth_desc];
     fx_motion = [device newTextureWithDescriptor:motion_desc];
@@ -2100,23 +2802,56 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
         [buffer commit];
     }
 
+    MTLPixelFormat depth_format = MTLPixelFormatR32Float;
     const auto fill = [&](id descriptor_object) {
         SetFX(descriptor_object, @"inputWidth", @(width));
         SetFX(descriptor_object, @"inputHeight", @(height));
         SetFX(descriptor_object, @"outputWidth", @(width));
         SetFX(descriptor_object, @"outputHeight", @(height));
         SetFX(descriptor_object, @"colorTextureFormat", PixelFormatNumber(MTLPixelFormatBGRA8Unorm));
-        SetFX(descriptor_object, @"depthTextureFormat", PixelFormatNumber(MTLPixelFormatR32Float));
+        SetFX(descriptor_object, @"depthTextureFormat", PixelFormatNumber(depth_format));
         SetFX(descriptor_object, @"motionTextureFormat", PixelFormatNumber(MTLPixelFormatRG16Float));
         SetFX(descriptor_object, @"outputTextureFormat",
               PixelFormatNumber(MTLPixelFormatBGRA8Unorm));
     };
 
     // First without a scaler; when the system refuses that, with a temporal scaler of the same
-    // size in front.
-    id descriptor = [[descriptor_class alloc] init];
-    fill(descriptor);
-    id interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+    // size in front. The depth in half precision when MetalFX takes it: half the depth it reads
+    // for each made frame, and enough to tell what is in front.
+    id descriptor = nil;
+    id interpolator = nil;
+    if (depth_layout_half_pipeline != nil) {
+        depth_format = MTLPixelFormatR16Float;
+        descriptor = [[descriptor_class alloc] init];
+        fill(descriptor);
+        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+        if (interpolator == nil) {
+            LOG_INFO(Render, "MetalFX frame interpolation: no interpolator with half precision "
+                             "depth, trying single precision");
+        }
+    }
+    if (interpolator == nil) {
+        depth_format = MTLPixelFormatR32Float;
+        descriptor = [[descriptor_class alloc] init];
+        fill(descriptor);
+        interpolator = NewFX(descriptor, @"newFrameInterpolatorWithDevice:", device);
+    }
+    if (interpolator != nil && depth_format != fx_depth.pixelFormat) {
+        // The depth input in the format the interpolator takes, at the value of no depth.
+        depth_desc.pixelFormat = depth_format;
+        fx_depth = [device newTextureWithDescriptor:depth_desc];
+        if (fx_depth == nil) {
+            return false;
+        }
+        id<MTLCommandBuffer> buffer = [instance.GetCommandQueue() commandBuffer];
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = fx_depth;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0.5, 0.0, 0.0, 0.0);
+        [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+        [buffer commit];
+    }
     if (interpolator == nil) {
         LOG_INFO(Render, "MetalFX frame interpolation: no interpolator without a scaler, trying "
                          "with a temporal scaler");
@@ -2197,9 +2932,11 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     }
     fx_interpolator = interpolator;
     fx_failed = false;
-    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}; usages: color {}, "
-                     "output {}, depth {}, motion {}",
-             width, height, layout_width, layout_height, fx_scaler != nil ? " (with a temporal scaler)" : "",
+    LOG_INFO(Render, "MetalFX frame interpolation ready for {}x{} (screen {}x{}){}, {} precision "
+                     "depth; usages: color {}, output {}, depth {}, motion {}",
+             width, height, layout_width, layout_height,
+             fx_scaler != nil ? " (with a temporal scaler)" : "",
+             fx_depth.pixelFormat == MTLPixelFormatR16Float ? "half" : "single",
              [[interpolator valueForKey:@"colorTextureUsage"] unsignedLongValue],
              [[interpolator valueForKey:@"outputTextureUsage"] unsignedLongValue],
              [[interpolator valueForKey:@"depthTextureUsage"] unsignedLongValue],
@@ -2207,7 +2944,907 @@ bool RendererMetal::PrepareMetalFX(u32 layout_width, u32 layout_height, f32 area
     return true;
 }
 
-bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
+void RendererMetal::EncodeMotionVectors(id<MTLCommandBuffer> buffer, id<MTLTexture> color,
+                                        id<MTLTexture> previous, bool zero) {
+    id<MTLDevice> device = instance.GetDevice();
+    if (fx_flow_expand == nil) {
+        NSError* error = nil;
+        id<MTLLibrary> library = [device newLibraryWithSource:[NSString stringWithUTF8String:kOpticalFlowShaders]
+                                                      options:nil
+                                                        error:&error];
+        const auto make = [&](NSString* name) -> id<MTLComputePipelineState> {
+            if (library == nil) {
+                return nil;
+            }
+            return [device newComputePipelineStateWithFunction:[library newFunctionWithName:name]
+                                                         error:&error];
+        };
+        fx_flow_down = make(@"flow_down");
+        fx_flow_coarse = make(@"flow_coarse");
+        fx_flow_refine = make(@"flow_refine");
+        fx_flow_expand = make(@"flow_expand");
+        fx_flow_median = make(@"flow_median");
+        fx_flow_down_luma = make(@"flow_down_luma");
+        fx_flow_top = make(@"flow_top");
+        fx_flow_in_place = make(@"flow_in_place");
+        fx_flow_still_share = make(@"flow_still_share");
+        if (fx_flow_still_share == nil || fx_flow_in_place == nil || fx_flow_down_luma == nil || fx_flow_top == nil ||
+            fx_flow_down == nil || fx_flow_coarse == nil || fx_flow_refine == nil ||
+            fx_flow_expand == nil || fx_flow_median == nil) {
+            LOG_ERROR(Render, "Optical flow shaders failed: {}; MetalFX gets no motion vectors",
+                      error ? error.localizedDescription.UTF8String : "unknown error");
+            fx_flow_expand = nil;
+            fx_flow_failed = true;
+            return;
+        }
+    }
+    const u32 width = static_cast<u32>(fx_motion.width);
+    const u32 height = static_cast<u32>(fx_motion.height);
+    const u32 luma_width = (width + 3) / 4;
+    const u32 luma_height = (height + 3) / 4;
+    const u32 coarse_width = (luma_width + 3) / 4;
+    const u32 coarse_height = (luma_height + 3) / 4;
+    const u32 luma16_width = (luma_width + 3) / 4;
+    const u32 luma16_height = (luma_height + 3) / 4;
+    const u32 top_width = (luma16_width + 1) / 2;
+    const u32 top_height = (luma16_height + 1) / 2;
+    const u32 block_width = (width + 7) / 8;
+    const u32 block_height = (height + 7) / 8;
+    if (fx_flow_blocks == nil) {
+        const auto make_texture = [&](MTLPixelFormat format, u32 w, u32 h) {
+            MTLTextureDescriptor* desc =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                                   width:w
+                                                                  height:h
+                                                               mipmapped:NO];
+            desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+            desc.storageMode = MTLStorageModePrivate;
+            return [device newTextureWithDescriptor:desc];
+        };
+        fx_luma[0] = make_texture(MTLPixelFormatR16Float, luma_width, luma_height);
+        fx_luma[1] = make_texture(MTLPixelFormatR16Float, luma_width, luma_height);
+        fx_luma16[0] = make_texture(MTLPixelFormatR16Float, luma16_width, luma16_height);
+        fx_luma16[1] = make_texture(MTLPixelFormatR16Float, luma16_width, luma16_height);
+        fx_flow_top_tex = make_texture(MTLPixelFormatRG16Float, top_width, top_height);
+        fx_flow_top_filtered = make_texture(MTLPixelFormatRG16Float, top_width, top_height);
+        fx_flow_coarse_tex = make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
+        fx_flow_blocks = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
+        fx_flow_misfit = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_changed = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_misfit_final = make_texture(MTLPixelFormatR16Float, block_width, block_height);
+        fx_flow_still_tex = make_texture(MTLPixelFormatR32Float, 1, 1);
+        fx_flow_coarse_filtered[0] =
+            make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
+        fx_flow_coarse_filtered[1] =
+            make_texture(MTLPixelFormatRG16Float, coarse_width, coarse_height);
+        fx_flow_blocks_filtered = make_texture(MTLPixelFormatRG16Float, block_width, block_height);
+        if (fx_flow_misfit == nil || fx_flow_changed == nil || fx_flow_misfit_final == nil ||
+            fx_flow_still_tex == nil ||
+            fx_luma[0] == nil || fx_luma[1] == nil ||
+            fx_luma16[0] == nil ||
+            fx_luma16[1] == nil || fx_flow_top_tex == nil || fx_flow_top_filtered == nil ||
+            fx_flow_coarse_tex == nil ||
+            fx_flow_blocks == nil || fx_flow_coarse_filtered[0] == nil ||
+            fx_flow_coarse_filtered[1] == nil ||
+            fx_flow_blocks_filtered == nil) {
+            LOG_ERROR(Render, "Optical flow textures could not be made");
+            fx_flow_failed = true;
+            return;
+        }
+        LOG_INFO(Render, "MetalFX frame interpolation gets motion vectors from an optical flow "
+                         "pass ({}x{}, one vector per 8x8 pixels, a three-level search reaching "
+                         "96 pixels)",
+                 width, height);
+    }
+
+    const auto grid = [](id<MTLComputeCommandEncoder> encoder, u32 w, u32 h) {
+        [encoder dispatchThreads:MTLSizeMake(w, h, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+    };
+    id<MTLComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    encoder.label = @"optical flow";
+    if (!zero) {
+        [encoder setComputePipelineState:fx_flow_down];
+        [encoder setTexture:color atIndex:0];
+        [encoder setTexture:fx_luma[0] atIndex:1];
+        grid(encoder, luma_width, luma_height);
+        [encoder setTexture:previous atIndex:0];
+        [encoder setTexture:fx_luma[1] atIndex:1];
+        grid(encoder, luma_width, luma_height);
+
+        [encoder setComputePipelineState:fx_flow_down_luma];
+        for (int i = 0; i < 2; ++i) {
+            [encoder setTexture:fx_luma[i] atIndex:0];
+            [encoder setTexture:fx_luma16[i] atIndex:1];
+            grid(encoder, luma16_width, luma16_height);
+        }
+
+        [encoder setComputePipelineState:fx_flow_top];
+        [encoder setTexture:fx_luma16[0] atIndex:0];
+        [encoder setTexture:fx_luma16[1] atIndex:1];
+        [encoder setTexture:fx_flow_top_tex atIndex:2];
+        grid(encoder, top_width, top_height);
+
+        [encoder setComputePipelineState:fx_flow_median];
+        [encoder setTexture:fx_flow_top_tex atIndex:0];
+        [encoder setTexture:fx_flow_top_filtered atIndex:1];
+        grid(encoder, top_width, top_height);
+
+        fx_flow_coarse_index ^= 1;
+        id<MTLTexture> coarse_now = fx_flow_coarse_filtered[fx_flow_coarse_index];
+        id<MTLTexture> coarse_last = fx_flow_coarse_filtered[fx_flow_coarse_index ^ 1];
+        [encoder setComputePipelineState:fx_flow_coarse];
+        [encoder setTexture:fx_luma[0] atIndex:0];
+        [encoder setTexture:fx_luma[1] atIndex:1];
+        [encoder setTexture:fx_flow_top_filtered atIndex:2];
+        [encoder setTexture:fx_flow_coarse_tex atIndex:3];
+        [encoder setTexture:coarse_last atIndex:4];
+        grid(encoder, coarse_width, coarse_height);
+
+        // The coarse vectors, cleaned of outliers, steer the refinement.
+        [encoder setComputePipelineState:fx_flow_median];
+        [encoder setTexture:fx_flow_coarse_tex atIndex:0];
+        [encoder setTexture:coarse_now atIndex:1];
+        grid(encoder, coarse_width, coarse_height);
+
+        [encoder setComputePipelineState:fx_flow_refine];
+        [encoder setTexture:color atIndex:0];
+        [encoder setTexture:previous atIndex:1];
+        [encoder setTexture:coarse_now atIndex:2];
+        [encoder setTexture:fx_flow_blocks atIndex:3];
+        [encoder setTexture:fx_flow_misfit atIndex:4];
+        [encoder setTexture:fx_flow_changed atIndex:5];
+        grid(encoder, block_width, block_height);
+
+        // Content that appears or changes in place in a still picture (see flow_in_place).
+        [encoder setComputePipelineState:fx_flow_still_share];
+        [encoder setTexture:fx_flow_blocks atIndex:0];
+        [encoder setTexture:fx_flow_still_tex atIndex:1];
+        [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+        [encoder setComputePipelineState:fx_flow_in_place];
+        [encoder setTexture:fx_flow_blocks atIndex:0];
+        [encoder setTexture:fx_flow_changed atIndex:1];
+        [encoder setTexture:fx_flow_misfit atIndex:2];
+        [encoder setTexture:fx_flow_misfit_final atIndex:3];
+        [encoder setTexture:fx_flow_still_tex atIndex:4];
+        grid(encoder, block_width, block_height);
+
+        [encoder setComputePipelineState:fx_flow_median];
+        [encoder setTexture:fx_flow_blocks atIndex:0];
+        [encoder setTexture:fx_flow_blocks_filtered atIndex:1];
+        grid(encoder, block_width, block_height);
+    }
+    fx_misfit_valid = !zero;
+    const u32 zero_flag = zero ? 1u : 0u;
+    [encoder setComputePipelineState:fx_flow_expand];
+    [encoder setTexture:fx_flow_blocks_filtered atIndex:0];
+    [encoder setTexture:fx_motion atIndex:1];
+    [encoder setTexture:color atIndex:2];
+    [encoder setTexture:previous atIndex:3];
+    [encoder setBytes:&zero_flag length:sizeof(zero_flag) atIndex:0];
+    grid(encoder, width, height);
+    [encoder endEncoding];
+}
+
+const ScreenInfo* RendererMetal::FrameGenerationTopScreen(
+    const Layout::FramebufferLayout& layout) const {
+    // The top screen as DrawTopScreen draws it, when it is one picture (not two side by side).
+    if (!layout.top_screen_enabled) {
+        return nullptr;
+    }
+    const auto mode = layout.render_3d_mode;
+    if (mode != Settings::StereoRenderOption::Off &&
+        mode != Settings::StereoRenderOption::Anaglyph &&
+        mode != Settings::StereoRenderOption::Interlaced &&
+        mode != Settings::StereoRenderOption::ReverseInterlaced) {
+        return nullptr;
+    }
+    const int leftside = Settings::values.swap_eyes_3d.GetValue() ? 1 : 0;
+    const int eye = mode == Settings::StereoRenderOption::Off
+                        ? static_cast<int>(Settings::values.mono_render_option.GetValue())
+                        : leftside;
+    if (eye < 0 || eye >= 2 || screen_infos[eye].texture == nil) {
+        return nullptr;
+    }
+    return &screen_infos[eye];
+}
+
+bool RendererMetal::TopScreenRect(const Layout::FramebufferLayout& layout, f32 target_w,
+                                  f32 target_h, f32& x, f32& y, f32& w, f32& h,
+                                  Layout::DisplayOrientation& orientation) const {
+    // The interpolator's input is the area of the layout frame generation covers, scaled to its
+    // size.
+    const f32 sx = target_w / std::max(fg_area_width, 1.0f);
+    const f32 sy = target_h / std::max(fg_area_height, 1.0f);
+    const auto& rect = layout.top_screen;
+    x = (static_cast<f32>(rect.left) - fg_area_x) * sx;
+    y = (static_cast<f32>(rect.top) - fg_area_y) * sy;
+    w = static_cast<f32>(rect.GetWidth()) * sx;
+    h = static_cast<f32>(rect.GetHeight()) * sy;
+    orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                    : Layout::DisplayOrientation::Portrait;
+    return w > 0.0f && h > 0.0f;
+}
+
+bool RendererMetal::GameMotionCoversArea() const {
+    // The game's motion of the top screen fills the whole motion input (frame generation on the
+    // top screen only, or a layout with nothing else in its area): the optical flow would be
+    // drawn over everywhere, so it is not needed.
+    if (!GetQualityOptions().game_motion || fx_motion == nil || game_motion_pipeline == nil ||
+        fx_top_screen == nullptr || fx_top_screen->motion == nil) {
+        return false;
+    }
+    const f32 target_w = static_cast<f32>(fx_motion.width);
+    const f32 target_h = static_cast<f32>(fx_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    if (!TopScreenRect(fx_layout, target_w, target_h, x, y, w, h, orientation)) {
+        return false;
+    }
+    // A few pixels of margin (the area is rounded to the scaler's sizes).
+    const f32 margin_x = target_w * 0.03f;
+    const f32 margin_y = target_h * 0.03f;
+    return x <= margin_x && y <= margin_y && x + w >= target_w - margin_x &&
+           y + h >= target_h - margin_y;
+}
+
+void RendererMetal::EncodeGameMotion(id<MTLCommandBuffer> buffer,
+                                     const Layout::FramebufferLayout& layout, bool flow_ran) {
+    fx_game_motion_area = {};
+    fx_overlay_now = false;
+    if (fx_motion == nil || game_motion_pipeline == nil) {
+        return;
+    }
+    const ScreenInfo* screen = GetQualityOptions().game_motion ? fx_top_screen : nullptr;
+    if (screen != nullptr && screen->motion == nil) {
+        screen = nullptr;
+    }
+    if (GetQualityOptions().game_motion) {
+        (screen != nullptr ? fx_game_motion_with : fx_game_motion_without)++;
+        if (fx_game_motion_with + fx_game_motion_without >= 300) {
+            LOG_INFO(Render, "Game motion vectors: {} of the last {} interpolated frames got them",
+                     fx_game_motion_with, fx_game_motion_with + fx_game_motion_without);
+            fx_game_motion_with = fx_game_motion_without = 0;
+        }
+    }
+    const bool flow = flow_ran;
+    if (screen == nullptr) {
+        if (fx_motion_from_game && !flow) {
+            // Back to no motion (the optical flow writes the whole input itself).
+            MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            pass.colorAttachments[0].texture = fx_motion;
+            pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+            pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+            [[buffer renderCommandEncoderWithDescriptor:pass] endEncoding];
+        }
+        fx_motion_from_game = false;
+        return;
+    }
+    const f32 target_w = static_cast<f32>(fx_motion.width);
+    const f32 target_h = static_cast<f32>(fx_motion.height);
+    f32 x, y, w, h;
+    Layout::DisplayOrientation orientation;
+    std::array<ScreenRectVertex, 4> vertices;
+    if (!TopScreenRect(layout, target_w, target_h, x, y, w, h, orientation) ||
+        !MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+        return;
+    }
+    // The per-pixel 2D mask of this frame goes into the other of the two masks.
+    fx_overlay_index ^= 1;
+    __strong id<MTLTexture>& mask = fx_overlay_mask[fx_overlay_index];
+    if (mask == nil || mask.width != fx_motion.width || mask.height != fx_motion.height) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                               width:fx_motion.width
+                                                              height:fx_motion.height
+                                                           mipmapped:NO];
+        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        mask = [fx_motion.device newTextureWithDescriptor:desc];
+        fx_overlay_mask_frame = {~0ULL, ~0ULL};
+    }
+    if (mask == nil) {
+        return;
+    }
+    // Over the optical flow's motion (which then stays around the top screen), or over no motion.
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = fx_motion;
+    pass.colorAttachments[0].loadAction = flow ? MTLLoadActionLoad : MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    pass.colorAttachments[1].texture = mask;
+    pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+    pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+    id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+    encoder.label = @"game motion vectors";
+    const PresentUniforms uniforms = {
+        .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+    };
+    [encoder setRenderPipelineState:game_motion_pipeline];
+    [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
+    [encoder setVertexBytes:vertices.data()
+                     length:sizeof(ScreenRectVertex) * vertices.size()
+                    atIndex:0];
+    [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+    [encoder setFragmentTexture:screen->motion atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    [encoder endEncoding];
+    fx_motion_from_game = true;
+    fx_game_motion_area = {x / target_w, y / target_h, w / target_w, h / target_h};
+    fx_overlay_mask_frame[fx_overlay_index] = fx_real_frame;
+    fx_overlay_now = true;
+}
+
+void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& layout) {
+    if (fx_depth == nil) {
+        return;
+    }
+    const bool wanted = GetQualityOptions().frame_generation_depth && depth_layout_pipeline != nil;
+    const ScreenInfo* top = FrameGenerationTopScreen(layout);
+    const ScreenInfo* screen = wanted && top != nullptr && top->depth != nil ? top : nullptr;
+    if (wanted) {
+        g_depth_asked_at.store(CACurrentMediaTime(), std::memory_order_relaxed);
+        (screen != nullptr ? fx_depth_with : fx_depth_without)++;
+        if (fx_depth_with + fx_depth_without >= 300) {
+            LOG_INFO(Render, "Frame generation depth: {} of the last {} interpolated frames had the "
+                             "game's depth",
+                     fx_depth_with, fx_depth_with + fx_depth_without);
+            fx_depth_with = fx_depth_without = 0;
+        }
+    }
+    if (screen == nullptr && !fx_depth_real) {
+        return; // Already one value everywhere
+    }
+
+    scheduler.EndEncoding();
+    MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+    pass.colorAttachments[0].texture = fx_depth;
+    pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+    pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+    // Around the top screen (borders, the bottom screen): as far as it gets. Without the game's
+    // depth: the one value MetalFX got before.
+    // MetalFX takes nearer as larger (with nearer as smaller it put the wall behind Link in front
+    // of him, and tore his outline as the camera turned). Around the top screen (the gap, a strip
+    // of the bottom screen) as near as it gets, 1: with it far, MetalFX swept that still border
+    // along with the game's motion next to it, into the edge of the game's picture.
+    pass.colorAttachments[0].clearColor = MTLClearColorMake(screen != nullptr ? 1.0 : 0.5, 0, 0, 0);
+    id<MTLRenderCommandEncoder> encoder =
+        [scheduler.CommandBuffer() renderCommandEncoderWithDescriptor:pass];
+    encoder.label = @"frame generation depth";
+    fx_depth_real = screen != nullptr;
+    if (screen != nullptr) {
+        // The interpolator's input is the area of the layout frame generation covers, scaled to
+        // its size.
+        const f32 target_w = static_cast<f32>(fx_depth.width);
+        const f32 target_h = static_cast<f32>(fx_depth.height);
+        const f32 sx = target_w / std::max(fg_area_width, 1.0f);
+        const f32 sy = target_h / std::max(fg_area_height, 1.0f);
+        const auto& rect = layout.top_screen;
+        const f32 x = (static_cast<f32>(rect.left) - fg_area_x) * sx;
+        const f32 y = (static_cast<f32>(rect.top) - fg_area_y) * sy;
+        const f32 w = static_cast<f32>(rect.GetWidth()) * sx;
+        const f32 h = static_cast<f32>(rect.GetHeight()) * sy;
+        const auto orientation = layout.is_rotated ? Layout::DisplayOrientation::Landscape
+                                                   : Layout::DisplayOrientation::Portrait;
+        std::array<ScreenRectVertex, 4> vertices;
+        if (MakeScreenVertices(vertices, screen->depth_texcoords, x, y, w, h, orientation)) {
+            // The depth of layers drawn over the picture without writing depth (a fairy), kept
+            // in the motion of the same picture (MetalFSConfig::motion_output 3).
+            const bool layers = screen->motion != nil &&
+                                screen->motion.width == screen->depth.width &&
+                                screen->motion.height == screen->depth.height &&
+                                screen->motion.pixelFormat == MTLPixelFormatRGBA16Float;
+            const PresentUniforms uniforms = {
+                .o_resolution = {target_w, target_h, 1.0f / target_w, 1.0f / target_h},
+                .fill_color = {layers ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f},
+                // Turned around unless the game's nearer is already larger.
+                .use_fill = screen->depth_reversed ? 0 : 1,
+            };
+            [encoder setRenderPipelineState:fx_depth.pixelFormat == MTLPixelFormatR16Float
+                                                ? depth_layout_half_pipeline
+                                                : depth_layout_pipeline];
+            [encoder setViewport:MTLViewport{0.0, 0.0, target_w, target_h, 0.0, 1.0}];
+            [encoder setVertexBytes:vertices.data()
+                             length:sizeof(ScreenRectVertex) * vertices.size()
+                            atIndex:0];
+            [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+            [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+            [encoder setFragmentTexture:screen->depth atIndex:0];
+            [encoder setFragmentTexture:layers ? screen->motion : screen->depth atIndex:1];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+    }
+    [encoder endEncoding];
+}
+
+bool RendererMetal::TemporalUpscaling() {
+#if AZAHAR_HAS_METALFX
+    return g_upscaler_mode.load(std::memory_order_relaxed) ==
+               static_cast<int>(UpscalerMode::Temporal) &&
+           UpscalingActive();
+#else
+    return false;
+#endif
+}
+
+f32 RendererMetal::TemporalMaxScale() {
+    if (taa_max_scale > 0.0f) {
+        return taa_max_scale;
+    }
+    // +[MTLFXTemporalScalerDescriptor supportedInputContentMaxScaleForDevice:] (iOS 17); 2 where
+    // it cannot be asked (what every device with MetalFX takes).
+    taa_max_scale = 2.0f;
+    Class descriptor_class = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    SEL query = NSSelectorFromString(@"supportedInputContentMaxScaleForDevice:");
+    if (descriptor_class != Nil && [descriptor_class respondsToSelector:query]) {
+        const f32 scale = ((float (*)(id, SEL, id))objc_msgSend)(descriptor_class, query,
+                                                                  instance.GetDevice());
+        if (scale >= 1.0f) {
+            taa_max_scale = scale;
+        }
+    }
+    LOG_INFO(Render, "MetalFX temporal upscaling: up to {:.2f}x on this device", taa_max_scale);
+    return taa_max_scale;
+}
+
+bool RendererMetal::CreateTemporalAA(id<MTLTexture> color, u32 out_width, u32 out_height) {
+    taa_scaler = nil;
+    taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
+    Class descriptor_class = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
+    if (descriptor_class == Nil) {
+        LOG_WARNING(Render, "Temporal anti-aliasing: MetalFX temporal scaling is not available");
+        return false;
+    }
+    id<MTLDevice> device = instance.GetDevice();
+    const NSUInteger width = color.width;
+    const NSUInteger height = color.height;
+    const auto make = [&](bool reactive) {
+        id descriptor = [[descriptor_class alloc] init];
+        SetFX(descriptor, @"inputWidth", @(width));
+        SetFX(descriptor, @"inputHeight", @(height));
+        SetFX(descriptor, @"outputWidth", @(out_width));
+        SetFX(descriptor, @"outputHeight", @(out_height));
+        SetFX(descriptor, @"colorTextureFormat", PixelFormatNumber(color.pixelFormat));
+        SetFX(descriptor, @"depthTextureFormat", PixelFormatNumber(MTLPixelFormatR32Float));
+        SetFX(descriptor, @"motionTextureFormat", PixelFormatNumber(MTLPixelFormatRG16Float));
+        SetFX(descriptor, @"outputTextureFormat", PixelFormatNumber(color.pixelFormat));
+        if (reactive) {
+            SetFX(descriptor, @"reactiveMaskTextureEnabled", @YES);
+            SetFX(descriptor, @"reactiveMaskTextureFormat",
+                  PixelFormatNumber(MTLPixelFormatR8Unorm));
+        }
+        return NewFX(descriptor, @"newTemporalScalerWithDevice:", device);
+    };
+    // With the 2D mask as the reactive mask where the system has one (text and HUDs take no
+    // history), else without.
+    id probe = [[descriptor_class alloc] init];
+    taa_reactive =
+        [probe respondsToSelector:NSSelectorFromString(@"setReactiveMaskTextureEnabled:")];
+    id scaler = taa_reactive ? make(true) : nil;
+    if (scaler == nil) {
+        taa_reactive = false;
+        scaler = make(false);
+    }
+    if (scaler == nil) {
+        LOG_WARNING(Render, "Temporal anti-aliasing: the system made no temporal scaler for {}x{} "
+                            "to {}x{}",
+                    width, height, out_width, out_height);
+        return false;
+    }
+    const auto usage_of = [&](NSString* key) -> MTLTextureUsage {
+        @try {
+            return static_cast<MTLTextureUsage>([[scaler valueForKey:key] unsignedLongValue]);
+        } @catch (NSException*) {
+            return MTLTextureUsageShaderRead;
+        }
+    };
+    // The output (and what is sharpened into it) at the output's size, the depth, motion and 2D
+    // mask at the picture's.
+    const auto texture = [&](MTLPixelFormat format, MTLTextureUsage usage, bool output = false) {
+        MTLTextureDescriptor* desc =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:format
+                                                               width:output ? out_width : width
+                                                              height:output ? out_height : height
+                                                           mipmapped:NO];
+        desc.usage = usage | MTLTextureUsageShaderRead;
+        desc.storageMode = MTLStorageModePrivate;
+        return [device newTextureWithDescriptor:desc];
+    };
+    taa_output = texture(color.pixelFormat,
+                         usage_of(@"outputTextureUsage") | MTLTextureUsageRenderTarget, true);
+    taa_resolved = texture(color.pixelFormat, usage_of(@"outputTextureUsage"), true);
+    taa_depth = texture(MTLPixelFormatR32Float,
+                        usage_of(@"depthTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_motion = texture(MTLPixelFormatRG16Float,
+                         usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
+    if (taa_output == nil || taa_resolved == nil || taa_depth == nil || taa_motion == nil ||
+        taa_mask == nil) {
+        return false;
+    }
+    taa_scaler = scaler;
+    if (out_width != width || out_height != height) {
+        LOG_INFO(Render, "MetalFX temporal upscaling ready: {}x{} to {}x{} ({} reactive mask)",
+                 width, height, out_width, out_height,
+                 taa_reactive ? "with the 2D mask as its" : "without a");
+    } else {
+        LOG_INFO(Render, "Temporal anti-aliasing ready for {}x{} ({} reactive mask)", width,
+                 height, taa_reactive ? "with the 2D mask as its" : "without a");
+    }
+    return true;
+}
+
+void RendererMetal::ApplyTemporalAA() {
+    const QualityOptions& options = GetQualityOptions();
+    ScreenInfo& screen = screen_infos[0];
+    // The color buffer the top screen's picture was drawn in: frames of the game's motion end
+    // when it is copied out, and the jitter goes to it (not to the bottom screen's).
+    if (options.game_motion) {
+        rasterizer.SetJitterTarget(screen.scene_color);
+        if (screen_infos[2].scene_color != nil &&
+            screen_infos[2].scene_color != screen.scene_color) {
+            rasterizer.SetJitterExclude(screen_infos[2].scene_color);
+        }
+    } else {
+        rasterizer.ClearJitterTargets();
+    }
+    if (!options.temporal_aa || !options.game_motion || !options.temporal_jitter) {
+        taa_reset = true;
+        taa_failed = false;
+        taa_upscaled = false;
+        rasterizer.PauseJitter(false); // The jitter test alone (Diagnostics) keeps it
+        return;
+    }
+    id<MTLTexture> color = screen.texture;
+    if (color == nil) {
+        return;
+    }
+    // The same picture shown again (no new frame of the top screen's 3D, maybe of the bottom
+    // screen's): the output made from it.
+    const u64 frame = screen.picture != 0 ? screen.picture : rasterizer.PictureFrame();
+    // (A picture copied out again, to another framebuffer shown after it, is the same one: once
+    // more through the scaler it showed two outputs in turn, a shimmer over the whole picture.)
+    if (frame == taa_frame && taa_output != nil) {
+        screen.texture = taa_output;
+        return;
+    }
+    if (screen.depth == nil || screen.motion == nil || game_motion_pipeline == nil ||
+        depth_layout_pipeline == nil) {
+        // Without the game's depth and motion of this picture: as it is, and the history starts
+        // over once they are back. The pictures after it get no jitter until then (nothing
+        // would take it out).
+        taa_reset = true;
+        taa_skipped++;
+        rasterizer.PauseJitter(true);
+        return;
+    }
+    // MetalFX Temporal upscaling: the output at the size the top screen is shown at (as the
+    // last frame's layout had it, and no larger than the Scale setting and MetalFX allow).
+    // Otherwise anti-aliasing at the picture's own size.
+    u32 out_w = static_cast<u32>(color.width);
+    u32 out_h = static_cast<u32>(color.height);
+    if (TemporalUpscaling() && taa_shown[0] >= 1.0f && taa_shown[1] >= 1.0f) {
+        const auto& tc = screen.texcoords;
+        const f32 span_u = std::abs(tc.bottom - tc.top);
+        const f32 span_v = std::abs(tc.right - tc.left);
+        if (span_u > 0.0f && span_v > 0.0f) {
+            const f32 max_scale = TemporalMaxScale();
+            const auto size = [&](u32 in, f32 span, f32 shown) {
+                // The part shown (texcoords) to its size on the display, the whole texture with it.
+                const u32 part = static_cast<u32>(std::lround(static_cast<f32>(in) * span));
+                const f32 scale = static_cast<f32>(
+                                      UpscaledSize(part, static_cast<u32>(std::lround(shown)))) /
+                                  std::max(static_cast<f32>(part), 1.0f);
+                return static_cast<u32>(
+                    std::lround(static_cast<f32>(in) * std::clamp(scale, 1.0f, max_scale)));
+            };
+            out_w = size(out_w, span_u, taa_shown[0]);
+            out_h = size(out_h, span_v, taa_shown[1]);
+        }
+    }
+    if (taa_output == nil || taa_output.width != out_w || taa_output.height != out_h ||
+        taa_depth.width != color.width || taa_depth.height != color.height ||
+        taa_output.pixelFormat != color.pixelFormat) {
+        // A size that could not be made is not tried again every frame; another one is.
+        if (taa_failed && taa_tried[0] == out_w && taa_tried[1] == out_h) {
+            rasterizer.PauseJitter(true);
+            return;
+        }
+        taa_tried = {out_w, out_h};
+        if (!CreateTemporalAA(color, out_w, out_h)) {
+            taa_failed = true;
+            rasterizer.PauseJitter(true);
+            return;
+        }
+        taa_failed = false;
+        taa_reset = true;
+    }
+    taa_upscaled = out_w != color.width || out_h != color.height;
+    const f32 out_width = static_cast<f32>(out_w);
+    const f32 out_height = static_cast<f32>(out_h);
+    rasterizer.PauseJitter(false);
+
+    // The game's depth and motion laid out like the picture. Its texture coordinates and those
+    // of the depth (and motion) map the same quad on the screen (MakeScreenVertices: u from
+    // top/bottom, v from left/right), so a point of the picture is at the same share of the
+    // depth's part.
+    const auto& t = screen.texcoords;
+    const auto& d = screen.depth_texcoords;
+    if (t.bottom == t.top || t.right == t.left) {
+        return;
+    }
+    const f32 su = (d.bottom - d.top) / (t.bottom - t.top);
+    const f32 sv = (d.right - d.left) / (t.right - t.left);
+    const auto depth_uv = [&](f32 u, f32 v) {
+        return std::array<f32, 2>{d.top + (u - t.top) * su, d.left + (v - t.left) * sv};
+    };
+    const f32 width = static_cast<f32>(color.width);
+    const f32 height = static_cast<f32>(color.height);
+    const auto uv00 = depth_uv(0.0f, 0.0f);
+    const auto uv10 = depth_uv(1.0f, 0.0f);
+    const auto uv01 = depth_uv(0.0f, 1.0f);
+    const auto uv11 = depth_uv(1.0f, 1.0f);
+    const std::array<ScreenRectVertex, 4> vertices{{
+        ScreenRectVertex(0.0f, 0.0f, uv00[0], uv00[1]),
+        ScreenRectVertex(width, 0.0f, uv10[0], uv10[1]),
+        ScreenRectVertex(0.0f, height, uv01[0], uv01[1]),
+        ScreenRectVertex(width, height, uv11[0], uv11[1]),
+    }};
+    scheduler.EndEncoding();
+    id<MTLCommandBuffer> buffer = scheduler.CommandBuffer();
+    {
+        // Motion (and the 2D mask) as for frame generation's input.
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_motion;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        pass.colorAttachments[1].texture = taa_mask;
+        pass.colorAttachments[1].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[1].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[1].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing motion";
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+        };
+        [encoder setRenderPipelineState:game_motion_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:screen.motion atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    {
+        // Depth with nearer larger, with the depth of layers (depth_layout_fs).
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_depth;
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 0);
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing depth";
+        const bool layers = screen.motion.width == screen.depth.width &&
+                            screen.motion.height == screen.depth.height &&
+                            screen.motion.pixelFormat == MTLPixelFormatRGBA16Float;
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+            .fill_color = {layers ? 1.0f : 0.0f, 0.0f, 0.0f, 0.0f},
+            .use_fill = screen.depth_reversed ? 0 : 1,
+        };
+        [encoder setRenderPipelineState:depth_layout_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:vertices.data()
+                         length:sizeof(ScreenRectVertex) * vertices.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:screen.depth atIndex:0];
+        [encoder setFragmentTexture:layers ? screen.motion : screen.depth atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    // The jitter the frame was drawn with, from pixels of its render target to pixels of the
+    // picture (the same shares as the texture coordinates, a flip turns it around).
+    // The jitter this picture was drawn with (kept with it when it was copied out).
+    const auto jitter = screen.picture != 0 ? screen.jitter : rasterizer.FrameJitter();
+    const f32 jitter_x = jitter[0] * su == 0.0f
+                             ? 0.0f
+                             : jitter[0] / static_cast<f32>(screen.depth.width) / su * width;
+    const f32 jitter_y = jitter[1] * sv == 0.0f
+                             ? 0.0f
+                             : jitter[1] / static_cast<f32>(screen.depth.height) / sv * height;
+    SetFX(taa_scaler, @"colorTexture", color);
+    SetFX(taa_scaler, @"depthTexture", taa_depth);
+    SetFX(taa_scaler, @"motionTexture", taa_motion);
+    // Sharpened after MetalFX (taa_sharpen_fs): its temporal scaler at 1:1 has no sharpness of
+    // its own and comes out softer than the picture it was given.
+    if (taa_sharpen_format != taa_output.pixelFormat && present_library != nil) {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [present_library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [present_library newFunctionWithName:@"taa_sharpen_fs"];
+        desc.colorAttachments[0].pixelFormat = taa_output.pixelFormat;
+        taa_sharpen_pipeline = desc.fragmentFunction != nil
+                                   ? [instance.GetDevice() newRenderPipelineStateWithDescriptor:desc
+                                                                                          error:nil]
+                                   : nil;
+        taa_sharpen_format = taa_output.pixelFormat;
+    }
+    const bool sharpen = options.temporal_aa_sharpness > 0 && taa_sharpen_pipeline != nil;
+    SetFX(taa_scaler, @"outputTexture", sharpen ? taa_resolved : taa_output);
+    if (taa_reactive) {
+        SetFX(taa_scaler, @"reactiveMaskTexture", taa_mask);
+    }
+    SetFX(taa_scaler, @"inputContentWidth", @(color.width));
+    SetFX(taa_scaler, @"inputContentHeight", @(color.height));
+    const f32 jitter_share = static_cast<f32>(options.temporal_aa_jitter_percent) / 100.0f;
+    if (options.temporal_aa_jitter_percent != taa_jitter_percent_logged) {
+        taa_jitter_percent_logged = options.temporal_aa_jitter_percent;
+        LOG_INFO(Render, "Temporal anti-aliasing: MetalFX gets {}% of the jitter",
+                 taa_jitter_percent_logged);
+    }
+    SetFX(taa_scaler, @"jitterOffsetX", @(jitter_share * jitter_x));
+    SetFX(taa_scaler, @"jitterOffsetY", @(jitter_share * jitter_y));
+    SetFX(taa_scaler, @"motionVectorScaleX", @(1.0f));
+    SetFX(taa_scaler, @"motionVectorScaleY", @(1.0f));
+    if ([taa_scaler respondsToSelector:NSSelectorFromString(@"setDepthReversed:")]) {
+        SetFX(taa_scaler, @"depthReversed", @YES); // Nearer is larger (depth_layout_fs)
+    }
+    SetFX(taa_scaler, @"reset", @(taa_reset));
+    SEL encode = NSSelectorFromString(@"encodeToCommandBuffer:");
+    if (![taa_scaler respondsToSelector:encode]) {
+        taa_failed = true;
+        return;
+    }
+    ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, buffer);
+    taa_reset = false;
+    if (sharpen) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_output;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing sharpening";
+        const std::array<ScreenRectVertex, 4> quad{{
+            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+            ScreenRectVertex(out_width, 0.0f, 1.0f, 0.0f),
+            ScreenRectVertex(0.0f, out_height, 0.0f, 1.0f),
+            ScreenRectVertex(out_width, out_height, 1.0f, 1.0f),
+        }};
+        const PresentUniforms uniforms = {
+            .o_resolution = {out_width, out_height, 1.0f / out_width, 1.0f / out_height},
+            .sharpness = options.temporal_aa_sharpness,
+        };
+        [encoder setRenderPipelineState:taa_sharpen_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, out_width, out_height, 0.0, 1.0}];
+        [encoder setVertexBytes:quad.data()
+                         length:sizeof(ScreenRectVertex) * quad.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:taa_resolved atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    // 2D over the output as the game drew it (taa_overlay_fs).
+    if (taa_overlay_format != taa_output.pixelFormat && present_library != nil) {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [present_library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [present_library newFunctionWithName:@"taa_overlay_fs"];
+        desc.colorAttachments[0].pixelFormat = taa_output.pixelFormat;
+        taa_overlay_pipeline = desc.fragmentFunction != nil
+                                   ? [instance.GetDevice() newRenderPipelineStateWithDescriptor:desc
+                                                                                          error:nil]
+                                   : nil;
+        taa_overlay_format = taa_output.pixelFormat;
+    }
+    if (taa_overlay_pipeline != nil) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_output;
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing 2D";
+        const std::array<ScreenRectVertex, 4> quad{{
+            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+            ScreenRectVertex(out_width, 0.0f, 1.0f, 0.0f),
+            ScreenRectVertex(0.0f, out_height, 0.0f, 1.0f),
+            ScreenRectVertex(out_width, out_height, 1.0f, 1.0f),
+        }};
+        const PresentUniforms uniforms = {
+            .o_resolution = {out_width, out_height, 1.0f / out_width, 1.0f / out_height},
+        };
+        [encoder setRenderPipelineState:taa_overlay_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, out_width, out_height, 0.0, 1.0}];
+        [encoder setVertexBytes:quad.data()
+                         length:sizeof(ScreenRectVertex) * quad.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:color atIndex:0];
+        [encoder setFragmentTexture:taa_mask atIndex:1];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
+    taa_source = color;
+    taa_frame = frame;
+    screen.texture = taa_output;
+    if (taa_frames % 300 == 0) {
+        // Every number the jitter goes through on its way to MetalFX: drawn with jitter (pixels
+        // of the render target, the game's viewport there), the depth (the render target) and
+        // the picture's part of it, and what MetalFX gets (pixels of the picture).
+        const auto viewport = rasterizer.JitterViewport();
+        const auto target = screen.scene_color;
+        LOG_INFO(Render,
+                 "Temporal anti-aliasing jitter: drawn ({:.3f}, {:.3f}) in a {:.0f}x{:.0f} "
+                 "viewport of a {}x{} target; depth {}x{} motion {}x{}; picture {}x{} at u "
+                 "{:.4f}-{:.4f} v {:.4f}-{:.4f} of it, depth u {:.4f}-{:.4f} v {:.4f}-{:.4f} "
+                 "(su {:.4f}, sv {:.4f}, {}reversed); MetalFX gets ({:.3f}, {:.3f}) at {}%",
+                 jitter[0], jitter[1], viewport[0], viewport[1], target ? target.width : 0,
+                 target ? target.height : 0, screen.depth.width, screen.depth.height,
+                 screen.motion.width, screen.motion.height, color.width, color.height, t.top,
+                 t.bottom, t.left, t.right, d.top, d.bottom, d.left, d.right, su, sv,
+                 screen.depth_reversed ? "" : "not ", jitter_share * jitter_x,
+                 jitter_share * jitter_y, options.temporal_aa_jitter_percent);
+    }
+    if (++taa_frames + taa_skipped >= 600) {
+        LOG_INFO(Render, "Temporal anti-aliasing: {} of the last {} frames (the others had no "
+                         "depth or motion of the game), sharpened {}, {}x{} to {}x{}",
+                 taa_frames, taa_frames + taa_skipped,
+                 sharpen ? fmt::format("{}%", options.temporal_aa_sharpness) : "not",
+                 color.width, color.height, out_w, out_h);
+        taa_frames = taa_skipped = 0;
+    }
+}
+
+namespace {
+/// GPU time of the stages of making frames (RendererMetal::EndFxStage), and how many were made.
+constexpr std::array<const char*, 5> FX_STAGE_NAMES{
+    "inputs (picture, motion, flow)", "1:1 scaler", "interpolation", "upscale",
+    "putting the frame together"};
+std::array<std::atomic<u64>, 5> g_fx_stage_ns{};
+std::atomic<u32> g_fx_stage_frames{0};
+} // Anonymous namespace
+
+void RendererMetal::EndFxStage(__strong id<MTLCommandBuffer>& buffer, int stage) {
+    if (!fx_time_stages || buffer == nil) {
+        return;
+    }
+    const bool first = stage == 0;
+    const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+    const std::shared_ptr<std::atomic<double>> stage_end = fx_stage_end;
+    [buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
+      double start = done.GPUStartTime;
+      const double end = done.GPUEndTime;
+      if (stage_end) {
+          start = std::max(start, stage_end->load(std::memory_order_relaxed));
+          stage_end->store(end, std::memory_order_relaxed);
+      }
+      if (first) {
+          // The first buffer starts by waiting for the game's frame.
+          const double game_end = Stats().game_end.load(std::memory_order_relaxed);
+          if (game_end > start && game_end < end) {
+              start = game_end;
+          }
+          if (frame_start) {
+              frame_start->store(start, std::memory_order_relaxed);
+          }
+      }
+      if (end > start) {
+          g_fx_stage_ns[stage].fetch_add(static_cast<u64>((end - start) * 1e9),
+                                         std::memory_order_relaxed);
+      }
+    }];
+    [buffer commit];
+    buffer = [fx_queue commandBuffer];
+    buffer.label = @"MetalFX frame interpolation";
+}
+
+bool RendererMetal::EncodeMetalFX(__strong id<MTLCommandBuffer>& buffer, id<MTLTexture> color,
                                   id<MTLTexture> previous, id<MTLTexture> output,
                                   double delta_time) {
     if (fx_interpolator == nil) {
@@ -2217,6 +3854,30 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
     id<MTLTexture> frame_color = color;
     id<MTLTexture> frame_previous = previous;
 
+    bool flow_ran = false;
+    if (GetQualityOptions().frame_generation_flow && !fx_flow_failed) {
+        if (GameMotionCoversArea()) {
+            // The game's motion replaces all of it, so the flow passes would be GPU time for
+            // nothing. Without them there is no misfit either, so the real-frame fallback is off.
+            fx_misfit_valid = false;
+            if (++fx_flow_skipped % 600 == 0) {
+                LOG_INFO(Render, "Frame generation: the game's motion covered the whole area for "
+                                 "{} interpolated frames, without the optical flow pass",
+                         fx_flow_skipped);
+            }
+        } else {
+            // Real motion for the interpolator (and the scaler) instead of the cleared texture.
+            EncodeMotionVectors(buffer, color, previous, fx_reset);
+            flow_ran = true;
+        }
+    }
+    // The game's own motion over the top screen, where it has it (QualityOptions::game_motion).
+    fx_game_motion_area = {};
+    if (GetQualityOptions().game_motion || fx_motion_from_game) {
+        EncodeGameMotion(buffer, fx_layout, flow_ran);
+    }
+
+    EndFxStage(buffer, 0);
     if (fx_scaler != nil) {
         // The scaler runs on every real frame; the interpolator takes its results.
         fx_scaled_index ^= 1;
@@ -2232,13 +3893,21 @@ bool RendererMetal::EncodeMetalFX(id<MTLCommandBuffer> buffer, id<MTLTexture> co
         SetFX(fx_scaler, @"jitterOffsetY", @(0.0f));
         SetFX(fx_scaler, @"motionVectorScaleX", @(1.0f));
         SetFX(fx_scaler, @"motionVectorScaleY", @(1.0f));
-        SetFX(fx_scaler, @"reset", @(fx_reset));
+        // Every frame on its own: the scaler is only here because the system makes no
+        // interpolator without one. With its history it blended each frame with the ones before
+        // along the motion, and where that is not exact (the outline of Link as the camera turns
+        // around him, thin poles, a fairy's glow) it left trails in the frames the interpolator
+        // makes its pictures from; the real frames on the screen came without them, so those
+        // parts flickered between the two. Without jitter there is nothing for its history to
+        // add.
+        SetFX(fx_scaler, @"reset", @YES);
         if (![fx_scaler respondsToSelector:encode]) {
             return false;
         }
         ((void (*)(id, SEL, id))objc_msgSend)(fx_scaler, encode, buffer);
         frame_color = scaled;
         frame_previous = scaled_previous;
+        EndFxStage(buffer, 1);
     }
 
     SetFX(fx_interpolator, @"colorTexture", frame_color);
@@ -2333,6 +4002,41 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     upscale_pass = UpscalePass::Off;
 #endif
 
+    fx_real_frame++;
+    // The top screen of this frame and its layout, for the game's motion vectors and the 2D mask.
+    fx_top_screen = FrameGenerationTopScreen(layout);
+    fx_layout = layout;
+    // A text box, menu or HUD changed since the frame before: no frame is made between the two
+    // (MetalFX and VideoToolbox morph old text into new as scrambled pieces). The real frame
+    // shows twice as long instead, once. Not with the per-pixel 2D mask, which shows the real
+    // frame just where the 2D is (MetalFX with the game's motion over the whole area).
+    const bool overlay_mask = fg_metalfx && made_overlay_pipeline != nil && GameMotionCoversArea();
+    if (fg_overlay_changed && fg_prev >= 0 && !overlay_mask) {
+        fg_prev = -1;
+        fg_overlay_skips++;
+    }
+    // Nothing moved since the frame before (standing still, a menu over a still picture): the
+    // frame made between the two would be the same picture, and MetalFX's GPU time (about 6 ms a
+    // frame) would only make the device warmer. The real frame shows twice as long instead. Only
+    // where the game's motion covers the whole area, so that it knows about all of it; with the
+    // 2D mask, as text and menus change only in the real frames anyway.
+    if (fg_frame_still && fg_prev >= 0 && fg_metalfx && GameMotionCoversArea()) {
+        fg_prev = -1;
+        fg_still_skips++;
+    }
+    if (++fg_overlay_frames >= 600) {
+        if (fg_overlay_skips > 0) {
+            LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
+                             "them (the 2D overlay changed: text box, menu)",
+                     fg_overlay_skips, fg_overlay_frames);
+        }
+        if (fg_still_skips > 0) {
+            LOG_INFO(Render, "Frame generation: {} of the last {} frames had no frame made before "
+                             "them (nothing moved)",
+                     fg_still_skips, fg_overlay_frames);
+        }
+        fg_overlay_frames = fg_overlay_skips = fg_still_skips = 0;
+    }
     const u32 previous = fg_prev >= 0 ? static_cast<u32>(fg_prev) : 0;
     const bool make_between = fg_prev >= 0;
     const u32 source = fg_cur;
@@ -2355,15 +4059,26 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             if (fx_queue == nil) {
                 fx_queue = [instance.GetDevice() newCommandQueue];
                 fx_event = [instance.GetDevice() newEvent];
+                fx_done_event = [instance.GetDevice() newEvent];
             }
+            // The game's depth, laid out like the picture the interpolator gets.
+            EncodeFrameGenerationDepth(layout);
+            // For the game's motion vectors, drawn in the interpolation's buffer.
+            fx_top_screen = FrameGenerationTopScreen(layout);
+            fx_layout = layout;
             // The real picture is done before the interpolation starts (a signal at the end of
             // its buffer, a wait at the start of the interpolation's).
             fx_event_value++;
             [scheduler.CommandBuffer() encodeSignalEvent:fx_event value:fx_event_value];
+            fg_game_tick = scheduler.CurrentTick();
             scheduler.Flush();
             fx_buffer = [fx_queue commandBuffer];
             fx_buffer.label = @"MetalFX frame interpolation";
             [fx_buffer encodeWaitForEvent:fx_event value:fx_event_value];
+            fx_time_stages = StatisticsEnabled() && GetQualityOptions().gpu_pass_timing;
+            fx_frame_start =
+                fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
+            fx_stage_end = fx_time_stages ? std::make_shared<std::atomic<double>>(0.0) : nullptr;
             id<MTLTexture> made = fg_made[(fg_made_index + 1) % FG_MADE];
             id<MTLTexture> in_current = current;
             id<MTLTexture> in_previous = fg_color[fg_prev_color];
@@ -2394,6 +4109,9 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
             }
             const double delta = std::clamp(fg_interval, 0.012, 0.1);
             use_fx = EncodeMetalFX(fx_buffer, in_current, in_previous, out, delta);
+            if (use_fx) {
+                EndFxStage(fx_buffer, 2);
+            }
             id<MTLTexture> made_source = shrink ? fx_small_out : fx_full_out;
 #if AZAHAR_HAS_METALFX
             if (use_fx && shrink && fx_upscale.scaler != nil) {
@@ -2407,12 +4125,78 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                 fx_upscale.scaler.inputContentHeight = fx_upscale.in_height;
                 [fx_upscale.scaler encodeToCommandBuffer:fx_buffer];
                 made_source = fx_upscale.output;
+                EndFxStage(fx_buffer, 3);
             }
 #endif
             if (use_fx) {
                 // The made picture is the real one with the interpolated one over the area of
                 // the screens that frame generation covers (only the top screen with "Top Screen
                 // Only"), so what is outside of it keeps the game's own frames.
+                // The per-pixel 2D mask: where this real frame or the one before has text, a menu
+                // or a HUD over the picture (or MetalFX would copy it beside itself), the real
+                // frame instead of the made one. How much, at the size of the masks first.
+                id<MTLTexture> mask_now = fx_overlay_mask[fx_overlay_index];
+                id<MTLTexture> mask_before = fx_overlay_mask[fx_overlay_index ^ 1];
+                const bool before_valid =
+                    mask_before != nil &&
+                    fx_overlay_mask_frame[fx_overlay_index ^ 1] + 1 == fx_real_frame;
+                bool overlay_alpha = false;
+                if (fx_overlay_now && mask_now != nil && fx_motion != nil &&
+                    made_overlay_pipeline != nil && made_overlay_alpha_pipeline != nil) {
+                    if (fx_overlay_alpha == nil || fx_overlay_alpha.width != mask_now.width ||
+                        fx_overlay_alpha.height != mask_now.height) {
+                        MTLTextureDescriptor* desc = [MTLTextureDescriptor
+                            texture2DDescriptorWithPixelFormat:MTLPixelFormatR8Unorm
+                                                         width:mask_now.width
+                                                        height:mask_now.height
+                                                     mipmapped:NO];
+                        desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+                        desc.storageMode = MTLStorageModePrivate;
+                        fx_overlay_alpha = [mask_now.device newTextureWithDescriptor:desc];
+                    }
+                    if (fx_overlay_alpha != nil) {
+                        const f32 mask_w = static_cast<f32>(mask_now.width);
+                        const f32 mask_h = static_cast<f32>(mask_now.height);
+                        MTLRenderPassDescriptor* alpha_pass =
+                            [MTLRenderPassDescriptor renderPassDescriptor];
+                        alpha_pass.colorAttachments[0].texture = fx_overlay_alpha;
+                        alpha_pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+                        alpha_pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> alpha =
+                            [fx_buffer renderCommandEncoderWithDescriptor:alpha_pass];
+                        alpha.label = @"frame generation 2D mask";
+                        const std::array<ScreenRectVertex, 4> mask_vertices{{
+                            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+                            ScreenRectVertex(mask_w, 0.0f, 1.0f, 0.0f),
+                            ScreenRectVertex(0.0f, mask_h, 0.0f, 1.0f),
+                            ScreenRectVertex(mask_w, mask_h, 1.0f, 1.0f),
+                        }};
+                        const PresentUniforms mask_uniforms = {
+                            .o_resolution = {mask_w, mask_h, 1.0f / mask_w, 1.0f / mask_h},
+                            .use_fill = before_valid ? 1 : 0,
+                        };
+                        [alpha setRenderPipelineState:made_overlay_alpha_pipeline];
+                        [alpha setViewport:MTLViewport{0.0, 0.0, mask_w, mask_h, 0.0, 1.0}];
+                        [alpha setVertexBytes:mask_vertices.data()
+                                       length:sizeof(ScreenRectVertex) * mask_vertices.size()
+                                      atIndex:0];
+                        [alpha setVertexBytes:&mask_uniforms
+                                       length:sizeof(mask_uniforms)
+                                      atIndex:1];
+                        [alpha setFragmentBytes:&mask_uniforms
+                                         length:sizeof(mask_uniforms)
+                                        atIndex:1];
+                        [alpha setFragmentTexture:mask_now atIndex:0];
+                        [alpha setFragmentTexture:before_valid ? mask_before : mask_now
+                                          atIndex:1];
+                        [alpha setFragmentTexture:fx_motion atIndex:2];
+                        [alpha drawPrimitives:MTLPrimitiveTypeTriangleStrip
+                                  vertexStart:0
+                                  vertexCount:4];
+                        [alpha endEncoding];
+                        overlay_alpha = true;
+                    }
+                }
                 MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
                 pass.colorAttachments[0].texture = made;
                 pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -2421,12 +4205,117 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
                     [fx_buffer renderCommandEncoderWithDescriptor:pass];
                 const f32 full_width = static_cast<f32>(layout.width);
                 const f32 full_height = static_cast<f32>(layout.height);
-                EncodeFullscreen(compose, present_pipeline, present_samplers[0], current,
-                                 full_width, full_height);
-                EncodeRect(compose, present_pipeline, present_samplers[0], made_source,
-                           full_width, full_height,
-                           fg_area_x, fg_area_y, fg_area_width, fg_area_height, 0.0f, 0.0f, 1.0f,
-                           1.0f);
+                // With the game's motion over the top screen, only that part of the made frame:
+                // around it (the gap, a strip of the bottom screen inside the area) nothing moves
+                // with the game, and the real frame is shown as it is.
+                // (When the game's motion covers the area: otherwise the optical flow moves the
+                // rest, a bottom screen in the same area.)
+                const auto& game_area = fx_game_motion_area;
+                f32 made_x = fg_area_x;
+                f32 made_y = fg_area_y;
+                f32 made_w = fg_area_width;
+                f32 made_h = fg_area_height;
+                std::array<f32, 4> made_uv{0.0f, 0.0f, 1.0f, 1.0f};
+                if (game_area[2] > 0.0f && game_area[3] > 0.0f && GameMotionCoversArea()) {
+                    made_x = fg_area_x + game_area[0] * fg_area_width;
+                    made_y = fg_area_y + game_area[1] * fg_area_height;
+                    made_w = game_area[2] * fg_area_width;
+                    made_h = game_area[3] * fg_area_height;
+                    made_uv = {game_area[0], game_area[1], game_area[0] + game_area[2],
+                               game_area[1] + game_area[3]};
+                }
+                // The real frame only around the made one (it replaces what is under it): drawing
+                // all of it first wrote most of the screen twice.
+                const auto real_part = [&](f32 x, f32 y, f32 w, f32 h) {
+                    if (w > 0.0f && h > 0.0f) {
+                        EncodeRect(compose, present_pipeline, present_samplers[0], current,
+                                   full_width, full_height, x, y, w, h, x / full_width,
+                                   y / full_height, (x + w) / full_width, (y + h) / full_height);
+                    }
+                };
+                real_part(0.0f, 0.0f, full_width, made_y);
+                real_part(0.0f, made_y + made_h, full_width, full_height - made_y - made_h);
+                real_part(0.0f, made_y, made_x, made_h);
+                real_part(made_x + made_w, made_y, full_width - made_x - made_w, made_h);
+                EncodeRect(compose, present_pipeline, present_samplers[0], made_source, full_width,
+                           full_height, made_x, made_y, made_w, made_h, made_uv[0], made_uv[1],
+                           made_uv[2], made_uv[3], MadeFrameSharpness());
+                // Where no motion explains what changed between the two real frames (a text box
+                // opening or closing, letters appearing, a cut), MetalFX morphs one picture into
+                // the other and shows scrambled halves. The newer real frame goes over those
+                // places instead, faded in by how far off the best match was.
+                if (fx_misfit_valid && fx_flow_misfit_final != nil &&
+                    made_fallback_pipeline != nil) {
+                    const std::array<ScreenRectVertex, 4> vertices{{
+                        ScreenRectVertex(fg_area_x, fg_area_y, 0.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y, 1.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x, fg_area_y + fg_area_height, 0.0f, 1.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y + fg_area_height,
+                                         1.0f, 1.0f),
+                    }};
+                    // fill_color: the area in the real picture (its texture coordinates).
+                    const PresentUniforms uniforms = {
+                        .o_resolution = {full_width, full_height, 1.0f / full_width,
+                                         1.0f / full_height},
+                        .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
+                                       fg_area_width / full_width, fg_area_height / full_height},
+                    };
+                    [compose setRenderPipelineState:made_fallback_pipeline];
+                    [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
+                    [compose setVertexBytes:vertices.data()
+                                     length:sizeof(ScreenRectVertex) * vertices.size()
+                                    atIndex:0];
+                    [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    // Not over the game's motion: there MetalFX has the real motion, and the
+                    // fallback faded the newer real frame over moving edges (a see-through
+                    // blur around the walking character).
+                    [compose setFragmentBytes:fx_game_motion_area.data()
+                                       length:sizeof(fx_game_motion_area)
+                                      atIndex:2];
+                    [compose setFragmentTexture:current atIndex:0];
+                    [compose setFragmentTexture:fx_flow_misfit_final atIndex:1];
+                    [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
+                                vertexCount:4];
+                }
+                // The 2D mask over the made frame (from fx_overlay_alpha, made above).
+                if (overlay_alpha) {
+                    const std::array<ScreenRectVertex, 4> vertices{{
+                        ScreenRectVertex(fg_area_x, fg_area_y, 0.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y, 1.0f, 0.0f),
+                        ScreenRectVertex(fg_area_x, fg_area_y + fg_area_height, 0.0f, 1.0f),
+                        ScreenRectVertex(fg_area_x + fg_area_width, fg_area_y + fg_area_height,
+                                         1.0f, 1.0f),
+                    }};
+                    // fill_color: the area in the real picture (its texture coordinates).
+                    const PresentUniforms uniforms = {
+                        .o_resolution = {full_width, full_height, 1.0f / full_width,
+                                         1.0f / full_height},
+                        .fill_color = {fg_area_x / full_width, fg_area_y / full_height,
+                                       fg_area_width / full_width, fg_area_height / full_height},
+                    };
+                    [compose setRenderPipelineState:made_overlay_pipeline];
+                    [compose setViewport:MTLViewport{0.0, 0.0, full_width, full_height, 0.0, 1.0}];
+                    [compose setVertexBytes:vertices.data()
+                                     length:sizeof(ScreenRectVertex) * vertices.size()
+                                    atIndex:0];
+                    [compose setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    [compose setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+                    [compose setFragmentTexture:current atIndex:0];
+                    [compose setFragmentTexture:fx_overlay_alpha atIndex:1];
+                    [compose drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0
+                                vertexCount:4];
+                    fx_overlay_used++;
+                } else {
+                    fx_overlay_unused++;
+                }
+                if (fx_overlay_used + fx_overlay_unused >= 600) {
+                    LOG_INFO(Render,
+                             "Frame generation: the per-pixel 2D mask (text, menus, HUDs shown "
+                             "from the real frame) was over {} of the last {} made frames",
+                             fx_overlay_used, fx_overlay_used + fx_overlay_unused);
+                    fx_overlay_used = fx_overlay_unused = 0;
+                }
                 [compose endEncoding];
             }
             if (!use_fx) {
@@ -2487,6 +4376,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
     id<MTLRenderPipelineState> ycbcr_pipeline = fg_from_ycbcr;
     id<MTLSamplerState> ycbcr_sampler = fg_sampler;
     const auto interpolate = g_fg_hooks.interpolate;
+    const s32 made_sharpness = MadeFrameSharpness(true);
 #if AZAHAR_HAS_METALFX
     // A VideoToolbox frame while MetalFX frame interpolation is chosen (it could not make this
     // one): its upscaler is made the first time it is needed.
@@ -2573,7 +4463,8 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
 #if AZAHAR_HAS_METALFX
             if (scaled) {
                 EncodeRect(draw, color_pipeline, color_sampler, scaler_output, width, height,
-                           area_x, area_y, area_width, area_height);
+                           area_x, area_y, area_width, area_height, 0.0f, 0.0f, 1.0f, 1.0f,
+                           made_sharpness);
             }
 #endif
             if (!scaled) {
@@ -2657,12 +4548,59 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
         busy->store(false, std::memory_order_release);
     });
 
+    // The stages of making frames (GPU Pass Timing).
+    if (const u32 frames = g_fx_stage_frames.load(std::memory_order_relaxed); frames >= 300) {
+        std::array<double, 5> ms{};
+        for (std::size_t i = 0; i < ms.size(); ++i) {
+            ms[i] = static_cast<double>(g_fx_stage_ns[i].exchange(0, std::memory_order_relaxed)) /
+                    1e6 / frames;
+        }
+        g_fx_stage_frames.fetch_sub(frames, std::memory_order_relaxed);
+        LOG_INFO(Render,
+                 "Frame generation GPU time per made frame over {} frames: {} {:.2f} ms, {} "
+                 "{:.2f} ms, {} {:.2f} ms, {} {:.2f} ms, {} {:.2f} ms (total {:.2f} ms)",
+                 frames, FX_STAGE_NAMES[0], ms[0], FX_STAGE_NAMES[1], ms[1], FX_STAGE_NAMES[2],
+                 ms[2], FX_STAGE_NAMES[3], ms[3], FX_STAGE_NAMES[4], ms[4],
+                 ms[0] + ms[1] + ms[2] + ms[3] + ms[4]);
+    }
+
     // Once the GPU has the picture in the planes, the interpolation makes the frame between the
     // previous one and this one; without a previous frame only this one is shown.
     if (use_fx) {
         // The interpolator's own buffer: the frame is shown when the GPU has made it.
+        const std::shared_ptr<std::atomic<double>> frame_start = fx_frame_start;
+        const std::shared_ptr<std::atomic<double>> stage_end = fx_stage_end;
+        const bool time_stages = fx_time_stages;
         [fx_buffer addCompletedHandler:^(id<MTLCommandBuffer> done) {
-          const double gpu_seconds = done.GPUEndTime - done.GPUStartTime;
+          // From when its own work began: the buffer starts by waiting for the game's frame
+          // (fx_event), which counts as the game's time, not as making the frame.
+          const double end = done.GPUEndTime;
+          double start = done.GPUStartTime;
+          if (time_stages) {
+              // The last of the stages (EndFxStage): putting the frame together, from the end of
+              // the stage before.
+              const double from =
+                  std::max(start, stage_end ? stage_end->load(std::memory_order_relaxed) : 0.0);
+              if (end > from) {
+                  g_fx_stage_ns[4].fetch_add(static_cast<u64>((end - from) * 1e9),
+                                             std::memory_order_relaxed);
+              }
+              g_fx_stage_frames.fetch_add(1, std::memory_order_relaxed);
+              const double first = frame_start ? frame_start->load(std::memory_order_relaxed)
+                                               : 0.0;
+              if (first > 0.0 && first < start) {
+                  start = first;
+              }
+          }
+          const double game_end = Stats().game_end.load(std::memory_order_relaxed);
+          if (game_end > start && game_end < end) {
+              start = game_end;
+          }
+          double known_end = Stats().interpolation_end.load(std::memory_order_relaxed);
+          while (known_end < end && !Stats().interpolation_end.compare_exchange_weak(
+                                        known_end, end, std::memory_order_relaxed)) {
+          }
+          const double gpu_seconds = end - start;
           if (gpu_seconds > 0.0) {
               Stats().fg_ns.fetch_add(static_cast<u64>(gpu_seconds * 1e9),
                                       std::memory_order_relaxed);
@@ -2674,6 +4612,17 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
           failures->store(0, std::memory_order_relaxed);
           (*show)(true);
         }];
+        // The game's next frame starts on the GPU once the made frame is done. On two queues the
+        // two ran side by side and each took the other's time: in busy scenes a made frame that
+        // needs about 9 ms of the GPU was done only after 19 ms, past the half frame it has, and
+        // was dropped. One after the other the made frame is in time, and the game's frame, which
+        // has a whole frame's time, still is.
+        if (fx_done_event != nil) {
+            fx_done_value++;
+            [fx_buffer encodeSignalEvent:fx_done_event value:fx_done_value];
+            [scheduler.CommandBuffer() encodeWaitForEvent:fx_done_event value:fx_done_value];
+            scheduler.NoteWaitForInterpolation();
+        }
         [fx_buffer commit];
     }
     [scheduler.CommandBuffer() addCompletedHandler:^(id<MTLCommandBuffer>) {
@@ -2694,6 +4643,7 @@ void RendererMetal::RenderGenerated(CAMetalLayer* target,
               Stats().fg_ns.fetch_add(took_ns, std::memory_order_relaxed);
               Stats().adapt_fg_ns.fetch_add(took_ns, std::memory_order_relaxed);
               Stats().fg_made.fetch_add(1, std::memory_order_relaxed);
+              Stats().fg_made_vt.fetch_add(1, std::memory_order_relaxed);
               Stats().adapt_fg_made.fetch_add(1, std::memory_order_relaxed);
               failures->store(0, std::memory_order_relaxed);
           } else {
@@ -3092,7 +5042,11 @@ void RendererMetal::WaitForPreviousFrame() {
     if (GetQualityOptions().wait_for_gpu && previous_frame_tick != 0) {
         scheduler.Wait(previous_frame_tick);
     }
-    previous_frame_tick = scheduler.CurrentTick() - 1;
+    // With a made frame, the game's work of this frame: the buffers after it wait on the GPU for
+    // the made frame, and waiting for those held the emulation back by the made frame too
+    // (Majora's Mask ran at 75% with 23 ms waits every other frame).
+    previous_frame_tick = fg_game_tick != 0 ? fg_game_tick : scheduler.CurrentTick() - 1;
+    fg_game_tick = 0;
 }
 
 void RendererMetal::SwapBuffers() {
@@ -3259,6 +5213,10 @@ std::chrono::steady_clock::time_point SnapDeadlineToDisplay(
                      std::chrono::duration<double>(snapped - now_media));
 }
 
+bool FrameGenerationDepthInUse() {
+    return CACurrentMediaTime() - g_depth_asked_at.load(std::memory_order_relaxed) < 1.0;
+}
+
 void SetQualityOptions(const QualityOptions& options) {
     g_quality_options = options;
     // Frame pacing locks to the refreshes of this display (60 Hz, or 120 on a ProMotion one).
@@ -3313,6 +5271,7 @@ FrameStats TakeFrameStats() {
     const u64 fg_ns = stats.fg_ns.exchange(0);
     const u32 fg_made = stats.fg_made.exchange(0);
     result.fg_made = static_cast<double>(fg_made);
+    result.fg_made_vt = static_cast<double>(stats.fg_made_vt.exchange(0));
     result.fg_skipped = static_cast<double>(stats.fg_skipped.exchange(0));
     if (fg_made > 0) {
         result.fg_ms = static_cast<double>(fg_ns) / 1e6 / fg_made;

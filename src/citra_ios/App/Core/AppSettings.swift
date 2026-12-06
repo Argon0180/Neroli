@@ -139,9 +139,16 @@ enum TextureCompressionOption: Int, CaseIterable, Identifiable {
 enum UpscalingOption: Int, CaseIterable, Identifiable {
     case off = 0
     case spatial = 1
+    case temporal = 2
 
     var id: Int { rawValue }
-    var title: String { self == .off ? "Off" : "MetalFX Spatial" }
+    var title: String {
+        switch self {
+        case .off: return "Off"
+        case .spatial: return "MetalFX Spatial"
+        case .temporal: return "MetalFX Temporal"
+        }
+    }
 }
 
 /// Which camera of the device a camera of the 3DS shows. The values are the ones of AZConfiguration.
@@ -241,6 +248,7 @@ final class AppSettings: ObservableObject {
 
     // CPU
     @Published var cpuJIT: Bool { didSet { save(cpuJIT, "cpuJIT") } }
+    @Published var fastmem: Bool { didSet { save(fastmem, "fastmem") } }
     /// Compile the game code seen in earlier runs ahead of time (fewer stutters in known scenes).
     @Published var jitWarmup: Bool { didSet { save(jitWarmup, "jitWarmup") } }
     /// Read the game into memory (decompressed) before it starts.
@@ -298,6 +306,20 @@ final class AppSettings: ObservableObject {
         didSet { save(frameGenerationAllGames, "frameGenerationAllGames") }
     }
     /// Make the frames with MetalFX's interpolator instead of VideoToolbox's.
+    /// MetalFX interpolation with motion vectors from an optical flow pass.
+    @Published var frameGenerationFlow: Bool { didSet { save(frameGenerationFlow, "frameGenerationFlow") } }
+    /// MetalFX interpolation with the game's depth buffer of the top screen.
+    @Published var frameGenerationDepth: Bool {
+        didSet { save(frameGenerationDepth, "frameGenerationDepth") }
+    }
+    /// The game's own motion vectors.
+    @Published var gameMotion: Bool { didSet { save(gameMotion, "gameMotion") } }
+    /// Temporal anti-aliasing of the top screen with MetalFX (needs Game Motion Vectors).
+    @Published var temporalAA: Bool { didSet { save(temporalAA, "temporalAA") } }
+    /// Sharpening of temporal anti-aliasing's output, in percent (0 off).
+    @Published var taaSharpness: Int { didSet { save(taaSharpness, "taaSharpness") } }
+    /// Diagnostic: the game's motion vectors over the top screen.
+    @Published var showGameMotion: Bool { didSet { save(showGameMotion, "showGameMotion") } }
     @Published var frameGenerationMetalFX: Bool {
         didSet { save(frameGenerationMetalFX, "frameGenerationMetalFX") }
     }
@@ -327,17 +349,24 @@ final class AppSettings: ObservableObject {
     /// Draw-time optimizations (no fragment function for depth-only draws, hardware scissor,
     /// no-op blending dropped).
     @Published var drawOptimizations: Bool { didSet { save(drawOptimizations, "drawOptimizations") } }
+    @Published var deferClears: Bool { didSet { save(deferClears, "deferClears") } }
     @Published var fastWBufferDepth: Bool { didSet { save(fastWBufferDepth, "fastWBufferDepth") } }
     /// MSAA: 0 off, 1 2x, 2 4x, 3 8x.
     @Published var antiAliasing: Int { didSet { save(antiAliasing, "antiAliasing") } }
     @Published var waitForGPU: Bool { didSet { save(waitForGPU, "waitForGPU") } }
     /// GPU timestamps per render pass in the log (diagnostic).
     @Published var gpuPassTiming: Bool { didSet { save(gpuPassTiming, "gpuPassTiming") } }
+    /// Diagnostic: leaves out one group of draws after another, see AZConfiguration.
+    @Published var gpuCostProbe: Bool { didSet { save(gpuCostProbe, "gpuCostProbe") } }
+    /// Diagnostic: the 3D picture shifts by less than a pixel each frame (for a temporal scaler).
+    @Published var temporalJitter: Bool { didSet { save(temporalJitter, "temporalJitter") } }
     /// Writes the most used shaders to Neroli/shader_dump (diagnostic).
     @Published var dumpShaders: Bool { didSet { save(dumpShaders, "dumpShaders") } }
     @Published var hiddenSurfaceRemoval: Bool {
         didSet { save(hiddenSurfaceRemoval, "hiddenSurfaceRemoval") }
     }
+    /// Lit draws throw away pixels before the lighting (alpha test, invisible blended pixels).
+    @Published var earlyDiscard: Bool { didSet { save(earlyDiscard, "earlyDiscard") } }
     @Published var textureCompression: TextureCompressionOption {
         didSet { save(textureCompression.rawValue, "textureCompression") }
     }
@@ -484,6 +513,14 @@ final class AppSettings: ObservableObject {
     init() {
         let d = UserDefaults.standard
         func value<T>(_ key: String, _ fallback: T) -> T { d.object(forKey: key) as? T ?? fallback }
+        // Once: settings that became on by default are turned on where they were saved off.
+        if !d.bool(forKey: "defaultsOnV2") {
+            for key in ["fastmem", "jitWarmup", "earlyDiscard", "deferClears"] {
+                d.set(true, forKey: key)
+            }
+            d.removeObject(forKey: "vertexWBufferDepth")
+            d.set(true, forKey: "defaultsOnV2")
+        }
 
         libraryStyle = LibraryStyle(rawValue: value("libraryStyle", LibraryStyle.grid.rawValue)) ?? .grid
         showPerformanceOverlay = value("showPerformanceOverlay", false)
@@ -503,6 +540,7 @@ final class AppSettings: ObservableObject {
         useMotion = value("useMotion", true)
 
         cpuJIT = value("cpuJIT", true)
+        fastmem = value("fastmem", true)
         jitWarmup = value("jitWarmup", true)
         preloadGame = value("preloadGame", false)
         preloadGameCompressed = value("preloadGameCompressed", false)
@@ -538,6 +576,12 @@ final class AppSettings: ObservableObject {
         frameGenerationBuffer = value("frameGenerationBuffer", false)
         frameGenerationDisplayPaced = value("frameGenerationDisplayPaced", false)
         frameGenerationMetalFX = value("frameGenerationMetalFX", false)
+        frameGenerationFlow = value("frameGenerationFlow", false)
+        frameGenerationDepth = value("frameGenerationDepth", false)
+        gameMotion = value("gameMotion", false)
+        temporalAA = value("temporalAA", false)
+        taaSharpness = value("taaSharpness", 50)
+        showGameMotion = value("showGameMotion", false)
         frameGenerationAllGames = value("frameGenerationAllGames", false)
         shaderWaitMs = value("shaderWaitMs", 2)
         fastShaderMath = value("fastShaderMath", true)
@@ -554,11 +598,15 @@ final class AppSettings: ObservableObject {
         texturePool = value("texturePool", true)
         fastDepthReadback = value("fastDepthReadback", true)
         hiddenSurfaceRemoval = value("hiddenSurfaceRemoval", true)
+        earlyDiscard = value("earlyDiscard", true)
         drawOptimizations = value("drawOptimizations", true)
+        deferClears = value("deferClears", true)
         fastWBufferDepth = value("fastWBufferDepth", true)
         antiAliasing = value("antiAliasing", 0)
         waitForGPU = value("waitForGPU", true)
         gpuPassTiming = value("gpuPassTiming", false)
+        gpuCostProbe = value("gpuCostProbe", false)
+        temporalJitter = value("temporalJitter", false)
         dumpShaders = value("dumpShaders", false)
         textureCompression = TextureCompressionOption(rawValue: value("textureCompression", 0)) ?? .off
         anisotropy = value("anisotropy", 1)
@@ -689,6 +737,7 @@ final class AppSettings: ObservableObject {
         config.stereoDepth = stereoDepth
         config.swapEyes3D = swapEyes3D
         config.useCPUJIT = cpuJIT
+        config.fastmem = fastmem
         config.jitWarmup = jitWarmup
         config.preloadGame = preloadGame
         config.preloadGameCompressed = preloadGameCompressed
@@ -710,6 +759,12 @@ final class AppSettings: ObservableObject {
         config.frameGenerationBuffer = frameGenerationBuffer
         config.frameGenerationDisplayPaced = frameGenerationDisplayPaced
         config.frameGenerationMetalFX = frameGenerationMetalFX
+        config.frameGenerationFlow = frameGenerationFlow
+        config.frameGenerationDepth = frameGenerationDepth
+        config.gameMotion = gameMotion
+        config.temporalAA = temporalAA
+        config.taaSharpness = taaSharpness
+        config.showGameMotion = showGameMotion
         // The rate the display really runs at: the one chosen in the settings (never above what the
         // screen can do), or the fastest the screen can do with Automatic. The renderer paces
         // frames to its refreshes and decides from it whether 60 FPS games can be interpolated.
@@ -737,11 +792,15 @@ final class AppSettings: ObservableObject {
         config.texturePool = texturePool
         config.fastDepthReadback = fastDepthReadback
         config.hiddenSurfaceRemoval = hiddenSurfaceRemoval
+        config.earlyDiscard = earlyDiscard
         config.drawOptimizations = drawOptimizations
+        config.deferClears = deferClears
         config.fastWBufferDepth = fastWBufferDepth
         config.antiAliasing = antiAliasing
         config.waitForGPU = waitForGPU
         config.gpuPassTiming = gpuPassTiming
+        config.gpuCostProbe = gpuCostProbe
+        config.temporalJitter = temporalJitter
         config.dumpShaders = dumpShaders
         config.textureCompression = textureCompression.rawValue
         config.anisotropy = anisotropy

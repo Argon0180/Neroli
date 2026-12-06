@@ -22,6 +22,7 @@
 #include "core/gdbstub/gdbstub.h"
 #endif
 #include "core/hle/kernel/svc.h"
+#include "core/fastmem_arena.h"
 #include "core/memory.h"
 
 #ifndef SIGILL
@@ -202,6 +203,9 @@ void ARM_Dynarmic::Run() {
     if (break_flag) [[unlikely]] {
         return;
     }
+    if (current_page_table) {
+        memory.SyncFastmem(*current_page_table);
+    }
 
     jit->Run();
 }
@@ -209,6 +213,9 @@ void ARM_Dynarmic::Run() {
 void ARM_Dynarmic::Step() {
     if (break_flag) [[unlikely]] {
         return;
+    }
+    if (current_page_table) {
+        memory.SyncFastmem(*current_page_table);
     }
 
     jit->Step();
@@ -369,6 +376,12 @@ std::unique_ptr<Dynarmic::A32::Jit> ARM_Dynarmic::MakeJit() {
     config.callbacks = cb.get();
     if (current_page_table) {
         config.page_table = &current_page_table->GetPointerArray();
+        // Fastmem: loads and stores straight into the guest's address space as host memory,
+        // the page table only for the blocks whose accesses fault there (see FastmemArena).
+        if (Memory::FastmemArena* arena = memory.GetFastmemArena(*current_page_table)) {
+            config.fastmem_pointer = reinterpret_cast<uintptr_t>(arena->Base());
+            config.recompile_on_fastmem_failure = true;
+        }
     }
     config.coprocessors[15] = std::make_shared<DynarmicCP15>(cp15_state);
     config.define_unpredictable_behaviour = true;

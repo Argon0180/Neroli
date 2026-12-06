@@ -238,7 +238,8 @@ std::string RandomVertexShader(std::mt19937& rng, int index) {
     const u32 bools_mask = index % 2 == 0 ? MSL::BoolUniformsTested(setup->GetProgramCode()) : 0u;
     return MSL::GenerateVertexShader(*setup, config, index % 3 != 0, index % 4 != 0, index % 5 < 2,
                                      index % 7 < 3, bools_mask,
-                                     static_cast<u32>(rng()) & bools_mask);
+                                     static_cast<u32>(rng()) & bools_mask,
+                                     /*motion=*/index % 3 == 1);
 }
 
 } // Anonymous namespace
@@ -266,6 +267,7 @@ int main(int argc, char** argv) {
     Write(out_dir, "vs_trivial_clip.metal", MSL::GenerateTrivialVertexShader(true));
     Write(out_dir, "vs_trivial_half.metal", MSL::GenerateTrivialVertexShader(false, true));
     Write(out_dir, "vs_trivial_clip_half.metal", MSL::GenerateTrivialVertexShader(true, true));
+    Write(out_dir, "vs_trivial_motion.metal", MSL::GenerateTrivialVertexShader(true, false, true));
 
     // Random register states exercise most of the generator branches.
     std::mt19937 rng{1234};
@@ -304,6 +306,12 @@ int main(int argc, char** argv) {
         // Conservative W-buffer depth, depth(less) or depth(greater) (used with W-buffering).
         metal_config.conservative_w_depth = static_cast<u8>(rng() % 3);
         metal_config.hardware_lod = (rng() % 2) == 0;
+        // Lit blended draws that throw away pixels without alpha before the lighting.
+        metal_config.skip_transparent = (rng() % 2) == 0;
+        // The game's motion vectors as a second output, from the vertex shader or zero.
+        metal_config.motion_output = static_cast<u8>(rng() % 4);
+        metal_config.motion_contribution = static_cast<u8>(rng() % 5);
+        metal_config.motion_untested = (rng() % 2) == 0;
 
         Write(out_dir, "fs_random_" + std::to_string(i) + ".metal",
               MSL::GenerateFragmentShader(config, user, profile, metal_config));

@@ -34,9 +34,25 @@ enum VSBuffer : u32 {
     VS_BUFFER_VERTEX_LAYOUT = 2, ///< VSVertexLayout (hardware vertex shaders)
     VS_BUFFER_VERTEX_DATA = 3,   ///< Raw PICA vertex and index data (hardware vertex shaders)
     VS_BUFFER_DEPTH = 4,         ///< VSDepthData
+    /// float4: half the viewport's width and height and its center, in pixels of the render
+    /// target (the motion vertex shader of the game's motion vectors).
+    VS_BUFFER_MOTION_VIEWPORT = 5,
+    /// The hardware vertex shaders with the game's motion vectors: VSHardwareMotion at
+    /// VS_BUFFER_MOTION_VIEWPORT, and the buffer of clip positions they write and read.
+    VS_BUFFER_MOTION_POSITIONS = 6,
     /// Vertex buffers are placed after the uniform buffers in the argument table.
     VS_BUFFER_VERTEX_BASE = 16,
+    /// The clip positions the vertices of a software vertex draw had in the frame before
+    /// (float4 each, attribute 8), for the game's motion vectors.
+    VS_BUFFER_VERTEX_PREVIOUS = 17,
 };
+
+/// The motion flat 2D over the picture writes instead of its own (MetalFSConfig::motion_output
+/// 3): far beyond any real motion, so frame generation tells it apart (more than
+/// MOTION_OVERLAY_THRESHOLD, also after MSAA averages it with the other samples of a pixel), and
+/// shows the real frame there.
+constexpr float MOTION_OVERLAY_MARK = 60000.0f;
+constexpr float MOTION_OVERLAY_THRESHOLD = 10000.0f;
 
 /// Fragment stage buffer indices.
 enum FSBuffer : u32 {
@@ -117,12 +133,45 @@ struct MetalFSConfig {
     /// and promises the GPU on which side of the rasterized depth it is so hidden fragments can be
     /// rejected before shading.
     u8 conservative_w_depth = 0;
+    /// The draw blends so that a pixel with an alpha of 0 leaves the framebuffer as it was
+    /// (source factor "source alpha", destination factor "one minus source alpha" or "one", both
+    /// adding) and writes neither depth nor stencil: a lit draw then computes the alpha before
+    /// the lighting and throws such pixels away without lighting them.
+    bool skip_transparent = false;
+    /// The combiners' alpha and the alpha test once before the lighting, when the alpha does not
+    /// need it (WriteEarlyAlphaTest); with skip_transparent also the test for an alpha of 0.
+    bool early_discard = true;
     /// 2D textures are sampled with the GPU's own level of detail (from the screen-space
     /// derivatives, plus the PICA LOD bias) instead of the PICA formula computed in the shader
     /// and passed as an explicit level. An explicit level turns off the sampler's anisotropic
     /// filtering, so this is set while anisotropic filtering is on. The GPU's formula can pick a
     /// slightly different mip level than the PICA's on surfaces seen at an angle.
     bool hardware_lod = false;
+    /// The game's motion vectors as a second output ([[color(1)]], RG16Float, in pixels of the
+    /// render target from the pixel to where it was), for frame
+    /// generation: 0 none, 1 from the two positions the vertex shader passes on (the software
+    /// vertex path, GenerateTrivialVertexShader with motion), 2 zero (draws without them, into a
+    /// pass that has the output), 3 a layer over the picture (drawn after the 3D scene without
+    /// writing depth: text, menus, HUDs, glows, sprites). Each pixel of a layer decides: flat 2D
+    /// (its w is 1, see motion_untested) writes the 2D mark (MOTION_OVERLAY_MARK, for the
+    /// per-pixel 2D mask of frame generation) where it shows, 3D writes its own motion where it
+    /// is mostly opaque, and
+    /// elsewhere the motion of what is behind it stays. The output is a float4 whose w (0 or 1)
+    /// the motion attachment blends with, so a pixel can leave it as it is. The attachment is
+    /// RGBA16Float: z is 1 + the depth of a layer where it wrote its own motion (it writes no
+    /// depth into the depth buffer; frame generation's depth takes it from there), else 0.
+    u8 motion_output = 0;
+    /// With motion_output 3, how much a pixel shows by its color (the draw's blending):
+    /// 0 its alpha (source alpha, and blending not otherwise known), 1 its brightest color
+    /// channel (added), 2 the larger of those (premultiplied), 3 always fully, 4 its brightest
+    /// color channel times its alpha (added by its alpha).
+    u8 motion_contribution = 0;
+    /// With motion_output 3, the draw has no depth test (drawn over everything): a pixel is also
+    /// flat 2D where its w is the same over the whole triangle (drawn facing the screen with an
+    /// orthographic projection whose w is not 1), it mostly covers what is behind it and it stays
+    /// in place on the screen (a sprite facing the camera is like that only at its core). A
+    /// depth-tested layer is flat only with a w of 1.
+    bool motion_untested = false;
 };
 
 /// MSL of FixQuaternion(float4 interpolated, float3 barycentric), which corrects opposite
@@ -140,7 +189,14 @@ struct VSDepthData {
     /// W-buffering (MetalFSConfig::conservative_w_depth): the clip space Z is that depth times w,
     /// so the rasterized depth is the W-buffer depth at each vertex.
     u32 w_buffer;
+    /// Temporal jitter: a shift of less than a pixel of the whole 3D picture, another each frame,
+    /// in normalized device coordinates (x right, y up), added to the clip position times w. The
+    /// positions kept for the game's motion vectors stay without it, and the motion the fragment
+    /// shader writes leaves it out (the vertex shader shifts motion_before by as much).
+    float jitter_x;
+    float jitter_y;
 };
+static_assert(sizeof(VSDepthData) == 24, "VSDepthData must match VSDepth in the generated MSL");
 
 /**
  * Where the hardware vertex shader finds one PICA vertex shader input register. The vertex data is
@@ -199,6 +255,29 @@ struct VSVertexLayout {
 static_assert(sizeof(VSVertexLayout) == 544, "VSVertexLayout must match the MSL structure");
 
 /**
+ * The game's motion vectors of a hardware vertex shader draw (VS_BUFFER_MOTION_VIEWPORT). Its
+ * vertices write their clip positions to VS_BUFFER_MOTION_POSITIONS (from `write_offset`, one
+ * float4 per PICA vertex index from VSVertexLayout::vertex_min), and the same draw of the next
+ * frame reads them there as the positions of the frame before. Must match HardwareMotion in the
+ * generated MSL.
+ */
+struct VSHardwareMotion {
+    /// Half the viewport's width and height and its center, in pixels of the render target.
+    Common::Vec4f viewport;
+    u32 write_offset; ///< In float4s
+    u32 read_offset;  ///< In float4s
+    u32 flags;        ///< VS_MOTION_WRITE | VS_MOTION_READ | VS_MOTION_NONE
+    u32 count;        ///< Vertex indices of the draw, vertex_max - vertex_min + 1
+};
+static_assert(sizeof(VSHardwareMotion) == 32, "VSHardwareMotion must match the MSL structure");
+
+constexpr u32 VS_MOTION_WRITE = 1;
+constexpr u32 VS_MOTION_READ = 2;
+/// The draw's own motion is not known (the motion_before it passes on is zero): a layer over the
+/// picture (MetalFSConfig::motion_output 3) keeps the motion behind it, others get none.
+constexpr u32 VS_MOTION_NONE = 4;
+
+/**
  * Generates a hardware vertex shader from the PICA vertex shader program. Returns an empty string
  * if the program cannot be translated, in which case the draw must use the software path.
  */
@@ -206,10 +285,13 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
                                  bool use_clip_planes, bool sanitize_mul,
                                  bool half_interpolants = false,
                                  bool fragment_quaternion_fix = false, u32 fixed_bools_mask = 0,
-                                 u32 fixed_bools = 0);
+                                 u32 fixed_bools = 0, bool motion = false);
 
 /// Returns the vertex shader used by the software (CPU) vertex processing path.
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants = false);
+/// With `motion`, the vertices also take the clip position they had in the frame before
+/// (VS_BUFFER_VERTEX_PREVIOUS) and pass both on for the game's motion vectors.
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants = false,
+                                        bool motion = false);
 
 /**
  * Generates the MSL fragment shader program source code for the current Pica state.

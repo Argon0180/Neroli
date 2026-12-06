@@ -28,4 +28,8 @@ std::vector<SaveStateInfo> ListSaveStates(u64 program_id, u64 movie_id);
 
 SaveStateInfo GetSaveStateInfo(u64 program_id, u64 movie_id, u32 slot);
 
+/// Waits until every save state being compressed and written in the background is on storage.
+/// Loading or listing states and shutting down do this first.
+void WaitForSaveStateWrites();
+
 } // namespace Core

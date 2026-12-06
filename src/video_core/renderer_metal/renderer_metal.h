@@ -40,6 +40,10 @@ enum class UpscalerMode : int {
     /// MetalFX spatial upscaling: each screen is rendered at the game's internal resolution and
     /// scaled to its size on the display by the GPU's upscaler. Applies from the next frame.
     Spatial = 1,
+    /// MetalFX temporal upscaling of the top screen's 3D (with the game's motion and depth, and
+    /// the picture jittered from frame to frame: temporal anti-aliasing at the size the screen is
+    /// shown at); the other screens, and the top one without the game's motion, as Spatial.
+    Temporal = 2,
 };
 
 void SetUpscalerMode(UpscalerMode mode);
@@ -124,6 +128,10 @@ struct QualityOptions {
     /// Map the depth in the vertex shader so fragment shaders do not write it, which keeps the
     /// hidden surface removal of Apple GPUs working (not for W-buffering).
     bool vertex_depth = false;
+    /// Lit draws that throw pixels away (alpha test, or blending where an alpha of 0 changes
+    /// nothing) compute the alpha before the lighting and throw those pixels away unlit
+    /// (MetalFSConfig::early_discard).
+    bool early_discard = true;
     /// W-buffered draws keep the GPU's early depth test: the vertices go to their exact W-buffer
     /// depth and the fragment shader writes the exact depth with a conservative output, see
     /// MSL::MetalFSConfig::conservative_w_depth. Experimental: an unusual projection could hide
@@ -133,6 +141,10 @@ struct QualityOptions {
     /// scissor test inside the box as the GPU scissor rectangle, and blending that keeps the
     /// source color drawn unblended. Off draws as before they existed.
     bool draw_optimizations = true;
+    /// A clear of a texture that the game's next pass does not draw into waits for a pass that
+    /// does (it becomes that pass's load action) instead of being a pass of its own and ending
+    /// the active one; it is done first when anything reads the texture (Scheduler::EndEncoding).
+    bool defer_clears = false;
     /// Waits each frame until the GPU finished the previous one, so the emulation is never more
     /// than a frame ahead of the GPU. Off lets it run further ahead (Azahar's default on other
     /// renderers since its frames-ahead limit became optional).
@@ -143,6 +155,10 @@ struct QualityOptions {
     /// Keeps the MSL source of the programs and writes the most used ones to
     /// shader_dump/<title id>/ every 10 seconds or so, to study the generated code.
     bool dump_shaders = false;
+    /// Diagnostic: every 3 seconds the rasterizer leaves out another group of draws (alpha-tested,
+    /// blended, lit, then each of the most used fragment shaders) and logs which, so the GPU time
+    /// in the log shows what each costs. Things disappear from the screen while it runs.
+    bool cost_probe = false;
     /// Texture combiners in half precision.
     bool fast_color = false;
     /// Fast versions of the math functions in fragment shaders, without fast math's assumptions
@@ -207,6 +223,30 @@ struct QualityOptions {
     bool present_every_refresh = false;
     /// Frame generation with MetalFX's own frame interpolator instead of VideoToolbox's.
     bool frame_generation_metalfx = false;
+    /// MetalFX interpolation gets motion vectors from an optical flow pass over the two real
+    /// frames instead of a texture of zeros.
+    bool frame_generation_flow = false;
+    /// MetalFX interpolation gets the game's depth buffer for the top screen (saved when the game
+    /// copies its picture out) instead of a texture of one value.
+    bool frame_generation_depth = false;
+    /// The game's motion vectors: the 3D scene's passes get a motion attachment that the software
+    /// vertex path (Hardware Shaders off) writes from the positions of the frame before.
+    bool game_motion = false;
+    /// Diagnostic: the game's motion vectors drawn over the top screen as colors.
+    bool motion_view = false;
+    /// Temporal jitter: the 3D picture shifts by less than a pixel each frame (another place of
+    /// a sequence of 8), as a temporal scaler needs it. The game's motion vectors leave it out.
+    /// Alone it makes the picture tremble; a test until the temporal scaler uses it.
+    bool temporal_jitter = false;
+    /// Temporal anti-aliasing of the top screen with a MetalFX temporal scaler at 1:1, from the
+    /// jittered picture, the game's depth and motion (needs game_motion and temporal_jitter).
+    bool temporal_aa = false;
+    /// Diagnostic: the share of the jitter (how far the picture moved, in its pixels) temporal
+    /// anti-aliasing gives MetalFX, in percent (100 as it is, negative turned around, 0 none).
+    int temporal_aa_jitter_percent = 100;
+    /// Sharpening of temporal anti-aliasing's output (contrast adaptive, before the 2D is put
+    /// back), in percent: 0 off. MetalFX's temporal scaler at 1:1 comes out soft.
+    int temporal_aa_sharpness = 50;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.
@@ -216,6 +256,11 @@ struct QualityOptions {
 };
 void SetQualityOptions(const QualityOptions& options);
 const QualityOptions& GetQualityOptions();
+
+/// Whether MetalFX frame interpolation asked for the game's depth in the last second: the
+/// rasterizer saves it only then (QualityOptions::frame_generation_depth alone is the setting,
+/// also while frame generation is off or made by VideoToolbox).
+bool FrameGenerationDepthInUse();
 
 /// Averages per presented frame since the previous call.
 struct FrameStats {
@@ -235,6 +280,7 @@ struct FrameStats {
     double present_jitter_ms = 0.0;   ///< Standard deviation of that time
     double fg_ms = 0.0;      ///< GPU time per made frame (frame generation)
     double fg_made = 0.0;    ///< Frames made in the interval
+    double fg_made_vt = 0.0; ///< Of those, made by VideoToolbox (the others by MetalFX)
     double fg_skipped = 0.0; ///< Frames not made because the previous one was still being made
     double present_late = 0.0;        ///< Frames shown clearly later than the frame time, per second
     /// Where frames land within a display refresh (ms after their due time, mean) and how

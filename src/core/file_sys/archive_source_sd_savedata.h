@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "common/file_util.h"
 #include <memory>
 #include <string>
 #include <boost/serialization/export.hpp>
@@ -51,7 +52,7 @@ private:
     template <class Archive>
     void serialize(Archive& ar, const unsigned int) {
         ar& boost::serialization::base_object<ArticCacheProvider>(*this);
-        ar & mount_point;
+        ar& FileUtil::Path::make(mount_point);
     }
     friend class boost::serialization::access;
 };

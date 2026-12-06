@@ -24,6 +24,8 @@ final class EmulationSession: ObservableObject {
     @Published private(set) var stallMs: Double = 0
     @Published private(set) var paceJitterMs: Double = 0
     @Published private(set) var draws: Double = 0
+    @Published private(set) var ramUsedMB: Double = 0
+    @Published private(set) var ramFreeMB: Double = 0
     /// The software keyboard of the running game, while it waits for text.
     @Published var keyboardRequest: AZKeyboardRequest?
     /// The Mii selector of the running game, while it waits for a choice.
@@ -284,6 +286,9 @@ final class EmulationSession: ObservableObject {
                     self.setIfChanged(\.stallMs, AZEmulator.shared.stallMilliseconds)
                     self.setIfChanged(\.paceJitterMs, AZEmulator.shared.paceJitterMilliseconds)
                     self.setIfChanged(\.draws, AZEmulator.shared.drawsPerFrame)
+                    // Whole MiB, so a change of a few pages does not redraw the overlay
+                    self.setIfChanged(\.ramUsedMB, AZEmulator.shared.memoryUsedMegabytes.rounded())
+                    self.setIfChanged(\.ramFreeMB, AZEmulator.shared.memoryAvailableMegabytes.rounded())
                 }
                 let progress = AZEmulator.shared.shaderBuildProgress
                 self.setIfChanged(\.shaderBuildProgress, progress >= 0 ? progress : nil)

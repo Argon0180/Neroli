@@ -478,6 +478,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     loader/ncch.h
     loader/smdh.cpp
     loader/smdh.h
+    fastmem_arena.cpp
+    fastmem_arena.h
     memory.cpp
     memory.h
     movie.cpp
@@ -569,6 +571,14 @@ endif()
 # fall back to DynCom when the JIT is off.
 if (NOT MSVC)
     target_compile_definitions(citra_core PUBLIC HAVE_FASTINTERP)
+    # Dispatch by tail calls ([[clang::musttail]]: one function per opcode, the hot state in the
+    # argument registers) instead of one very large function with computed gotos. Same handler
+    # bodies either way. Needs Clang.
+    option(FASTINTERP_MUSTTAIL "FastInterp: dispatch by tail calls (Clang)" ON)
+    if (FASTINTERP_MUSTTAIL AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        target_compile_definitions(citra_core PRIVATE FASTINTERP_MUSTTAIL=1)
+        message(STATUS "FastInterp: tail-call dispatch")
+    endif()
     target_sources(citra_core PRIVATE
         arm/fastinterp/fastinterp.cpp
         arm/fastinterp/fastinterp.h

@@ -13,6 +13,7 @@ struct EmulationView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showingMenu = false
+    @State private var confirmingRestart = false
     @State private var controllerVisible = true
     /// Keeps the on-screen controller up although a physical one is connected (until it changes).
     @State private var showDespiteHardware = false
@@ -279,7 +280,8 @@ struct EmulationView: View {
                         PerformanceOverlay(fps: session.fps, displayFps: session.displayFps,
                                            speed: session.speed, gpuMs: session.gpuMs,
                                            stallMs: session.stallMs, draws: session.draws,
-                                           paceJitterMs: session.paceJitterMs)
+                                           paceJitterMs: session.paceJitterMs,
+                                           ramUsedMB: session.ramUsedMB, ramFreeMB: session.ramFreeMB)
                     }
                     Spacer()
                 }
@@ -304,6 +306,16 @@ struct EmulationView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .nextScreenLayout)) { _ in
             cycleLayout()
+        }
+        .confirmationDialog("Restart the game?", isPresented: $confirmingRestart,
+                            titleVisibility: .visible) {
+            Button("Restart", role: .destructive) {
+                session.restartCurrentGame(settings: settings)
+            }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The game starts over from the beginning. Progress since your last save, in the "
+                + "game or a save state, is lost.")
         }
         .alert("Save Screen Layout", isPresented: $savingLayout) {
             TextField("Name", text: $layoutName)
@@ -369,6 +381,9 @@ extension EmulationView {
         add("amiibo", "Amiibo", "figure.stand") { showingAmiibo = true }
         add("multiplayer", "Multiplayer", "person.2") { showingMultiplayer = true }
         add("movies", "Movies", "film") { showingMovies = true }
+        add("restart", "Restart", "arrow.counterclockwise", isDestructive: true) {
+            confirmingRestart = true
+        }
         add("stop", "Stop", "stop.circle", isDestructive: true) { session.stop() }
         return actions
     }
@@ -388,7 +403,7 @@ extension EmulationView {
     /// multiplayer room is not part of it: the others in the room keep playing.
     fileprivate var menuVisible: Bool {
         showingMenu || showingSaveStates || showingLoadStates || showingCheats || showingAmiibo
-            || showingMovies || showingGameSettings || editingLayout
+            || showingMovies || showingGameSettings || editingLayout || confirmingRestart
     }
 
     /// Pauses the game while the menu is up and runs it again when it is gone.
@@ -477,6 +492,9 @@ private struct PerformanceOverlay: View {
     let stallMs: Double
     let draws: Double
     let paceJitterMs: Double
+    /// The app's memory footprint and what iOS still lets it use, in MiB
+    let ramUsedMB: Double
+    let ramFreeMB: Double
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -492,6 +510,7 @@ private struct PerformanceOverlay: View {
             Text(String(format: "Wait %.1f ms", stallMs))
             Text(String(format: "Pace ±%.1f ms", paceJitterMs))
             Text(String(format: "Draws %.0f", draws))
+            Text("RAM \(Self.megabytes(ramUsedMB)) (\(Self.megabytes(ramFreeMB)) free)")
         }
         .font(.system(size: 11, weight: .semibold, design: .monospaced))
         .foregroundStyle(.white)
@@ -499,5 +518,10 @@ private struct PerformanceOverlay: View {
         .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
         .padding(.top, 8)
         .allowsHitTesting(false)
+    }
+
+    /// 850 MB, 1.42 GB
+    private static func megabytes(_ mb: Double) -> String {
+        mb >= 1000 ? String(format: "%.2f GB", mb / 1024) : String(format: "%.0f MB", mb)
     }
 }

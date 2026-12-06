@@ -1,0 +1,172 @@
+diff --git a/src/dynarmic/backend/arm64/a32_address_space.cpp b/src/dynarmic/backend/arm64/a32_address_space.cpp
+index bbdf925..47be180 100644
+--- a/src/dynarmic/backend/arm64/a32_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a32_address_space.cpp
+@@ -156,7 +156,7 @@ static void* EmitExclusiveWriteCallTrampoline(oaknut::CodeGenerator& code, const
+ }
+ 
+ A32AddressSpace::A32AddressSpace(const A32::UserConfig& conf)
+-        : AddressSpace(conf.code_cache_size)
++        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value())
+         , conf(conf) {
+     EmitPrelude();
+ }
+diff --git a/src/dynarmic/backend/arm64/a64_address_space.cpp b/src/dynarmic/backend/arm64/a64_address_space.cpp
+index d4fe9a9..ea6a709 100644
+--- a/src/dynarmic/backend/arm64/a64_address_space.cpp
++++ b/src/dynarmic/backend/arm64/a64_address_space.cpp
+@@ -322,7 +322,7 @@ static void* EmitExclusiveWrite128CallTrampoline(oaknut::CodeGenerator& code, co
+ }
+ 
+ A64AddressSpace::A64AddressSpace(const A64::UserConfig& conf)
+-        : AddressSpace(conf.code_cache_size)
++        : AddressSpace(conf.code_cache_size, conf.fastmem_pointer.has_value())
+         , conf(conf) {
+     EmitPrelude();
+ }
+diff --git a/src/dynarmic/backend/arm64/address_space.cpp b/src/dynarmic/backend/arm64/address_space.cpp
+index 7528836..5d27dac 100644
+--- a/src/dynarmic/backend/arm64/address_space.cpp
++++ b/src/dynarmic/backend/arm64/address_space.cpp
+@@ -31,17 +31,19 @@ void (*g_cache_clear_hook)(int full, std::uint64_t used, std::uint64_t size) = n
+ 
+ namespace Dynarmic::Backend::Arm64 {
+ 
+-AddressSpace::AddressSpace(size_t code_cache_size)
++AddressSpace::AddressSpace(size_t code_cache_size, bool fastmem)
+         : code_cache_size(code_cache_size)
+         , mem(code_cache_size)
+         , code(mem.wptr(), mem.ptr())
+         , fastmem_manager(exception_handler) {
+     ASSERT_MSG(code_cache_size <= 128 * 1024 * 1024, "code_cache_size > 128 MiB not currently supported");
+ 
+-    exception_handler.Register(mem, code_cache_size);
+-    exception_handler.SetFastmemCallback([this](u64 host_pc) {
+-        return FastmemCallback(host_pc);
+-    });
++    if (fastmem) {
++        exception_handler.Register(mem, code_cache_size);
++        exception_handler.SetFastmemCallback([this](u64 host_pc) {
++            return FastmemCallback(host_pc);
++        });
++    }
+ }
+ 
+ AddressSpace::~AddressSpace() = default;
+diff --git a/src/dynarmic/backend/arm64/address_space.h b/src/dynarmic/backend/arm64/address_space.h
+index d7d317c..c98a9b4 100644
+--- a/src/dynarmic/backend/arm64/address_space.h
++++ b/src/dynarmic/backend/arm64/address_space.h
+@@ -24,7 +24,9 @@ namespace Dynarmic::Backend::Arm64 {
+ 
+ class AddressSpace {
+ public:
+-    explicit AddressSpace(size_t code_cache_size);
++    /// fastmem: the faults of fastmem accesses are caught (an exception handler is registered
++    /// for the code). Without it no handler is set up, as without fastmem none is needed.
++    explicit AddressSpace(size_t code_cache_size, bool fastmem = false);
+     virtual ~AddressSpace();
+ 
+     virtual IR::Block GenerateIR(IR::LocationDescriptor) const = 0;
+diff --git a/src/dynarmic/backend/exception_handler_generic.cpp b/src/dynarmic/backend/exception_handler_generic.cpp
+index ad7df25..fc00d36 100644
+--- a/src/dynarmic/backend/exception_handler_generic.cpp
++++ b/src/dynarmic/backend/exception_handler_generic.cpp
+@@ -5,6 +5,11 @@
+ 
+ #include "dynarmic/backend/exception_handler.h"
+ 
++namespace Dynarmic {
++/// Azahar: see exception_handler_macos.cpp. -2: this build has no exception handler (no fastmem).
++int g_fastmem_handler_state = -2;
++}  // namespace Dynarmic
++
+ namespace Dynarmic::Backend {
+ 
+ struct ExceptionHandler::Impl final {
+diff --git a/src/dynarmic/backend/exception_handler_macos.cpp b/src/dynarmic/backend/exception_handler_macos.cpp
+index bac8d9c..7b16a75 100644
+--- a/src/dynarmic/backend/exception_handler_macos.cpp
++++ b/src/dynarmic/backend/exception_handler_macos.cpp
+@@ -46,6 +46,12 @@ using dynarmic_thread_state_t = arm_thread_state64_t;
+ 
+ #endif
+ 
++namespace Dynarmic {
++/// Azahar: the state of the exception handler that fastmem needs, for the log. 0 not set up (no
++/// JIT with fastmem yet), 1 running, -1 it could not be set up (fastmem is off).
++int g_fastmem_handler_state = 0;
++}  // namespace Dynarmic
++
+ namespace Dynarmic::Backend {
+ 
+ namespace {
+@@ -79,13 +85,24 @@ private:
+     std::mutex code_block_infos_mutex;
+ 
+     std::thread thread;
+-    mach_port_t server_port;
++    mach_port_t server_port = MACH_PORT_NULL;
++
++public:
++    bool ok = false; ///< Set up and receiving exceptions
++private:
+ 
+     void MessagePump();
+ };
+ 
+ MachHandler::MachHandler() {
+-#define KCHECK(x) ASSERT_MSG((x) == KERN_SUCCESS, "dynarmic: macOS MachHandler: init failure at {}", #x)
++    // A failure leaves the handler unusable (ok false) instead of aborting: on iOS the JIT then
++    // runs without fastmem (SupportsFastmem false).
++#define KCHECK(x)                                                                                 \
++    if ((x) != KERN_SUCCESS) {                                                                    \
++        fmt::print(stderr, "dynarmic: macOS MachHandler: init failure at {}\n", #x);              \
++        g_fastmem_handler_state = -1;                                                             \
++        return;                                                                                   \
++    }
+ 
+     KCHECK(mach_port_allocate(mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_port));
+     KCHECK(mach_port_insert_right(mach_task_self(), server_port, server_port, MACH_MSG_TYPE_MAKE_SEND));
+@@ -93,16 +110,22 @@ MachHandler::MachHandler() {
+ 
+     // The below doesn't actually work, and I'm not sure why; since this doesn't work we'll have a spurious error message upon shutdown.
+     mach_port_t prev;
+-    KCHECK(mach_port_request_notification(mach_task_self(), server_port, MACH_NOTIFY_PORT_DESTROYED, 0, server_port, MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev));
++    if (mach_port_request_notification(mach_task_self(), server_port, MACH_NOTIFY_PORT_DESTROYED, 0, server_port, MACH_MSG_TYPE_MAKE_SEND_ONCE, &prev) != KERN_SUCCESS) {
++        fmt::print(stderr, "dynarmic: macOS MachHandler: no port destroyed notification\n");
++    }
+ 
+ #undef KCHECK
++    ok = true;
++    g_fastmem_handler_state = 1;
+ 
+     thread = std::thread(&MachHandler::MessagePump, this);
+     thread.detach();
+ }
+ 
+ MachHandler::~MachHandler() {
+-    mach_port_deallocate(mach_task_self(), server_port);
++    if (server_port != MACH_PORT_NULL) {
++        mach_port_deallocate(mach_task_self(), server_port);
++    }
+ }
+ 
+ void MachHandler::MessagePump() {
+@@ -283,11 +306,14 @@ void ExceptionHandler::Register(oaknut::CodeBlock& mem, std::size_t size) {
+ #endif
+ 
+ bool ExceptionHandler::SupportsFastmem() const noexcept {
+-    return static_cast<bool>(impl);
++    // The handler is made (Register) before any code is emitted, on the same thread.
++    return static_cast<bool>(impl) && mach_handler && mach_handler->ok;
+ }
+ 
+ void ExceptionHandler::SetFastmemCallback(std::function<FakeCall(u64)> cb) {
+-    impl->SetCallback(cb);
++    if (impl) {
++        impl->SetCallback(cb);
++    }
+ }
+ 
+ }  // namespace Dynarmic::Backend

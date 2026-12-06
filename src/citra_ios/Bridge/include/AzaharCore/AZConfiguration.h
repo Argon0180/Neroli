@@ -30,6 +30,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 
 // CPU
 @property(nonatomic) BOOL useCPUJIT;
+/// With the CPU JIT: the game's memory is reached directly at its own addresses (one host
+/// instruction for most loads and stores) instead of through the page table (fastmem).
+@property(nonatomic) BOOL fastmem;
 /// With the CPU JIT: the blocks of game code compiled in earlier runs of a game are compiled
 /// ahead of time, while the game waits for the next frame, instead of when it first needs them.
 @property(nonatomic) BOOL jitWarmup;
@@ -48,7 +51,8 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) NSInteger resolutionFactor;
 @property(nonatomic) BOOL linearFiltering;
 @property(nonatomic) NSInteger textureFilter;
-/// 0: off, 1: MetalFX spatial upscaling.
+/// 0: off, 1: MetalFX spatial upscaling, 2: MetalFX temporal upscaling of the top screen's 3D
+/// (needs gameMotion; the other screens spatial).
 @property(nonatomic) NSInteger upscaling;
 /// How far MetalFX scales, in tenths of the size a screen is drawn at (15 is 1.5x). 0: straight
 /// to the size on the display.
@@ -85,6 +89,19 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL frameGenerationDisplayPaced;
 /// Frame generation with MetalFX's frame interpolator instead of VideoToolbox's.
 @property(nonatomic) BOOL frameGenerationMetalFX;
+/// With MetalFX interpolation: motion vectors from an optical flow pass over the two real frames.
+@property(nonatomic) BOOL frameGenerationFlow;
+/// With MetalFX interpolation: the game's depth buffer of the top screen as its depth input.
+@property(nonatomic) BOOL frameGenerationDepth;
+/// The game's own motion vectors (software vertex path), see QualityOptions::game_motion.
+@property(nonatomic) BOOL gameMotion;
+/// Temporal anti-aliasing of the top screen with MetalFX, see QualityOptions::temporal_aa.
+@property(nonatomic) BOOL temporalAA;
+/// Sharpening of temporal anti-aliasing's output in percent (0 off), see
+/// QualityOptions::temporal_aa_sharpness.
+@property(nonatomic) NSInteger taaSharpness;
+/// Diagnostic: the game's motion vectors drawn over the top screen.
+@property(nonatomic) BOOL showGameMotion;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).
 @property(nonatomic) NSInteger displayRefreshRate;
 /// Milliseconds a draw waits for its shader to build before it is skipped (0 never waits).
@@ -114,11 +131,17 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL texturePool;
 /// Depth mapped in the vertex shader so the GPU's hidden surface removal works (next game).
 @property(nonatomic) BOOL hiddenSurfaceRemoval;
-/// W-buffered draws keep the GPU's early depth test (conservative depth), experimental.
+/// Lit draws throw away pixels they would discard (alpha test, invisible blended pixels) before
+/// the lighting.
+@property(nonatomic) BOOL earlyDiscard;
+/// W-buffered draws keep the GPU's early depth test (conservative depth).
 @property(nonatomic) BOOL fastWBufferDepth;
 /// Depth/stencil-only draws without a fragment function, the scissor test as the GPU's scissor
 /// rectangle and no-op blending dropped. Off draws the way it was done before.
 @property(nonatomic) BOOL drawOptimizations;
+/// A clear of a buffer the game's next pass does not draw into waits for the pass that does,
+/// instead of being a render pass of its own (Metal QualityOptions::defer_clears).
+@property(nonatomic) BOOL deferClears;
 /// MSAA anti-aliasing of the game's 3D: 0 off, 1 2x, 2 4x, 3 8x (as far as the device supports).
 @property(nonatomic) NSInteger antiAliasing;
 /// Wait each frame for the GPU to finish the previous one (the emulation stays at most a frame
@@ -126,6 +149,13 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL waitForGPU;
 /// GPU timestamps of every render pass for the log (diagnostic, costs GPU time).
 @property(nonatomic) BOOL gpuPassTiming;
+/// Diagnostic: leaves out one group of draws after another and logs which (QualityOptions).
+@property(nonatomic) BOOL gpuCostProbe;
+/// Diagnostic: the 3D picture shifts by less than a pixel each frame, see
+/// QualityOptions::temporal_jitter.
+@property(nonatomic) BOOL temporalJitter;
+/// Diagnostic: QualityOptions::temporal_aa_jitter_percent (100 by default).
+@property(nonatomic) NSInteger taaJitterPercent;
 /// Writes the most used shaders of the game to Neroli/shader_dump (diagnostic).
 @property(nonatomic) BOOL dumpShaders;
 /// GPU memory compression of textures: 0 off, 1 lossless, 2 lossy (next game).

@@ -584,6 +584,64 @@ bool TextureRuntime::Reinterpret(Surface& source, Surface& dest,
     const PixelFormat dst_format = dest.pixel_format;
     ASSERT_MSG(src_format != dst_format, "Reinterpretation with the same format is invalid");
 
+    // Between the 16 bit color formats: the same 16 bits read as another format (Azahar's
+    // color16_reinterpret, the SEGA 3D Classics need it). Stored as RGBA8 both, a plain copy
+    // would keep the colors instead of the bits.
+    const auto color16 = [](PixelFormat format) -> int {
+        switch (format) {
+        case PixelFormat::RGB565:
+            return 0;
+        case PixelFormat::RGB5A1:
+            return 1;
+        case PixelFormat::RGBA4:
+            return 2;
+        default:
+            return -1;
+        }
+    };
+    if (const int src16 = color16(src_format), dst16 = color16(dst_format);
+        src16 >= 0 && dst16 >= 0 && source.sample_count <= 1 && dest.sample_count <= 1) {
+        static constexpr std::array<std::array<const char*, 3>, 3> functions{{
+            {nullptr, "rgb565_to_rgb5a1_fs", "rgb565_to_rgba4_fs"},
+            {"rgb5a1_to_rgb565_fs", nullptr, "rgb5a1_to_rgba4_fs"},
+            {"rgba4_to_rgb565_fs", "rgba4_to_rgb5a1_fs", nullptr},
+        }};
+        id<MTLRenderPipelineState> pipeline =
+            blit_helper.GetPipeline(functions[src16][dst16], dest.traits.native,
+                                    MTLPixelFormatInvalid, MTLPixelFormatInvalid);
+        if (!pipeline) {
+            return false;
+        }
+        id<MTLTexture> source_view =
+            MakeLevelView(source.ViewableTexture(Type::Current), source.traits.native,
+                          copy.src_level, 0);
+
+        MTLRenderPassDescriptor* desc = [MTLRenderPassDescriptor renderPassDescriptor];
+        desc.colorAttachments[0].texture = dest.Texture();
+        desc.colorAttachments[0].level = copy.dst_level;
+        desc.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        desc.colorAttachments[0].storeAction = MTLStoreActionStore;
+
+        const Common::Rectangle<u32> dst_rect{
+            copy.dst_offset.x, copy.dst_offset.y + copy.extent.height,
+            copy.dst_offset.x + copy.extent.width, copy.dst_offset.y};
+        scheduler.SetPassLabel("16 bit color reinterpretation");
+        id<MTLRenderCommandEncoder> encoder = scheduler.BeginRendering(desc);
+        [encoder setRenderPipelineState:pipeline];
+        blit_helper.SetupRect(encoder, dest.Texture(), copy.dst_level, dst_rect, dst_rect, 1, 1,
+                              0.0f, {}, 0.0f);
+        const BlitParams params = {
+            .src_rect = {static_cast<f32>(copy.src_offset.x) - static_cast<f32>(copy.dst_offset.x),
+                         static_cast<f32>(copy.src_offset.y) - static_cast<f32>(copy.dst_offset.y),
+                         0.0f, 0.0f},
+        };
+        [encoder setFragmentBytes:&params length:sizeof(params) atIndex:0];
+        [encoder setFragmentTexture:source_view atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        scheduler.EndEncoding();
+        return true;
+    }
+
     if (source.traits.native == dest.traits.native && !source.traits.is_depth) {
         // All color formats are stored as RGBA8, so a reinterpretation is a plain copy.
         return CopyTextures(source, dest, copy);
@@ -1521,6 +1579,13 @@ Sampler::Sampler(TextureRuntime& runtime, const VideoCore::SamplerParams& params
                        : 1;
 
     sampler = [runtime.GetInstance().GetDevice() newSamplerStateWithDescriptor:desc];
+    if (desc.maxAnisotropy > 1) {
+        desc.maxAnisotropy = 1;
+        cutout = [runtime.GetInstance().GetDevice() newSamplerStateWithDescriptor:desc];
+    }
+    if (cutout == nil) {
+        cutout = sampler;
+    }
 }
 
 Sampler::~Sampler() = default;

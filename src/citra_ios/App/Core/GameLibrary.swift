@@ -25,6 +25,29 @@ struct Game: Identifiable, Hashable {
     /// The path the emulator is started with.
     var startPath: String { launchPath ?? url.path }
 
+    /// Bytes a game takes on this device: its file, or for an installed title its whole title
+    /// folder (.../title/<type>/<id>/, as deleting it removes). Nil when it cannot be read. Not for
+    /// Artic games (nothing is stored here). Reads the file system: call it off the main thread.
+    static func storedSize(of url: URL, installed isInstalled: Bool) -> Int64? {
+        let manager = FileManager.default
+        if !isInstalled {
+            let values = try? url.resourceValues(forKeys: [.fileSizeKey])
+            return values?.fileSize.map(Int64.init)
+        }
+        let titleDirectory = url.deletingLastPathComponent().deletingLastPathComponent()
+        guard let enumerator = manager.enumerator(
+            at: titleDirectory, includingPropertiesForKeys: [.fileSizeKey, .isRegularFileKey])
+        else { return nil }
+        var total: Int64 = 0
+        for case let file as URL in enumerator {
+            let values = try? file.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+            if values?.isRegularFile == true {
+                total += Int64(values?.fileSize ?? 0)
+            }
+        }
+        return total
+    }
+
     /// The extension of the compressed form of the game, nil when it is compressed already or
     /// cannot be compressed (installed titles, encrypted games, Artic).
     var compressedExtension: String? {

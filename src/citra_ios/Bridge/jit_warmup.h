@@ -25,6 +25,9 @@ class System;
  * range (System::InvalidateCacheRange), and the profile's blocks in a range that was loaded are
  * queued again. Code seen for the first time is compiled as before.
  *
+ * The fast interpreter (no JIT) works the same way with its own profile: its blocks are decoded
+ * ahead of time into its block cache.
+ *
  * Everything runs on the emulation thread.
  */
 namespace JitWarmup {
@@ -37,7 +40,7 @@ void Start(Core::System& system, const std::string& path, bool enabled);
 /// Saves what was recorded and unregisters. Called before the system shuts down.
 void Stop();
 
-/// A block was compiled (the dynarmic hook). True when it was compiled ahead of time by the warm-up
+/// A block was compiled (the dynarmic hook) or decoded (the fast interpreter's hook). True when it was compiled ahead of time by the warm-up
 /// itself, whose time does not belong to the frame.
 bool OnBlockCompiled(std::uint64_t descriptor, std::uint64_t nanoseconds);
 

@@ -44,6 +44,11 @@ std::string FloatLiteral(f32 value) {
     return s + "f";
 }
 
+/// Scale of a lighting LUT (0 to 6 for d0, d1, sp, fr, rr, rg, rb), from the uniforms
+std::string LutScale(u32 lut) {
+    return fmt::format("fs.lighting_lut_scale[{}].{}", lut / 4, "xyzw"[lut % 4]);
+}
+
 bool IsPassThroughTevStage(const TevStageConfig& stage) {
     return (stage.color_op == TevStageConfig::Operation::Replace &&
             stage.alpha_op == TevStageConfig::Operation::Replace &&
@@ -69,6 +74,7 @@ struct VSDepth {
     float offset;
     uint enabled;
     uint w_buffer; // VSDepthData::w_buffer
+    float2 jitter; // VSDepthData::jitter_x, jitter_y
 };
 
 struct VSUniforms {
@@ -94,6 +100,8 @@ struct LightSrc {
     packed_float3 spot_direction;
     float dist_atten_bias;
     float dist_atten_scale;
+    int dist_atten_enable;
+    int spot_atten_enable;
 };
 
 struct FSUniforms {
@@ -127,6 +135,8 @@ struct FSUniforms {
     float3 tex_lod_bias;
     float4 tex_border_color[3];
     float4 blend_color;
+    float4 lighting_lut_scale[2]; // d0, d1, sp, fr, rr, rg, rb
+    float4 tev_scale[3]; // Color and alpha multipliers of stages 2i and 2i+1
 };
 )";
 
@@ -152,6 +162,12 @@ struct VSOutput {
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
     float w_depth [[user(w_depth)]]; // Exact W-buffer depth of the vertex, for the conservative depth
+#ifdef MOTION_OUTPUT
+    // Where the vertex was in the frame before, in pixels of the render target times its w (so
+    // the interpolation is perspective-correct), and that w. The fragment shader takes its own
+    // pixel position from [[position]].
+    float3 motion_before [[user(motion_before)]];
+#endif
 #ifdef USE_CLIP_PLANES
     float clip_distance [[clip_distance]] [3];
 #endif
@@ -168,6 +184,9 @@ struct FSInput {
     float texcoord0_w [[user(texcoord0_w)]];
     float4 normquat [[user(normquat)]];
     float3 view [[user(view)]];
+#ifdef MOTION_INPUT
+    float3 motion_before [[user(motion_before)]];
+#endif
 };
 )";
 
@@ -265,6 +284,9 @@ public:
         if (metal.half_interpolants) {
             out += "#define HALF_INTERPOLANTS 1\n";
         }
+        if (metal.motion_output == 1 || metal.motion_output == 3) {
+            out += "#define MOTION_INPUT 1\n";
+        }
         out += FSUniformDef;
         out += InterpColorDef;
         if (quaternion_fix) {
@@ -325,6 +347,10 @@ private:
                                              ? "    float depth [[depth(less)]];\n"
                                              : "    float depth [[depth(greater)]];\n")
                                       : "    float depth [[depth(any)]];\n";
+        }
+        if (metal.motion_output != 0) {
+            // w: whether the pixel writes it (the attachment blends by it, see motion_output 3).
+            out += "    float4 motion [[color(1)]];\n";
         }
         out += "};\n";
     }
@@ -469,6 +495,10 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Before any branch: it takes derivatives.
             out += "    const float4 normquat = FixQuaternion(in.normquat, in.barycentric);\n";
         }
+        if (metal.motion_output == 3 && metal.motion_untested) {
+            // Before any branch: it takes derivatives.
+            out += "    const float motion_w_change = fwidth(in.position.w);\n";
+        }
         out += "    FSMain m(";
         for (std::size_t i = 0; i < ctor_members.size(); i++) {
             const auto& name = ctor_members[i].second;
@@ -487,6 +517,67 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             out += fmt::format("{}{}", i == 0 ? "" : ", ", arg);
         }
         out += ");\n    FSOutput result = m.run();\n";
+        if (metal.motion_output == 1) {
+            // From this pixel to where it was in the frame before, in normalized device
+            // coordinates (the positions are interpolated with perspective correction).
+            // In pixels of the render target (x to the right, y down its rows), from this pixel to
+            // where it was in the frame before.
+            // A vertex behind the camera in the frame before has no position on the screen there.
+            out += "    result.motion = float4(in.motion_before.z > 1e-6f ? in.motion_before.xy / "
+                   "in.motion_before.z - in.position.xy : float2(0.0f), 0.0f, 1.0f);\n";
+        } else if (metal.motion_output == 2) {
+            out += "    result.motion = float4(0.0f, 0.0f, 0.0f, 1.0f);\n";
+        } else if (metal.motion_output == 3) {
+            // A layer over the picture, see MetalFSConfig::motion_output 3.
+            switch (metal.motion_contribution) {
+            case 0:
+                out += "    const float motion_shown = result.color.a;\n";
+                break;
+            case 1:
+                out += "    const float motion_shown = max(result.color.r, max(result.color.g, "
+                       "result.color.b));\n";
+                break;
+            case 2:
+                out += "    const float motion_shown = max(result.color.a, max(result.color.r, "
+                       "max(result.color.g, result.color.b)));\n";
+                break;
+            case 4:
+                out += "    const float motion_shown = result.color.a * max(result.color.r, "
+                       "max(result.color.g, result.color.b));\n";
+                break;
+            default:
+                out += "    const float motion_shown = 1.0f;\n";
+                break;
+            }
+            out += "    const float2 motion_own = in.motion_before.z > 1e-6f ? "
+                   "in.motion_before.xy / in.motion_before.z - in.position.xy : float2(0.0f);\n";
+            out += "    const bool motion_flat = abs(in.position.w - 1.0f) < 1e-5f";
+            if (metal.motion_untested) {
+                // Facing the screen with a w other than 1: a HUD of an orthographic projection,
+                // or a 3D sprite facing the camera (a fairy and its glow, drawn over everything).
+                // As 2D only where it stays in place on the screen and mostly covers what is
+                // behind it: the faint glow around a sprite marked the whole square it is drawn
+                // on, and frame generation showed the real frame in a box around it.
+                out += " ||\n        (motion_w_change <= 1e-5f * abs(in.position.w) && "
+                       "motion_shown > 0.25f && dot(motion_own, motion_own) < 0.25f)";
+            }
+            out += ";\n";
+            out += fmt::format(R"(    if (motion_flat) {{
+        // Flat 2D (text, menus, HUDs): the 2D mark where it shows.
+        result.motion = float4({:.1f}f, 0.0f, 0.0f, motion_shown > 0.004f ? 1.0f : 0.0f);
+    }} else if (motion_shown >= 0.5f && in.motion_before.z > 1e-6f) {{
+        // A 3D layer where it hides what is behind it (a fairy, a sprite): its own motion, and
+        // its depth (1 + depth: it writes none of its own into the depth buffer, and frame
+        // generation took it for the wall behind it).
+        result.motion = float4(motion_own, 1.0f + {}, 1.0f);
+    }} else {{
+        // See-through: the motion of what is behind it stays.
+        result.motion = float4(0.0f);
+    }}
+)",
+                               MOTION_OVERLAY_MARK,
+                               write_fragment_depth ? "result.depth" : "in.position.z");
+        }
         if (config.framebuffer.shadow_rendering) {
             out += R"(    if (m.shadow_valid) {
         uint2 image_coord = uint2(in.position.xy);
@@ -1345,11 +1436,16 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += ");\n";
             }
 
-            out +=
-                fmt::format("        combiner_output = float4("
-                            "clamp(color_output_{} * {}.0f, float3(0.0f), float3(1.0f)), "
-                            "clamp(alpha_output_{} * {}.0f, 0.0f, 1.0f));\n",
-                            index, stage.GetColorMultiplier(), index, stage.GetAlphaMultiplier());
+            // The multipliers are uniforms (FSUniformData::tev_scale), not in the config.
+            const char* const scale = index % 2 == 0 ? "xy" : "zw";
+            // The uniform in the combiner's type: float, or half once ToHalfPrecision turned
+            // the code into half (a half times a float uniform has no clamp to call).
+            out += fmt::format("        combiner_output = float4("
+                               "clamp(color_output_{0} * float(fs.tev_scale[{1}].{2}), "
+                               "float3(0.0f), float3(1.0f)), "
+                               "clamp(alpha_output_{0} * float(fs.tev_scale[{1}].{3}), 0.0f, "
+                               "1.0f));\n",
+                               index, index / 2, scale[0], scale[1]);
         }
 
         out += "        combiner_buffer = next_combiner_buffer;\n";
@@ -1618,38 +1714,33 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 out += "        clamp_highlights = sign(dot_product);\n";
             }
 
-            // If enabled, compute spot light attenuation value
-            std::string spot_atten = "1.0f";
-            if (light_config.spot_atten_enable &&
-                LightingRegs::IsLightingSamplerSupported(
-                    lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
-                const std::string value = get_lut_value(
-                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
-                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
-                spot_atten =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_sp.GetScale()), value);
-            }
-
-            // If enabled, compute distance attenuation value
-            std::string dist_atten = "1.0f";
-            if (light_config.dist_atten_enable) {
+            // The light's attenuation once (it was looked up twice, for the diffuse and the
+            // specular sum), and nothing more for a light that does not reach this pixel: a game
+            // with many local lights (Luigi's Mansion has 8) did all of their lookups everywhere.
+            // Whether the distance and spot attenuation are on is a uniform of the light
+            // (FSUniformData::LightSrc), so is the spot LUT's scale.
+            {
                 const std::string index = fmt::format("clamp({0}.dist_atten_scale * light_distance "
                                                       "+ {0}.dist_atten_bias, 0.0f, 1.0f)",
                                                       light_src);
                 const auto sampler = LightingRegs::DistanceAttenuationSampler(light_config.num);
-                dist_atten = fmt::format("LookupLightingLUTUnsigned({}, {})",
-                                         static_cast<u32>(sampler), index);
+                out += fmt::format("        light_atten = {0}.dist_atten_enable != 0 ? "
+                                   "LookupLightingLUTUnsigned({1}, {2}) : 1.0f;\n",
+                                   light_src, static_cast<u32>(sampler), index);
             }
-
-            // The light's attenuation once (it was looked up twice, for the diffuse and the
-            // specular sum), and nothing more for a light that does not reach this pixel: a game
-            // with many local lights (Luigi's Mansion has 8) did all of their lookups everywhere.
-            const bool attenuated = dist_atten != "1.0f" || spot_atten != "1.0f";
-            if (attenuated) {
-                out += fmt::format("        light_atten = {} * {};\n", dist_atten, spot_atten);
-                dist_atten = "light_atten";
-                spot_atten = "1.0f";
+            if (LightingRegs::IsLightingSamplerSupported(
+                    lighting.config, LightingRegs::LightingSampler::SpotlightAttenuation)) {
+                const std::string value = get_lut_value(
+                    LightingRegs::SpotlightAttenuationSampler(light_config.num), light_config.num,
+                    lighting.lut_sp.type, lighting.lut_sp.abs_input);
+                out += fmt::format("        if ({}.spot_atten_enable != 0) {{\n"
+                                   "            light_atten *= {} * {};\n"
+                                   "        }}\n",
+                                   light_src, LutScale(2), value);
             }
+            const std::string dist_atten = "light_atten";
+            const std::string spot_atten = "1.0f";
+            const bool attenuated = true;
             // Fresnel (it does not depend on the attenuation).
             // Note: only the last entry in the light slots applies the Fresnel factor
             if (light_index == lighting.src_num - 1 && lighting.lut_fr.enable &&
@@ -1659,7 +1750,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Fresnel, light_config.num,
                                   lighting.lut_fr.type, lighting.lut_fr.abs_input);
-                value = fmt::format("({} * {})", FloatLiteral(lighting.lut_fr.GetScale()), value);
+                value = fmt::format("({} * {})", LutScale(3), value);
 
                 // Enabled for diffuse lighting alpha component
                 if (lighting.enable_primary_alpha) {
@@ -1690,8 +1781,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 const std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Distribution0, light_config.num,
                                   lighting.lut_d0.type, lighting.lut_d0.abs_input);
-                d0_lut_value =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_d0.GetScale()), value);
+                d0_lut_value = fmt::format("({} * {})", LutScale(0), value);
             }
             std::string specular_0 = fmt::format("({} * {}.specular_0)", d0_lut_value, light_src);
             if (light_config.geometric_factor_0) {
@@ -1700,25 +1790,25 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
 
             const auto write_reflect = [&](const LutConfig& lut,
                                            LightingRegs::LightingSampler sampler, char component,
-                                           std::string_view fallback) {
+                                           std::string_view fallback, u32 scale_index) {
                 if (lut.enable &&
                     LightingRegs::IsLightingSamplerSupported(lighting.config, sampler)) {
                     std::string value =
                         get_lut_value(sampler, light_config.num, lut.type, lut.abs_input);
-                    value = fmt::format("({} * {})", FloatLiteral(lut.GetScale()), value);
+                    value = fmt::format("({} * {})", LutScale(scale_index), value);
                     out += fmt::format("        refl_value.{} = {};\n", component, value);
                 } else {
                     out += fmt::format("        refl_value.{} = {};\n", component, fallback);
                 }
             };
             // If enabled, lookup ReflectRed value, otherwise, 1.0 is used
-            write_reflect(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed, 'r', "1.0f");
+            write_reflect(lighting.lut_rr, LightingRegs::LightingSampler::ReflectRed, 'r', "1.0f", 4);
             // If enabled, lookup ReflectGreen value, otherwise, ReflectRed value is used
             write_reflect(lighting.lut_rg, LightingRegs::LightingSampler::ReflectGreen, 'g',
-                          "refl_value.r");
+                          "refl_value.r", 5);
             // If enabled, lookup ReflectBlue value, otherwise, ReflectRed value is used
             write_reflect(lighting.lut_rb, LightingRegs::LightingSampler::ReflectBlue, 'b',
-                          "refl_value.r");
+                          "refl_value.r", 6);
 
             // Specular 1 component
             std::string d1_lut_value = "1.0f";
@@ -1729,8 +1819,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 const std::string value =
                     get_lut_value(LightingRegs::LightingSampler::Distribution1, light_config.num,
                                   lighting.lut_d1.type, lighting.lut_d1.abs_input);
-                d1_lut_value =
-                    fmt::format("({} * {})", FloatLiteral(lighting.lut_d1.GetScale()), value);
+                d1_lut_value = fmt::format("({} * {})", LutScale(1), value);
             }
             std::string specular_1 =
                 fmt::format("({} * refl_value * {}.specular_1)", d1_lut_value, light_src);
@@ -1880,6 +1969,26 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         }
     }
 
+    // The PICA truncates the color to the bits of a 16 bit color buffer, the GPU rounds it. The
+    // truncation is done here, with the high bits repeated into the low ones as the PICA stores
+    // them, so the GPU's rounding changes nothing (games that reinterpret those buffers between
+    // formats need the exact bits, FramebufferConfig::truncate_color).
+    void WriteColorTruncation() {
+        if (!config.framebuffer.truncate_color) {
+            return;
+        }
+        const auto factors = config.framebuffer.GetColorTruncation();
+        const auto vec4 = [](const std::array<u32, 4>& v) {
+            return fmt::format("float4({}.0f, {}.0f, {}.0f, {}.0f)", v[0], v[1], v[2], v[3]);
+        };
+        out += fmt::format(
+            "        float4 color_field = floor(round(combiner_output * 255.0f) / {});\n",
+            vec4(factors.divisor));
+        out += fmt::format("        combiner_output = (color_field * {} + floor(color_field / "
+                           "{})) / 255.0f;\n",
+                           vec4(factors.multiplier), vec4(factors.low_divisor));
+    }
+
     void WriteLogicOp() {
         using LogicOp = FramebufferRegs::LogicOp;
         const auto logic_op = config.framebuffer.logic_op.Value();
@@ -1934,6 +2043,82 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         out += fmt::format("        fs_out.color = float4(({}) & uint4(0xFFu)) / 255.0f;\n", op);
     }
 
+    /// Whether the alpha that leaves the combiners can be computed without the lighting: no
+    /// stage's alpha reads the fragment lighting colors (a Dot3_RGBA stage's alpha is its color).
+    bool AlphaNeedsLighting() const {
+        using Source = TevStageConfig::Source;
+        for (u32 index = 0; index < config.texture.tev_stages.size(); index++) {
+            const TevStageConfig stage = config.texture.tev_stages[index];
+            if (IsPassThroughTevStage(stage)) {
+                continue;
+            }
+            const bool dot3 = stage.color_op == TevStageConfig::Operation::Dot3_RGBA;
+            const std::array<Source, 3> sources =
+                dot3 ? std::array<Source, 3>{stage.color_source1.Value(),
+                                             stage.color_source2.Value(),
+                                             stage.color_source3.Value()}
+                     : std::array<Source, 3>{stage.alpha_source1.Value(),
+                                             stage.alpha_source2.Value(),
+                                             stage.alpha_source3.Value()};
+            for (const Source source : sources) {
+                if (source == Source::PrimaryFragmentColor ||
+                    source == Source::SecondaryFragmentColor) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /// The combiners and the alpha test once before the lighting (WriteMain), in a block of
+    /// their own, and for a blended draw that a pixel without alpha does not change
+    /// (MetalFSConfig::skip_transparent) the test for an alpha of 0. Only the alpha is used, the
+    /// compiler drops the color work it does not need.
+    /// With fast color math the code is the same half precision code as the real combiners, so
+    /// a pixel is thrown away here exactly when the test after them would throw it away.
+    void WriteEarlyAlphaTest() {
+        using CompareFunc = FramebufferRegs::CompareFunc;
+        const CompareFunc func = config.framebuffer.alpha_test_func;
+        const bool alpha_test = func != CompareFunc::Always && func != CompareFunc::Never;
+        // The gas mode replaces the output, the fog only its color.
+        const bool skip_transparent = metal.skip_transparent &&
+                                      config.texture.fog_mode != TexturingRegs::FogMode::Gas;
+        if (!metal.early_discard || !config.lighting.enable ||
+            (!alpha_test && !skip_transparent) ||
+            config.framebuffer.shadow_rendering || AlphaNeedsLighting()) {
+            return;
+        }
+        out += "        {\n";
+        const std::size_t start = out.size();
+        out += "        float4 combiner_buffer = float4(0.0f);\n"
+               "        float4 next_combiner_buffer = float4(fs.tev_combiner_buffer_color);\n"
+               "        float4 combiner_output = float4(0.0f);\n"
+               "        float3 color_results_1 = float3(0.0f);\n"
+               "        float3 color_results_2 = float3(0.0f);\n"
+               "        float3 color_results_3 = float3(0.0f);\n"
+               "        float alpha_results_1 = 0.0f;\n"
+               "        float alpha_results_2 = 0.0f;\n"
+               "        float alpha_results_3 = 0.0f;\n";
+        for (u32 index = 0; index < config.texture.tev_stages.size(); index++) {
+            WriteTevStage(index);
+        }
+        if (metal.fast_color) {
+            const std::string block = ToHalfPrecision(out.substr(start));
+            out.resize(start);
+            out += "        float4 combiner_output;\n        {\n";
+            out += block;
+            out += "        combiner_output = float4(tev_out);\n        }\n";
+        }
+        WriteAlphaTestCondition(func);
+        if (skip_transparent) {
+            // The output alpha is rounded to 8 bits: below half a step it is 0, and the blending
+            // keeps the framebuffer as it was.
+            out += "        if (combiner_output.a < 0.5f / 255.0f) {\n"
+                   "            discard_fragment();\n            return fs_out;\n        }\n";
+        }
+        out += "        }\n";
+    }
+
     void WriteMain() {
         out += R"(
     FSOutput run() {
@@ -1956,9 +2141,6 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
         // Append the scissor and depth tests
         WriteScissor();
         WriteDepth();
-
-        // Write shader source to emulate all enabled PICA lights
-        WriteLighting();
 
         // With fast color math every texture unit the combiners read is sampled once, straight
         // into half precision, instead of at every use.
@@ -1985,6 +2167,14 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
                 }
             }
         }
+
+        // Alpha test before the lighting, when the alpha does not need it: the pixels it throws
+        // away (the see-through parts of grass, leaves, fences) skip the lighting, the most
+        // expensive part of the shader. The test is repeated after the combiners as before.
+        WriteEarlyAlphaTest();
+
+        // Write shader source to emulate all enabled PICA lights
+        WriteLighting();
 
         // With fast color math the combiner code below is turned into half precision code in a
         // block of its own, which hands its result back as the float combiner_output.
@@ -2043,6 +2233,7 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
             // Round the final fragment color to maintain the PICA's 8 bits of precision
             out += "        combiner_output = byteround(combiner_output);\n";
             WriteBlending();
+            WriteColorTruncation();
             out += "        fs_out.color = combiner_output;\n";
             WriteLogicOp();
         }
@@ -2078,9 +2269,13 @@ private:
 
 } // Anonymous namespace
 
-std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants) {
+std::string GenerateTrivialVertexShader(bool use_clip_planes, bool half_interpolants,
+                                        bool motion) {
     std::string out;
     out += CommonHeader;
+    if (motion) {
+        out += "#define MOTION_OUTPUT 1\n";
+    }
 #ifdef ENABLE_FREECAM
     out += "#define ENABLE_FREECAM 1\n";
 #endif
@@ -2106,12 +2301,19 @@ struct VSInput {
     float texcoord0_w [[attribute(5)]];
     float4 normquat [[attribute(6)]];
     float3 view [[attribute(7)]];
+#ifdef MOTION_OUTPUT
+    float4 prev_position [[attribute(8)]]; // The position in the frame before (PICA clip space)
+#endif
 };
 )";
 
     out += fmt::format(R"(
 vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})]],
-                    constant VSDepth& vs_depth [[buffer({})]]) {{
+                    constant VSDepth& vs_depth [[buffer({})]]
+#ifdef MOTION_OUTPUT
+                    , constant float4& motion_viewport [[buffer({})]]
+#endif
+                    ) {{
     VSOutput out;
     out.primary_color = interp_color_t(in.color);
     out.texcoord0 = in.texcoord0;
@@ -2139,9 +2341,32 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
         }}
     }}
     out.position = clip_pos;
+    out.position.xy += vs_depth.jitter * clip_pos.w; // Temporal jitter, see VSDepthData
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
+#ifdef MOTION_OUTPUT
+    // The position of the frame before through the same steps (only x, y and w matter).
+    float4 prev_pos = SanitizeVertex(in.prev_position);
+    if (vs.flip_viewport != 0) {{
+        prev_pos.y = -prev_pos.y;
+    }}
+#ifdef ENABLE_FREECAM
+    float4 prev_clip = ApplyFreeCam(vs, float4(prev_pos.x, prev_pos.y, -prev_pos.z, prev_pos.w));
+#else
+    float4 prev_clip = float4(prev_pos.x, prev_pos.y, -prev_pos.z, prev_pos.w);
+#endif
+    prev_clip.y = -prev_clip.y;
+    // To pixels of the render target as the viewport maps it (x right, y down its rows), kept
+    // multiplied by w: motion_viewport holds half the size and the center of the viewport.
+    out.motion_before = float3(prev_clip.x * motion_viewport.x + prev_clip.w * motion_viewport.z,
+                               prev_clip.w * motion_viewport.w - prev_clip.y * motion_viewport.y,
+                               prev_clip.w);
+    // The fragment's position has the temporal jitter in it: the position of the frame before
+    // gets as much, so the motion leaves it out.
+    out.motion_before.xy += float2(vs_depth.jitter.x * motion_viewport.x,
+                                   -vs_depth.jitter.y * motion_viewport.y) * prev_clip.w;
+#endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
     out.clip_distance[1] = vs.enable_clip1 != 0 ? dot(vs.clip_coef, vtx_pos) : 0.0f;
@@ -2150,7 +2375,8 @@ vertex VSOutput {}(VSInput in [[stage_in]], constant VSUniforms& vs [[buffer({})
     return out;
 }}
 )",
-                       VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_DEPTH);
+                       VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_DEPTH,
+                       +VS_BUFFER_MOTION_VIEWPORT);
     return out;
 }
 
@@ -2266,7 +2492,7 @@ static uint FetchVertexIndex(constant VertexLayout& layout, device const uchar* 
 std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSConfig& config,
                                  bool use_clip_planes, bool sanitize_mul, bool half_interpolants,
                                  bool fragment_quaternion_fix, u32 fixed_bools_mask,
-                                 u32 fixed_bools) {
+                                 u32 fixed_bools, bool motion) {
     using VSOutputAttributes = Pica::RasterizerRegs::VSOutputAttributes;
     const auto& state = config.state;
 
@@ -2294,6 +2520,9 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
 
     std::string out;
     out += CommonHeader;
+    if (motion) {
+        out += "#define MOTION_OUTPUT 1\n";
+    }
 #ifdef ENABLE_FREECAM
     out += "#define ENABLE_FREECAM 1\n";
 #endif
@@ -2308,6 +2537,18 @@ std::string GenerateVertexShader(const Pica::ShaderSetup& setup, const PicaVSCon
     out += VSOutputDef;
     out += VSSanitizeDef;
     out += VSHardwareDefs;
+    if (motion) {
+        // Must match VSHardwareMotion.
+        out += R"(
+struct HardwareMotion {
+    float4 viewport;
+    uint write_offset;
+    uint read_offset;
+    uint flags;
+    uint count;
+};
+)";
+    }
 
     // The PICA program, with its registers as members so the subroutines can share them.
     out += "\nstruct PicaShader {\n";
@@ -2381,7 +2622,12 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
                     constant PicaUniforms& pica_uniforms [[buffer({})]],
                     constant VertexLayout& layout [[buffer({})]],
                     device const uchar* vertex_data [[buffer({})]],
-                    constant VSDepth& vs_depth [[buffer({})]]) {{
+                    constant VSDepth& vs_depth [[buffer({})]]
+#ifdef MOTION_OUTPUT
+                    , constant HardwareMotion& motion [[buffer({})]]
+                    , device float4* motion_positions [[buffer({})]]
+#endif
+                    ) {{
     const uint triangle = vid / 3u;
     const uint corner = vid - triangle * 3u;
 
@@ -2394,7 +2640,8 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
     sh.Run();
 )",
                        VS_ENTRY_POINT, +VS_BUFFER_UNIFORMS, +VS_BUFFER_PICA_UNIFORMS,
-                       +VS_BUFFER_VERTEX_LAYOUT, +VS_BUFFER_VERTEX_DATA, +VS_BUFFER_DEPTH);
+                       +VS_BUFFER_VERTEX_LAYOUT, +VS_BUFFER_VERTEX_DATA, +VS_BUFFER_DEPTH,
+                       +VS_BUFFER_MOTION_VIEWPORT, +VS_BUFFER_MOTION_POSITIONS);
 
     const auto sh_vec = [&](std::string_view type,
                             std::initializer_list<VSOutputAttributes::Semantic> semantics) {
@@ -2478,9 +2725,36 @@ vertex VSOutput {}(uint vid [[vertex_id]], constant VSUniforms& vs [[buffer({})]
         }
     }
     out.position = clip_pos;
+    out.position.xy += vs_depth.jitter * clip_pos.w; // Temporal jitter, see VSDepthData
     // The exact W-buffer depth of the vertex (z / w * scale + offset) * w, interpolated with
     // perspective correction for the conservative depth of the fragment shader.
     out.w_depth = vtx_pos.z * vs_depth.scale + vs_depth.offset * vtx_pos.w;
+#ifdef MOTION_OUTPUT
+    // The game's motion vectors: this vertex's clip position is kept for the same draw of the
+    // next frame, and the one it had in this draw of the frame before is read (see
+    // VSHardwareMotion). Corners of several triangles write the same value.
+    const uint motion_vertex = vertex_index - layout.vertex_min;
+    float4 prev_clip = clip_pos;
+    if (motion_vertex < motion.count) {
+        if ((motion.flags & 2u) != 0u) {
+            prev_clip = motion_positions[motion.read_offset + motion_vertex];
+        }
+        if ((motion.flags & 1u) != 0u) {
+            motion_positions[motion.write_offset + motion_vertex] = clip_pos;
+        }
+    }
+    // To pixels of the render target times w, see GenerateTrivialVertexShader.
+    out.motion_before = float3(prev_clip.x * motion.viewport.x + prev_clip.w * motion.viewport.z,
+                               prev_clip.w * motion.viewport.w - prev_clip.y * motion.viewport.y,
+                               prev_clip.w);
+    // Without the temporal jitter of the fragment's position, see GenerateTrivialVertexShader.
+    out.motion_before.xy += float2(vs_depth.jitter.x * motion.viewport.x,
+                                   -vs_depth.jitter.y * motion.viewport.y) * prev_clip.w;
+    if ((motion.flags & 4u) != 0u) {
+        // No motion of its own known (VS_MOTION_NONE): a layer keeps the one behind it.
+        out.motion_before = float3(0.0f);
+    }
+#endif
 #ifdef USE_CLIP_PLANES
     out.clip_distance[0] = -vtx_pos.z; // fixed PICA clipping plane z <= 0
     out.clip_distance[1] = vs.enable_clip1 != 0 ? dot(vs.clip_coef, vtx_pos) : 0.0f;

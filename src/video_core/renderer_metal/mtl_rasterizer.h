@@ -4,6 +4,14 @@
 
 #pragma once
 
+#include <array>
+#include <chrono>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
 #include "video_core/rasterizer_accelerated.h"
 #include "video_core/renderer_metal/mtl_pipeline_cache.h"
 #include "video_core/renderer_metal/mtl_stream_buffer.h"
@@ -31,6 +39,25 @@ struct ScreenInfo {
     Common::Rectangle<f32> texcoords{0.f, 0.f, 1.f, 1.f};
     u32 width = 0;
     u32 height = 0;
+    /// The depth buffer the game drew the screen's picture with (for MetalFX frame
+    /// interpolation), nil when it is not known. `depth_texcoords` are the screen's part of it,
+    /// like `texcoords` for the picture; `depth_reversed` when nearer things have larger values
+    /// (the game's depth test is mostly "greater").
+    id<MTLTexture> depth = nil;
+    Common::Rectangle<f32> depth_texcoords{0.f, 0.f, 1.f, 1.f};
+    bool depth_reversed = false;
+    /// The game's motion vectors of the screen's picture (RG16Float, from the pixel to where it
+    /// was in the frame before, in normalized device coordinates of the buffer it was drawn in),
+    /// laid out like `depth` (`depth_texcoords`); nil when not known.
+    id<MTLTexture> motion = nil;
+    /// The color buffer the game drew the screen's 3D picture in (with `depth`), nil when not
+    /// known: temporal anti-aliasing jitters only the draws into it.
+    id<MTLTexture> scene_color = nil;
+    /// The temporal jitter the picture was drawn with (pixels of `depth`'s buffer), and a number
+    /// that changes with each new picture copied out (0 when not known): a game drawing two
+    /// pictures a frame through the same buffer (the two eyes of 3D) draws each with its own.
+    std::array<f32, 2> jitter{};
+    u64 picture = 0;
 };
 
 class RasterizerMetal : public VideoCore::RasterizerAccelerated {
@@ -97,6 +124,11 @@ private:
         // Filled by UploadHardwareVertices.
         Pica::Shader::Generator::MSL::VSVertexLayout layout{};
         u32 data_offset{};
+        const u8* data{};  ///< The vertex data as uploaded (for the overlay fingerprint)
+        u32 data_bytes{};
+        /// The shader keeps and reads clip positions for the game's motion vectors
+        /// (MSL::VSHardwareMotion): its buffers must be bound.
+        bool motion{};
     };
 
     /// Copies the PICA vertex and index data of a hardware draw to the vertex buffer.
@@ -155,6 +187,323 @@ private:
 
     std::array<TextureBinding, 10> texture_bindings{};
     u64 bound_generation{~0ULL};
+
+    /// The depth buffers drawn with since the last display transfer (the game copying a finished
+    /// picture out), with the color buffer each was drawn with and how many draws wrote depth.
+    struct DepthCandidate {
+        id<MTLTexture> color = nil;
+        id<MTLTexture> depth = nil;
+        u32 draws = 0;
+        u32 greater = 0; ///< Draws whose depth test keeps larger values
+        u32 less = 0;    ///< Draws whose depth test keeps smaller values
+    };
+    std::array<DepthCandidate, 8> depth_candidates{};
+    /// A copy of the depth of a picture the game copied out with a display transfer, kept for
+    /// MetalFX frame interpolation (ScreenInfo::depth) until the picture is shown: by then the
+    /// game has often cleared its depth buffer for the next frame.
+    struct DepthSnapshot {
+        PAddr output = 0; ///< Where the display transfer wrote the picture
+        PAddr input = 0;  ///< Where it read it from
+        id<MTLTexture> texture = nil;
+        u32 out_width = 0; ///< The size of the picture the transfer wrote (before upscaling)
+        u32 out_height = 0;
+        /// The part of the depth buffer (of its width and height) the transfer copied: a game
+        /// drawing 480 pixels wide in a buffer 512 wide copies 480/512 of it.
+        f32 part_x = 1.0f;
+        f32 part_y = 1.0f;
+        bool flip = false;
+        bool reversed = false;
+        u32 draws = 0;
+        id<MTLTexture> motion = nil; ///< Copy of the motion vectors, when the game's are on
+        bool has_motion = false;
+        id<MTLTexture> scene_color = nil; ///< The color buffer the picture was drawn in
+        std::array<f32, 2> jitter{}; ///< The temporal jitter it was drawn with
+        u64 picture = 0;             ///< Which picture it is (a new number at each fresh copy)
+    };
+    std::array<DepthSnapshot, 4> depth_snapshots{};
+    u32 depth_snapshot_next = 0;
+
+    void NoteDepthDraw(id<MTLTexture> color, id<MTLTexture> depth, bool greater, bool less);
+
+public:
+    /// Ends the frame's overlay fingerprint (called when the screens are prepared). True when
+    /// the 2D drawing over the 3D picture differs from the frame before: a text box, a menu or a
+    /// HUD changed, which frame generation must not morph between.
+    bool EndOverlayFrame();
+    /// Nothing of the 3D picture of the frame EndOverlayFrame ended moved since the frame before:
+    /// each of its draws with the game's motion vectors had the same vertex data and uniforms (or
+    /// positions) as its draw of the frame before. A frame made between the two would be the same
+    /// picture.
+    bool FrameStill() const {
+        return frame_still;
+    }
+    /// The temporal jitter of the frame drawn next (temporal_jitter).
+    std::array<f32, 2> TemporalJitter() const {
+        return temporal_jitter;
+    }
+    /// The temporal jitter the frame EndOverlayFrame ended was drawn with.
+    std::array<f32, 2> FrameJitter() const {
+        return frame_jitter;
+    }
+    /// The viewport (width, height, in pixels of the render target) of the last draw that got
+    /// the jitter: what the jitter's pixels are pixels of (for the temporal anti-aliasing log).
+    std::array<f32, 2> JitterViewport() const {
+        return jitter_viewport;
+    }
+    /// Frames ended with the game's motion vectors on (a new one at each EndOverlayFrame that
+    /// ended a frame with draws).
+    u64 MotionFrame() const {
+        return motion_frame;
+    }
+    /// Frames that drew the top screen's 3D (the jitter targets, or any 3D while they are not
+    /// known): a new picture for temporal anti-aliasing.
+    u64 PictureFrame() const {
+        return picture_frame;
+    }
+    /// The color buffer the top screen's 3D picture is drawn in (ScreenInfo::scene_color): with
+    /// temporal anti-aliasing only draws into it get the jitter. Keeps the last two (a game may
+    /// draw in two in turn).
+    void SetJitterTarget(id<MTLTexture> color) {
+        if (color == nil || color == jitter_targets[0]) {
+            return;
+        }
+        jitter_targets[1] = jitter_targets[0];
+        jitter_targets[0] = color;
+    }
+    void ClearJitterTargets() {
+        jitter_targets = {};
+        jitter_exclude = nil;
+    }
+    /// No jitter from the next picture on (a zero offset) while temporal anti-aliasing cannot
+    /// take it out again: pictures without the game's depth or motion (a title screen) showed
+    /// it as it was, the picture trembling.
+    void PauseJitter(bool paused) {
+        jitter_paused = paused;
+    }
+    /// The color buffer the bottom screen's 3D is drawn in (ScreenInfo::scene_color), which gets
+    /// no jitter: temporal anti-aliasing covers only the top screen.
+    void SetJitterExclude(id<MTLTexture> color) {
+        jitter_exclude = color;
+    }
+    /// A picture of the top screen is done: its jitter is FrameJitter, the next one gets the next
+    /// of the sequence.
+    void EndPicture();
+    /// A frame of the game's motion vectors ends: its positions become those of the frame before.
+    void EndMotionFrame();
+    u32 refreshes_without_motion_end = 0;
+    u64 pictures_copied = 0; ///< Fresh copies at display transfers (DepthSnapshot::picture)
+
+private:
+    /// Fingerprint of this frame's 2D drawing over the 3D picture: draws without depth test or
+    /// depth writes into a color buffer the 3D scene was drawn into this frame.
+    /// Fingerprints a draw into its color buffer's fingerprint of the frame, and, when it is 2D
+    /// drawing over the 3D picture, into the overlay's, with what was drawn into the texture it
+    /// shows.
+    void NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, bool hardware, bool overlay);
+    std::unordered_map<void*, u64> target_fingerprints;
+    u64 overlay_hash = 0;
+    u64 overlay_hash_before = 0;
+    /// Each 2D draw over the picture, by what it shows and how many such draws came before it in
+    /// the frame. A HUD that is animated (Majora's Mask's beating hearts and pulsing buttons)
+    /// changes every frame and would stop frame generation for good: a draw that changed in every
+    /// frame for a while is left out of the overlay check until it holds still again.
+    struct OverlayDraw {
+        u64 hash = 0;
+        u64 last_frame = 0;
+        u32 history = 0;       ///< Whether it changed, one bit per frame it was drawn in (newest lowest)
+        u32 appearances = 0;   ///< Frames it was drawn in (up to 1000)
+        u32 stable_streak = 0; ///< Frames in a row it stayed the same
+        bool seen = false;
+        bool animated = false;
+    };
+    std::unordered_map<u64, OverlayDraw> overlay_draws;
+    std::unordered_map<u64, u32> overlay_draw_counts;
+    u64 overlay_frame = 0;
+    u32 overlay_animated_logged = 0;
+    /// Draws since the last EndOverlayFrame: the screens are shown at every refresh of the 3DS
+    /// (60 times a second), a game at 30 FPS draws a new frame at every other one.
+    u32 draws_this_frame = 0;
+
+    // The game's motion vectors (QualityOptions::game_motion), software vertex path.
+    /// The motion texture of a color buffer (RG16Float, its size), cleared once a frame.
+    id<MTLTexture> MotionTextureFor(id<MTLTexture> color, bool& clear);
+    struct MotionTexture {
+        id<MTLTexture> texture = nil;
+        u64 cleared_frame = ~0ULL;
+        /// The last frame with a hardware vertex shader draw of the 3D scene into this color
+        /// buffer (those draws have no motion of their own, only zero), if any.
+        bool hardware_seen = false;
+        u64 hardware_frame = 0;
+        /// Whether this frame's draws into it get no motion, decided at its first draw of the
+        /// frame (so a pass does not change its mind halfway).
+        u64 decided_frame = ~0ULL;
+        bool no_motion = false;
+        /// The last frame the 3D scene (a draw writing depth) was drawn into it: 2D drawn after
+        /// that is over the picture (text, menus, HUDs) and gets the 2D mark, 2D drawn before it
+        /// is a background (a sky).
+        u64 scene_frame = ~0ULL;
+        /// The last frame 2D was drawn into it without depth while it was not a 3D scene's color
+        /// buffer, but the size of one (Majora's Mask draws its HUD into another buffer than the
+        /// 3D scene's, the one the screen shows). Its motion then holds the 2D mark of that 2D
+        /// alone, merged into the scene's motion at the display transfer from it (address).
+        u64 hud_frame = ~0ULL;
+        PAddr address = 0;
+    };
+    std::unordered_map<void*, MotionTexture> motion_textures;
+    u64 motion_frame = 0;
+    /// The clip positions of each software vertex draw of this frame and of the frame before, by
+    /// a key of where its vertices come from (and how many such draws came before in the frame).
+    std::unordered_map<u64, std::vector<Common::Vec4f>> motion_now;
+    std::unordered_map<u64, std::vector<Common::Vec4f>> motion_before;
+    std::unordered_map<u64, u32> motion_draw_counts;
+    /// The same of the frame before, and how many draws since the last log came after a change
+    /// in such a count (a diagnostic).
+    std::unordered_map<u64, u32> motion_draw_counts_before;
+    u32 motion_count_changes = 0;
+    /// Hardware draws of meshes by a key without the address of their vertices, and how many
+    /// found their positions so (vertices written anew each frame elsewhere).
+    std::unordered_map<u64, u32> motion_moved_counts;
+    u32 hw_motion_moved = 0;
+    /// Layers over the picture whose vertex data changed since the frame before (effects the
+    /// game writes anew each frame, often sorted by distance): their own motion is not trusted.
+    u32 hw_motion_rewritten = 0;
+    u32 hw_motion_textured = 0; ///< Of those, the only ones with their texture (their own motion)
+    /// Hardware vertex shader draws: where in hw_motion_buffer each draw of this frame and of the
+    /// frame before keeps the clip positions of its vertices (by the same key).
+    struct HardwareMotionRange {
+        u32 offset; ///< In float4s
+        u32 count;
+        u64 data_hash; ///< Of the draw's vertex data
+        u32 uniforms;  ///< Its float uniforms in hw_uniforms_now / _before (~0u: none)
+    };
+    /// The float uniforms of each hardware draw of this frame and of the frame before, to tell
+    /// which draw of the frame before a draw of a mesh drawn several times is (MotionMatch).
+    std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_now;
+    std::vector<std::array<Common::Vec4f, 96>> hw_uniforms_before;
+    u32 hw_motion_shifted = 0; ///< Draws matched to another one of their kind in that order
+    u32 hw_motion_shifted_far = 0; ///< Of those, matched to one more than one place away
+    /// How many places before or after its own a draw of a mesh drawn several times may take
+    /// the positions of (when some of its kind were left out).
+    static constexpr s64 MOTION_SHIFT_RANGE = 4;
+    u32 frame_still_draws = 0; ///< Draws of this frame that did not move (FrameStill)
+    u32 frame_moved_draws = 0; ///< and that did, or have no draw of the frame before
+    bool frame_still = false;
+    std::unordered_map<u64, HardwareMotionRange> hw_motion_now;
+    std::unordered_map<u64, HardwareMotionRange> hw_motion_before;
+    /// Three slots of hw_motion_capacity float4s: a frame writes one, reads the one of the frame
+    /// before, and the GPU may still read the third.
+    id<MTLBuffer> hw_motion_buffer = nil;
+    u32 hw_motion_capacity = 0;
+    u32 hw_motion_used = 0;     ///< Of this frame's slot
+    bool hw_motion_full = false; ///< This frame had more vertices than a slot holds
+    u32 hw_motion_matched = 0;
+    u32 hw_motion_unmatched = 0;
+    u32 motion_matched = 0;   ///< Software draws of the last frames that found their positions
+    u32 motion_unmatched = 0; ///< and that did not
+    std::array<id<MTLTexture>, 4> scene_targets{};
+    std::array<id<MTLTexture>, 4> scene_targets_before{}; ///< Those of the frame before
+    /// The temporal jitter of this frame's 3D picture in pixels of its render target (x right, y
+    /// down, -0.5 to 0.5; QualityOptions::temporal_jitter), and its place in the sequence.
+    std::array<f32, 2> temporal_jitter{};
+    std::array<f32, 2> frame_jitter{}; ///< That of the last frame that drew the top screen's 3D
+    bool jitter_paused = false;        ///< PauseJitter
+    std::array<f32, 2> jitter_viewport{}; ///< JitterViewport
+    std::array<id<MTLTexture>, 2> jitter_targets{}; ///< SetJitterTarget
+    id<MTLTexture> jitter_exclude = nil;            ///< SetJitterExclude
+    bool drew_jitter_target = false;                 ///< This frame drew into one of them
+    u64 picture_frame = 0;                           ///< PictureFrame
+    u32 jitter_index = 0;
+    /// One temporal jitter per depth buffer from clear to clear (Draw): what is drawn testing
+    /// its depth takes the jitter of the draws that wrote it, whatever its own would be.
+    struct DepthJitter {
+        void* depth = nullptr;
+        u64 cleared = 0; ///< Scheduler::DepthClears when it was first written
+        u64 picture = 0; ///< picture_frame then
+        bool jittered = false;
+        bool wanted = false; ///< The color draws over it would have had the jitter
+        std::array<f32, 2> value{};
+    };
+    std::array<DepthJitter, 8> depth_jitters{};
+    /// Draws that took the jitter of their depth buffer instead of their own, for the log
+    /// (EndOverlayFrame): drawing only depth, pasting a jittered picture, after the picture's
+    /// jitter moved on (copied out midway), any other reason.
+    std::array<u32, 4> depth_jitter_fixes{};
+    /// The jitter of this draw (temporal_jitter, or that of its depth buffer).
+    std::array<f32, 2> draw_jitter{};
+    /// The draw samples one of scene_targets, or another rendered picture the size of its color
+    /// buffer (SyncTextureUnits): a picture made from the 3D scene, not 2D over it.
+    bool samples_scene = false;
+    /// The draw samples a picture drawn with the temporal jitter this frame or the one before
+    /// (jittered_now / _before), or any rendered picture.
+    bool samples_jittered = false;
+    bool samples_rendered = false;
+    std::array<id<MTLTexture>, 16> jittered_now{};
+    std::array<id<MTLTexture>, 16> jittered_before{};
+    /// What went into the top screen's picture with temporal anti-aliasing, for the log: [0] its
+    /// buffer, [1] the others (and the sizes of those that got the jitter).
+    struct JitterStats {
+        u32 draws = 0;
+        u32 jittered = 0;
+        u32 depth = 0;
+        u32 pastes = 0;
+        u32 pastes_of_jittered = 0;
+    };
+    std::array<JitterStats, 2> jitter_stats{};
+    std::array<std::array<u32, 2>, 4> jitter_other_sizes{};
+    u32 jitter_stats_frames = 0;
+    /// Draws over the picture since the last log: without and with the depth test, made from the
+    /// 3D picture, and without depth into a color buffer that has no motion this frame.
+    std::array<u32, 5> layer_counts{};
+    /// A hardware vertex shader draw's key for its motion positions (hw_motion_now), without the
+    /// number of draws of its kind before it in the frame.
+    u64 HardwareMotionBaseKey(u32 count) const;
+    /// Layers over the picture drawn with a hardware vertex shader: where their vertices end up
+    /// is only known on the GPU. The clip positions they keep for the game's motion
+    /// (hw_motion_buffer) are measured there once the frame is drawn, and the layers found over
+    /// nearly the whole picture (a fog, a tint) are known by their key from a frame or two later
+    /// on, as on the software vertex path.
+    void DispatchLayerProbes();
+    struct LayerProbeResults {
+        std::mutex mutex;
+        std::vector<u64> covering; ///< Of the last frame measured
+        bool ready = false;
+    };
+    std::shared_ptr<LayerProbeResults> layer_probe_results =
+        std::make_shared<LayerProbeResults>();
+    std::vector<std::array<u32, 2>> layer_probes; ///< This frame's: offset and vertex count
+    std::vector<u64> layer_probe_keys;
+    std::unordered_set<u64> hw_covering; ///< Keys of the layers over nearly the whole picture
+    id<MTLComputePipelineState> layer_probe_pipeline = nil;
+    bool layer_probe_failed = false;
+    id<MTLCommandQueue> layer_probe_queue = nil; ///< Waits for the frame on its own
+    id<MTLEvent> layer_probe_event = nil;
+    u64 layer_probe_value = 0;
+
+    /// QualityOptions::cost_probe: whether the current phase leaves out this draw.
+    bool CostProbeSkips(u64 fragment_hash, bool alpha_test, bool blended, bool lit);
+    struct CostProbe {
+        int phase = -1; ///< Even: everything drawn; odd: `group` left out
+        int group = 0;
+        int next_group = 0;
+        std::chrono::steady_clock::time_point start{};
+        std::unordered_map<u64, u32> draws; ///< Per fragment shader, while everything is drawn
+        std::vector<std::pair<u64, u32>> top;
+    } cost_probe;
+    void SnapshotDepth(const Pica::DisplayTransferConfig& config);
+    /// Whether depth or motion vectors are saved at the display transfers.
+    bool SnapshotsWanted() const;
+    /// Draws a depth buffer into an R32Float texture of any size (the whole of it).
+    bool EncodeDepthCopy(id<MTLTexture> depth, id<MTLTexture> target);
+    id<MTLRenderPipelineState> depth_copy_pipeline = nil;
+    bool depth_copy_failed = false;
+    /// The motion of the 3D scene with the 2D mark of another color buffer of the same size
+    /// (MotionTexture::hud_frame) over it, into target.
+    bool EncodeMotionMerge(id<MTLTexture> scene, id<MTLTexture> marks, id<MTLTexture> target);
+    /// For RG16Float and RGBA16Float motion (PipelineKey::motion_wide).
+    std::array<id<MTLRenderPipelineState>, 2> motion_merge_pipelines{};
+    bool motion_merge_failed = false;
+    u32 motion_merges = 0; ///< Since the last log
+    void FindScreenDepth(ScreenInfo& screen_info, PAddr framebuffer_addr, bool covers_surface);
 };
 
 } // namespace Metal

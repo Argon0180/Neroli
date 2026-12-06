@@ -52,12 +52,18 @@ struct GpuStats {
     std::atomic<u32> presented{};              ///< Frames that reached the screen
     std::atomic<u64> fg_ns{};      ///< GPU time of making frames (frame generation)
     std::atomic<u32> fg_made{};    ///< Frames made
+    std::atomic<u32> fg_made_vt{}; ///< Of those, made by VideoToolbox (not MetalFX)
     std::atomic<u32> fg_skipped{}; ///< Frames not made because the previous one was not done yet
     // The same for adaptive frame generation, read once a second by the renderer itself.
     std::atomic<u64> adapt_fg_ns{};
     std::atomic<u32> adapt_fg_made{};
     std::atomic<u32> adapt_fg_skipped{};
     std::atomic<u64> adapt_gpu_ns{}; ///< GPU time of the game's command buffers
+    /// When the GPU last finished an interpolation's buffer and a game command buffer (host time,
+    /// seconds). A buffer that waited on the other starts its own work only then, so its GPU time
+    /// is counted from there and not from when it began waiting.
+    std::atomic<double> interpolation_end{0.0};
+    std::atomic<double> game_end{0.0};
     std::atomic<u32> adapt_frames{}; ///< Frames of the game drawn
     std::atomic<u64> cpu_ns{};     ///< CPU time of the emulation thread between presented frames
     std::atomic<u64> cpu_max_ns{}; ///< The longest of those since the last report
@@ -152,6 +158,11 @@ struct RenderTarget {
     u32 samples = 1;
     /// A stencil view of `depth`, to refresh its multisampled copy (MSAA only).
     id<MTLTexture> stencil_view = nil;
+    /// The game's motion vectors as a second color attachment (RG16Float, the size of `color`),
+    /// see QualityOptions::game_motion; `motion_clear` clears it at the start of the pass. Not part
+    /// of the comparison: whether a pass really has it is the scheduler's call (PassHasMotion).
+    id<MTLTexture> motion = nil;
+    bool motion_clear = false;
 
     bool operator==(const RenderTarget& other) const noexcept {
         return color == other.color && color_level == other.color_level &&
@@ -190,6 +201,8 @@ public:
         u32 stencil = 0;
         bool partial = false;
         Common::Rectangle<u32> rect{};
+        /// Kept waiting past a pass that did not draw into its texture (Defer Clears).
+        bool deferred = false;
     };
     /// Draws a partial clear into a render pass with the given attachment formats (installed by
     /// the texture runtime, which has the utility pipelines).
@@ -223,6 +236,10 @@ public:
     /// Returns the command buffer currently being recorded, creating it if needed.
     id<MTLCommandBuffer> CommandBuffer();
 
+    /// The current command buffer waits for the frame generation's buffer (an event it encoded):
+    /// its GPU time is counted from when that one finished (GpuStats::interpolation_end).
+    void NoteWaitForInterpolation();
+
     /// Returns a blit encoder, ending any other active encoder.
     id<MTLBlitCommandEncoder> BlitEncoder();
 
@@ -251,13 +268,24 @@ public:
         return render_encoder != nil && has_render_target && current_target == target;
     }
 
+    /// Whether the pass the target is drawn in (the current one, or the one BeginRendering would
+    /// begin) has the motion attachment: the target asks for it, and the pass does not start with
+    /// partial clears (drawn with pipelines that have one color attachment).
+    bool PassHasMotion(const RenderTarget& target) const;
+
     /// Incremented every time a new render encoder begins. Used to rebind encoder state.
     u64 EncoderGeneration() const {
         return encoder_generation;
     }
 
-    /// Ends the active encoder, if any.
+    /// Ends the active encoder, if any. With Defer Clears (QualityOptions::defer_clears), the
+    /// clears still waiting for a pass are done first: whoever ends the encoding to record work
+    /// of its own may read any texture.
     void EndEncoding();
+
+    /// A draw is about to sample `texture` (or a view of it): a clear of it still waiting for a
+    /// pass (Defer Clears) is done first.
+    void FlushClearsBeforeSampling(id<MTLTexture> texture);
 
     /**
      * Clears a whole texture level, later: when the next render pass draws to it, the clear
@@ -279,6 +307,13 @@ public:
     void ClearDepthStencilRect(id<MTLTexture> texture, u32 level, bool stencil,
                                const Common::Rectangle<u32>& rect, double depth,
                                u32 stencil_value);
+
+    /// A number that changes each time the depth texture is cleared (whole or a rectangle): the
+    /// rasterizer keeps one temporal jitter for what is drawn into a depth buffer between clears.
+    u64 DepthClears(id<MTLTexture> texture) const {
+        const auto it = depth_clears.find((__bridge void*)texture);
+        return it == depth_clears.end() ? 0 : it->second;
+    }
 
     /// Names the next utility pass (BeginRendering with a descriptor) in the render pass
     /// statistics, so they say what asked for it. Utility passes draw their own quad, which is not
@@ -342,6 +377,16 @@ private:
     void AddPendingClear(const PendingClear& clear);
     /// Performs the clears that are waiting, each as a pass of its own.
     void FlushPendingClears();
+    /// Ends the active encoder without doing the waiting clears (EndEncoding does them first).
+    void EndPass();
+    /// Whether a clear waiting for a pass is of the texture (or the one it is a view of).
+    bool HasPendingClearOn(id<MTLTexture> texture) const;
+    /// Whether a clear waiting for a pass is of one of the target's attachments.
+    bool PendingClearsTouch(const RenderTarget& target) const;
+    /// Defer Clears: a clear of a texture the active pass does not draw into waits, without
+    /// ending the pass, for a pass that does (it becomes that pass's load action) or until the
+    /// texture is read; those draws are recorded after the pass's own anyway.
+    bool DeferClearOf(id<MTLTexture> texture) const;
 
     void BeginPassStats(u32 width, u32 height, bool color, bool depth, bool stencil, bool game,
                         const RenderTarget* target);
@@ -359,10 +404,20 @@ private:
                        bool cleared);
 
 private:
+    void NoteDepthClear(id<MTLTexture> texture) {
+        if (depth_clears.size() > 256) {
+            depth_clears.clear(); // Textures let go of; their clears start over
+        }
+        depth_clears[(__bridge void*)texture] = ++depth_clear_serial;
+    }
+    std::unordered_map<void*, u64> depth_clears; ///< DepthClears
+    u64 depth_clear_serial = 0;
+
     /// Per depth texture level: the last pass stored it (see NoteDepthPass).
     std::unordered_map<std::uintptr_t, bool> depth_stored;
     id<MTLCommandQueue> queue;
     id<MTLCommandBuffer> command_buffer = nil;
+    std::shared_ptr<std::atomic<bool>> command_buffer_waits; ///< See NoteWaitForInterpolation
     id<MTLRenderCommandEncoder> render_encoder = nil;
     id<MTLBlitCommandEncoder> blit_encoder = nil;
     RenderTarget current_target{};
@@ -404,6 +459,17 @@ private:
     std::unordered_map<std::string, u32> msaa_refresh_reasons;
     std::chrono::steady_clock::time_point msaa_reasons_logged{};
     std::unordered_map<std::uintptr_t, MsaaTexture> msaa_textures;
+    /// The multisampled copies of the motion attachments (RenderTarget::motion) for MSAA passes,
+    /// resolved into them at the end of each pass. Only the motion passes write the attachments,
+    /// so a copy stays up to date once a pass has cleared or drawn it.
+    struct MotionMsaa {
+        id<MTLTexture> owner = nil;
+        id<MTLTexture> msaa = nil;
+        bool valid = false; ///< Holds what the last pass resolved (else the next pass clears)
+    };
+    std::unordered_map<std::uintptr_t, MotionMsaa> motion_msaa;
+    bool motion_msaa_failed = false; ///< A copy could not be made: MSAA passes get no motion
+    MotionMsaa* MotionMsaaFor(id<MTLTexture> motion, u32 samples);
     /// The multisampled copy of `texture`, made or remade as needed. Refreshes it from the texture
     /// unless `will_clear` (the pass clears it anyway).
     id<MTLTexture> MsaaFor(id<MTLTexture> texture, id<MTLTexture> stencil_view, u32 samples,

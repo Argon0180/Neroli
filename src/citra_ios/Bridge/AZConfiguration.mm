@@ -9,6 +9,7 @@
 + (instancetype)defaultConfiguration {
     AZConfiguration* config = [[AZConfiguration alloc] init];
     config.useCPUJIT = YES;
+    config.fastmem = YES;
     config.jitWarmup = YES;
     config.preloadGame = NO;
     config.preloadGameCompressed = NO;
@@ -51,11 +52,16 @@
     config.vertexFastMath = YES;
     config.texturePool = YES;
     config.hiddenSurfaceRemoval = YES;
+    config.earlyDiscard = YES;
     config.fastWBufferDepth = YES;
     config.drawOptimizations = YES;
+    config.deferClears = YES;
     config.antiAliasing = 0;
     config.waitForGPU = YES;
     config.gpuPassTiming = NO;
+    config.gpuCostProbe = NO;
+    config.temporalJitter = NO;
+    config.taaJitterPercent = 100;
     config.dumpShaders = NO;
     config.textureCompression = 0;
     config.fastDepthReadback = YES;
@@ -67,6 +73,12 @@
     config.frameGenerationBuffer = NO;
     config.frameGenerationDisplayPaced = NO;
     config.frameGenerationMetalFX = NO;
+    config.frameGenerationFlow = NO;
+    config.frameGenerationDepth = NO;
+    config.gameMotion = NO;
+    config.temporalAA = NO;
+    config.taaSharpness = 50;
+    config.showGameMotion = NO;
     config.displayRefreshRate = 60;
     config.shaderWaitMs = 2;
     config.stereoMode = 0;

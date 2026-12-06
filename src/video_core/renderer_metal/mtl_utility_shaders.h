@@ -75,6 +75,52 @@ fragment float4 d24s8_to_rgba8_fs(BlitVOut in [[stage_in]], depth2d<float> depth
     uint4 components = uint4(stencil_val, (uint3(depth_val) >> uint3(24u, 16u, 8u)) & 0xFFu);
     return float4(components) / 255.0f;
 }
+
+// Reinterprets the bits of a RGB565 (0), RGB5A1 (1) or RGBA4 (2) surface as another of these
+// formats (Azahar's color16_reinterpret.frag). They are all stored as RGBA8 with the PICA's bits
+// repeated into the low bits, so the 16 bits are taken from the high bits of each channel and
+// laid out again. src_rect.xy holds the offset to add to the destination pixel to get the source
+// pixel.
+template <int SRC, int DST>
+float4 color16_reinterpret(BlitVOut in, texture2d<float> source, constant BlitParams& p) {
+    uint2 coord = uint2(int2(in.position.xy) + int2(p.src_rect.xy));
+    uint4 color = uint4(round(source.read(coord) * 255.0f));
+    uint raw;
+    if (SRC == 0) {
+        uint3 src = (color.rgb >> uint3(3u, 2u, 3u)) << uint3(11u, 5u, 0u);
+        raw = src.r | src.g | src.b;
+    } else if (SRC == 1) {
+        uint4 src = (color >> uint4(3u, 3u, 3u, 7u)) << uint4(11u, 6u, 1u, 0u);
+        raw = src.r | src.g | src.b | src.a;
+    } else {
+        uint4 src = (color >> 4u) << uint4(12u, 8u, 4u, 0u);
+        raw = src.r | src.g | src.b | src.a;
+    }
+    // Repeat the bits as the PICA does.
+    uint4 result;
+    if (DST == 0) {
+        uint3 dst = (uint3(raw) >> uint3(11u, 5u, 0u)) & uint3(0x1Fu, 0x3Fu, 0x1Fu);
+        result = uint4((dst << uint3(3u, 2u, 3u)) | (dst >> uint3(2u, 4u, 2u)), 255u);
+    } else if (DST == 1) {
+        uint4 dst = (uint4(raw) >> uint4(11u, 6u, 1u, 0u)) & uint4(0x1Fu, 0x1Fu, 0x1Fu, 0x1u);
+        result = uint4((dst.rgb << 3u) | (dst.rgb >> 2u), dst.a * 255u);
+    } else {
+        result = ((uint4(raw) >> uint4(12u, 8u, 4u, 0u)) & 0xFu) * 17u;
+    }
+    return float4(result) / 255.0f;
+}
+
+#define COLOR16_REINTERPRET(name, src, dst)                                                       \
+    fragment float4 name(BlitVOut in [[stage_in]], texture2d<float> source [[texture(0)]],       \
+                         constant BlitParams& p [[buffer(0)]]) {                                 \
+        return color16_reinterpret<src, dst>(in, source, p);                                      \
+    }
+COLOR16_REINTERPRET(rgb565_to_rgb5a1_fs, 0, 1)
+COLOR16_REINTERPRET(rgb565_to_rgba4_fs, 0, 2)
+COLOR16_REINTERPRET(rgb5a1_to_rgb565_fs, 1, 0)
+COLOR16_REINTERPRET(rgb5a1_to_rgba4_fs, 1, 2)
+COLOR16_REINTERPRET(rgba4_to_rgb565_fs, 2, 0)
+COLOR16_REINTERPRET(rgba4_to_rgb5a1_fs, 2, 1)
 )";
 
 /// Depth-stencil blits, requires stencil export support ([[stencil]]).
@@ -226,6 +272,41 @@ float3 present_lanczos(texture2d<float> tex, float2 uv) {
     return clamp(float3(sum) / max(total, 1e-4f), 0.0f, 1.0f);
 }
 
+// Contrast adaptive sharpening of a pixel from its four neighbours, strength 0 to 1: sharpens
+// where the picture is soft and leaves strong edges alone (fewer halos than an unsharp mask).
+//
+// After AMD FidelityFX CAS (https://github.com/GPUOpen-Effects/FidelityFX-CAS):
+// Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+static half3 cas_sharpen(half3 center, half3 left, half3 right, half3 up, half3 down,
+                         float strength) {
+    half3 mn = min(min(min(left, right), min(up, down)), center);
+    half3 mx = max(max(max(left, right), max(up, down)), center);
+    half3 amp = sqrt(clamp(min(mn, half(2.0f) - mx) / max(mx, half(0.001f)), half(0.0f),
+                           half(1.0f)));
+    half peak = half(-1.0f / mix(8.0f, 5.0f, strength));
+    half3 w = amp * peak;
+    return clamp((center + (left + right + up + down) * w) / (half(1.0f) + half(4.0f) * w),
+                 half(0.0f), half(1.0f));
+}
+
 fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen [[texture(0)]],
                            sampler s [[sampler(0)]], constant PresentUniforms& u [[buffer(1)]]) {
     if (u.use_fill != 0) {
@@ -265,39 +346,10 @@ fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen 
         half3 down = half3(screen.sample(s, uv + float2(0.0f, texel.y)).rgb);
         half3 up = half3(screen.sample(s, uv - float2(0.0f, texel.y)).rgb);
         if (u.sharpen_method == 1) {
-            // Contrast adaptive sharpening (AMD FidelityFX CAS, MIT): sharpens where the picture
-            // is soft and leaves strong edges alone, so there are fewer halos than with the
-            // unsharp mask. The amount (0.015 per percent) maps to its strength 0 to 1.
-            //
-            // After AMD FidelityFX CAS (https://github.com/GPUOpen-Effects/FidelityFX-CAS):
-            // Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
-            //
-            // Permission is hereby granted, free of charge, to any person obtaining a copy
-            // of this software and associated documentation files (the "Software"), to deal
-            // in the Software without restriction, including without limitation the rights
-            // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-            // copies of the Software, and to permit persons to whom the Software is
-            // furnished to do so, subject to the following conditions:
-            //
-            // The above copyright notice and this permission notice shall be included in all
-            // copies or substantial portions of the Software.
-            //
-            // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-            // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-            // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-            // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-            // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-            // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-            // SOFTWARE.
-            half3 mn = min(min(min(left, right), min(up, down)), center);
-            half3 mx = max(max(max(left, right), max(up, down)), center);
-            half3 amp = sqrt(clamp(min(mn, half(2.0f) - mx) / max(mx, half(0.001f)), half(0.0f),
-                                   half(1.0f)));
-            float strength = clamp(amount / 1.2f, 0.0f, 1.0f);
-            half peak = half(-1.0f / mix(8.0f, 5.0f, strength));
-            half3 w = amp * peak;
-            center = clamp((center + (left + right + up + down) * w) / (half(1.0f) + half(4.0f) * w),
-                           half(0.0f), half(1.0f));
+            // Contrast adaptive sharpening (cas_sharpen): sharpens where the picture is soft and
+            // leaves strong edges alone, so there are fewer halos than with the unsharp mask. The
+            // amount (0.015 per percent) maps to its strength 0 to 1.
+            center = cas_sharpen(center, left, right, up, down, clamp(amount / 1.2f, 0.0f, 1.0f));
         } else {
             // Unsharp mask: add the difference to the average of the four neighbours.
             half3 around = right + left + down + up;
@@ -367,6 +419,225 @@ fragment float4 present_interlaced_fs(PresentVOut in [[stage_in]],
                        ? left.sample(s, in.tex_coord).rgb
                        : right.sample(s, in.tex_coord).rgb;
     return float4(color, 1.0f);
+}
+
+// Frame generation: the real frame over the made one where no motion explains the change between
+// the two real frames (MetalFX would morph one into the other there). The texture coordinates are
+// those of the area in the made frame; fill_color holds the area's place in the real picture
+// (x, y, width, height, as texture coordinates). The misfit texture has one value per 8x8 block:
+// the average luma difference of its best match.
+fragment float4 made_fallback_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                                 texture2d<float> misfit [[texture(1)]],
+                                 constant PresentUniforms& u [[buffer(1)]],
+                                 constant float4& game_area [[buffer(2)]]) {
+    // The area with the game's own motion (shares of the frame generation area) is left alone.
+    if (game_area.z > 0.0f && all(in.tex_coord >= game_area.xy) &&
+        all(in.tex_coord <= game_area.xy + game_area.zw)) {
+        discard_fragment();
+    }
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float2 step = 1.0f / float2(misfit.get_width(), misfit.get_height());
+    float m = 0.0f;
+    for (int y = -1; y <= 1; ++y) {
+        for (int x = -1; x <= 1; ++x) {
+            m = max(m, misfit.sample(linear_sampler, in.tex_coord + float2(x, y) * step).r);
+        }
+    }
+    const float show = smoothstep(0.08f, 0.18f, m);
+    if (show <= 0.0f) {
+        discard_fragment();
+    }
+    const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
+    return float4(real.sample(linear_sampler, uv).rgb, show);
+}
+
+// Diagnostic: the game's motion vectors over the screen. Red to the right, green downwards (by
+// where the pixel was in the frame before), stronger the further it moved; still pixels stay
+// clear.
+fragment float4 motion_view_fs(PresentVOut in [[stage_in]], texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 raw = motion.sample(nearest_sampler, in.tex_coord).rg;
+    if (abs(raw.x) > 10000.0f) {
+        // The 2D mark (MSL::MOTION_OVERLAY_MARK): white, frame generation shows the real frame.
+        return float4(1.0f, 1.0f, 1.0f, 0.55f);
+    }
+    // In pixels of the render target: 16 of them is full color.
+    const float2 m = raw / 16.0f;
+    const float strength = clamp(length(m), 0.0f, 1.0f);
+    if (strength < 0.02f) {
+        discard_fragment();
+    }
+    return float4(0.5f + 0.5f * clamp(m.x, -1.0f, 1.0f), 0.5f + 0.5f * clamp(m.y, -1.0f, 1.0f),
+                  1.0f - 0.5f * strength, 0.75f * strength);
+}
+
+// The game's motion vectors of a screen drawn into the motion input of MetalFX frame interpolation
+// (RG16Float, pixels of that input). The motion is stored in pixels of the game's render target;
+// this quad maps the input's pixels to the render target's texture coordinates (rotated, maybe
+// flipped, cropped and scaled), and how they change from one pixel to the next (constant over
+// the quad) turns the one into the other.
+// Also the per-pixel 2D mask (R8): where text, menus and HUDs were drawn over the picture (the 2D
+// mark, MSL::MOTION_OVERLAY_MARK, more than MSL::MOTION_OVERLAY_THRESHOLD). Those pixels get no
+// motion, and the made frame shows the real frame there (made_overlay_fs).
+struct GameMotionOut {
+    float2 motion [[color(0)]];
+    float mask [[color(1)]];
+};
+
+fragment GameMotionOut game_motion_layout_fs(PresentVOut in [[stage_in]],
+                                             texture2d<float> motion [[texture(0)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 jx = dfdx(in.tex_coord);
+    const float2 jy = dfdy(in.tex_coord);
+    const float2 m = motion.sample(nearest_sampler, in.tex_coord).rg;
+    GameMotionOut out;
+    out.motion = float2(0.0f);
+    // Half a pixel of the input to each side as well, so thin strokes of letters are not missed
+    // when the input is smaller than the game's picture.
+    float mark = abs(m.x) > 10000.0f ? 1.0f : 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset = ((i & 1) != 0 ? 0.5f : -0.5f) * jx + ((i & 2) != 0 ? 0.5f : -0.5f) * jy;
+        mark = max(mark, abs(motion.sample(nearest_sampler, in.tex_coord + offset).r) > 10000.0f
+                             ? 1.0f
+                             : 0.0f);
+    }
+    out.mask = mark;
+    if (abs(m.x) > 10000.0f) {
+        return out;
+    }
+    const float2 duv = m / float2(motion.get_width(), motion.get_height());
+    // Solve jx * d.x + jy * d.y = duv for the move d in pixels of the input.
+    const float det = jx.x * jy.y - jy.x * jx.y;
+    if (abs(det) < 1e-12f) {
+        return out;
+    }
+    out.motion =
+        float2((duv.x * jy.y - jy.x * duv.y) / det, (jx.x * duv.y - duv.x * jx.y) / det);
+    return out;
+}
+
+// The per-pixel 2D mask over a made frame: where the real frame after it or the one before it
+// has text, a menu or a HUD (game_motion_layout_fs), the real frame after it is shown instead of
+// what MetalFX made. 2D changes at the game's own frame rate and is never scrambled; the 3D
+// picture around it keeps all made frames. use_fill: the mask of the frame before is valid.
+// Also next to the 2D, where the picture moves: MetalFX takes a made pixel from the real frames
+// half its motion away to either side, and where that is the 2D it made a copy of it there, moved
+// by the scene's motion (a second, broken A button beside the one of Majora's Mask while the
+// camera turns). Those pixels show the real frame as well, fading out to the motion's full length.
+// How much of the real frame each pixel shows is worked out at the size of the masks (that of
+// the interpolation's input) by made_overlay_alpha_fs, and made_overlay_fs only looks it up for
+// each pixel of the screen.
+static float made_overlay_mask(texture2d<float> mask_now, texture2d<float> mask_before,
+                               bool before, float2 uv) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    float value = mask_now.sample(linear_sampler, uv).r;
+    if (before) {
+        value = max(value, mask_before.sample(linear_sampler, uv).r);
+    }
+    return value;
+}
+
+fragment float made_overlay_alpha_fs(PresentVOut in [[stage_in]],
+                                     texture2d<float> mask_now [[texture(0)]],
+                                     texture2d<float> mask_before [[texture(1)]],
+                                     texture2d<float> motion [[texture(2)]],
+                                     constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 size = float2(mask_now.get_width(), mask_now.get_height());
+    const float2 step = 0.75f / size;
+    const bool before = u.use_fill != 0;
+    float m = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset = float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+        m = max(m, made_overlay_mask(mask_now, mask_before, before, in.tex_coord + offset));
+    }
+    float alpha = smoothstep(0.0f, 0.5f, m);
+    if (alpha < 0.99f) {
+        // The motion of this pixel (pixels of the motion input, the mask's size), to either side.
+        const float2 d = motion.sample(nearest_sampler, in.tex_coord).rg / size;
+        if (dot(d * size, d * size) > 1.0f) {
+            for (int i = 1; i <= 4; ++i) {
+                const float t = 0.25f * float(i);
+                const float weight = t <= 0.5f ? 1.0f : (t < 1.0f ? 0.6f : 0.3f);
+                const float near =
+                    max(made_overlay_mask(mask_now, mask_before, before, in.tex_coord + t * d),
+                        made_overlay_mask(mask_now, mask_before, before, in.tex_coord - t * d));
+                alpha = max(alpha, weight * smoothstep(0.0f, 0.5f, near));
+            }
+        }
+    }
+    return alpha;
+}
+
+fragment float4 made_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                                texture2d<float> overlay_alpha [[texture(1)]],
+                                constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    const float alpha = overlay_alpha.sample(linear_sampler, in.tex_coord).r;
+    if (alpha < 0.01f) {
+        discard_fragment();
+    }
+    const float2 uv = u.fill_color.xy + in.tex_coord * u.fill_color.zw;
+    return float4(real.sample(linear_sampler, uv).rgb, alpha);
+}
+
+// Temporal anti-aliasing: where the picture has text, menus or HUDs (the 2D mask, half a pixel of
+// the picture around it as well), the picture as the game drew it over the scaler's output. 2D
+// is drawn without the jitter, and the scaler, which turns the jitter back over the whole
+// picture, moved it the other way; fine pixel art (a time-of-day bar) also changes its shape
+// with each shift, which history-less pixels (the reactive mask) cannot steady.
+fragment float4 taa_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> real [[texture(0)]],
+                               texture2d<float> mask [[texture(1)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    const float2 step = 0.75f / float2(mask.get_width(), mask.get_height());
+    float m = mask.sample(nearest_sampler, in.tex_coord).r;
+    for (int i = 0; i < 4; ++i) {
+        const float2 offset =
+            float2((i & 1) != 0 ? step.x : -step.x, (i & 2) != 0 ? step.y : -step.y);
+        m = max(m, mask.sample(nearest_sampler, in.tex_coord + offset).r);
+    }
+    if (m < 0.5f) {
+        discard_fragment();
+    }
+    // Filtered: with MetalFX Temporal the output is larger than the picture (at the same size
+    // this samples the texel centers, as nearest did).
+    constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
+    return float4(real.sample(linear_sampler, in.tex_coord).rgb, 1.0f);
+}
+
+// Temporal anti-aliasing's output sharpened (cas_sharpen), pixel for pixel: MetalFX's temporal
+// scaler at 1:1 has no sharpness of its own and comes out softer than the picture it was given.
+// sharpness: 1-100 percent, the strength 0 to 1.
+fragment float4 taa_sharpen_fs(PresentVOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                               constant PresentUniforms& u [[buffer(1)]]) {
+    const int2 size = int2(src.get_width(), src.get_height());
+    const int2 p = clamp(int2(in.position.xy), int2(0), size - 1);
+    const float4 c = src.read(uint2(p));
+    const half3 left = half3(src.read(uint2(max(p.x - 1, 0), p.y)).rgb);
+    const half3 right = half3(src.read(uint2(min(p.x + 1, size.x - 1), p.y)).rgb);
+    const half3 up = half3(src.read(uint2(p.x, max(p.y - 1, 0))).rgb);
+    const half3 down = half3(src.read(uint2(p.x, min(p.y + 1, size.y - 1))).rgb);
+    const float strength = clamp(float(u.sharpness) / 100.0f, 0.0f, 1.0f);
+    return float4(float3(cas_sharpen(half3(c.rgb), left, right, up, down, strength)), c.a);
+}
+
+// The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation
+// (R32Float), with the screen's own vertices. MetalFX takes "nearer is larger": a game whose
+// depth test keeps smaller values (use_fill set here) has it turned around. With fill_color.x,
+// where a layer over the picture drawn without writing depth (a fairy) wrote its own motion, its
+// depth from the motion of the same picture (z: 1 + its depth, MetalFSConfig::motion_output 3).
+fragment float depth_layout_fs(PresentVOut in [[stage_in]], texture2d<float> depth [[texture(0)]],
+                               texture2d<float> layers [[texture(1)]],
+                               constant PresentUniforms& u [[buffer(1)]]) {
+    constexpr sampler nearest_sampler(filter::nearest, address::clamp_to_edge);
+    float d = depth.sample(nearest_sampler, in.tex_coord).r;
+    if (u.fill_color.x != 0.0f) {
+        const float layer = layers.sample(nearest_sampler, in.tex_coord).b;
+        if (layer >= 1.0f) {
+            d = layer - 1.0f;
+        }
+    }
+    return u.use_fill != 0 ? 1.0f - d : d;
 }
 )";
 

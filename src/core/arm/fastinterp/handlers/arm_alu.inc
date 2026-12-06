@@ -13,47 +13,48 @@
         state_.thumb_mode = new_pc & 1; \
         SET_PC(new_pc & ~1u); \
         executed += inst->ticks; \
-        goto chain; \
+        GOTO_CHAIN(); \
     } \
     ADVANCE_AND_DISPATCH(); \
 } while(0)
 
-handle_And: {
+HANDLE_BEGIN(And) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] & op2;
     ALU_DISPATCH();
 }
 
-handle_Eor: {
+HANDLE_BEGIN(Eor) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] ^ op2;
     ALU_DISPATCH();
 }
 
-handle_Sub: {
+HANDLE_BEGIN(Sub) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] - op2;
     ALU_DISPATCH();
 }
 
-handle_Rsb: {
+HANDLE_BEGIN(Rsb) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = op2 - state_.regs[inst->dp.rn];
     ALU_DISPATCH();
 }
 
-handle_Add: {
+HANDLE_BEGIN(Add) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] + op2;
     ALU_DISPATCH();
 }
 
-handle_Adc: {
+HANDLE_BEGIN(Adc) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     u32 c = state_.lazy_flags.GetC() ? 1 : 0;
@@ -61,7 +62,8 @@ handle_Adc: {
     ALU_DISPATCH();
 }
 
-handle_Sbc: {
+HANDLE_BEGIN(Sbc) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     u32 c = state_.lazy_flags.GetC() ? 1 : 0;
@@ -69,7 +71,8 @@ handle_Sbc: {
     ALU_DISPATCH();
 }
 
-handle_Rsc: {
+HANDLE_BEGIN(Rsc) {
+    FLAGS_READY();
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     u32 c = state_.lazy_flags.GetC() ? 1 : 0;
@@ -77,7 +80,8 @@ handle_Rsc: {
     ALU_DISPATCH();
 }
 
-handle_Tst: {
+HANDLE_BEGIN(Tst) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -96,7 +100,8 @@ handle_Tst: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Teq: {
+HANDLE_BEGIN(Teq) {
+    FLAGS_READY();
     CHECK_COND();
     const u32 old_nzcv = state_.lazy_flags.GetPacked();
     bool carry = (old_nzcv >> 29) & 1;
@@ -115,7 +120,7 @@ handle_Teq: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Cmp: {
+HANDLE_BEGIN(Cmp) {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -133,7 +138,7 @@ handle_Cmp: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Cmn: {
+HANDLE_BEGIN(Cmn) {
     CHECK_COND();
     u32 op1 = state_.regs[inst->dp.rn];
     u32 op2 = GetOp2Fast();
@@ -151,28 +156,28 @@ handle_Cmn: {
     ADVANCE_AND_DISPATCH();
 }
 
-handle_Orr: {
+HANDLE_BEGIN(Orr) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] | op2;
     ALU_DISPATCH();
 }
 
-handle_Mov: {
+HANDLE_BEGIN(Mov) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = op2;
     ALU_DISPATCH();
 }
 
-handle_Bic: {
+HANDLE_BEGIN(Bic) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = state_.regs[inst->dp.rn] & ~op2;
     ALU_DISPATCH();
 }
 
-handle_Mvn: {
+HANDLE_BEGIN(Mvn) {
     CHECK_COND();
     u32 op2 = GetOp2Fast();
     state_.regs[inst->rd] = ~op2;
