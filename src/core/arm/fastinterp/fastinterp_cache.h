@@ -21,10 +21,17 @@ namespace Core::FastInterp {
 // blocks, with LRU replacement. The blocks themselves are packed one after the other in an arena:
 // a block takes only the room of its own instructions (the average block has about 7 of the 32
 // slots a BasicBlock can hold), so the same memory holds about four times as many blocks as when
-// every entry had a full-size block of its own. When the arena is full the whole cache is flushed.
+// every entry had a full-size block of its own.
+//
+// The arena is used as a ring. Blocks are written one after the other; when the end is reached,
+// writing starts over at the front, and the memory ahead of it is taken back a segment at a time:
+// the blocks still in that segment (the oldest) are dropped, and pointers into it (chain targets)
+// cleared. So the memory of blocks evicted from a full set or invalidated is used again, and a
+// full arena costs a sixteenth of the blocks instead of all of them.
 
-/// Number of sets in the cache (power of 2)
-constexpr size_t CACHE_SETS = 16384;
+/// Number of sets in the cache (power of 2). Twice the sets rather than twice the ways: the same
+/// capacity, and a lookup still compares 4 tags in one cache line.
+constexpr size_t CACHE_SETS = 32768;
 
 /// Number of ways per set (associativity)
 constexpr size_t CACHE_WAYS = 4;
@@ -32,8 +39,12 @@ constexpr size_t CACHE_WAYS = 4;
 /// Total number of cache entries
 constexpr size_t CACHE_SIZE = CACHE_SETS * CACHE_WAYS;
 
-/// Bytes of the arena the blocks are packed into (reserved, not touched until used)
-constexpr size_t CACHE_ARENA_BYTES = 16 * 1024 * 1024;
+/// Bytes of the arena the blocks are packed into (reserved, not touched until used). An average
+/// block takes about 180 bytes, so this holds about as many blocks as the table has entries.
+constexpr size_t CACHE_ARENA_BYTES = 24 * 1024 * 1024;
+
+/// The arena is taken back in pieces of this size when it is used again from the front.
+constexpr size_t CACHE_ARENA_SEGMENT = CACHE_ARENA_BYTES / 16;
 
 /// Invalid tag marker (a guest PC of 0xFFFFFFFF can never be a real block start)
 constexpr u32 INVALID_TAG = 0xFFFFFFFF;
@@ -124,8 +135,30 @@ public:
     /// instructions, the last being the EndBlock terminator) packed into the arena, in place of
     /// the block of the same PC if there is one, else of the least recently used way of its set.
     /// The block it replaces is poisoned, so chains to it fizzle (they must not run code that
-    /// InvalidateRange can no longer find). Returns the new block.
+    /// InvalidateRange can no longer find). Returns the new block. Must not be called while a
+    /// block runs: the arena memory it takes back may be that block's.
     BasicBlock* Insert(const BasicBlock& src) {
+        // Room in the arena first: taking memory back drops blocks, which may free a way.
+        const size_t bytes = BlockBytes(src.inst_count);
+        if (arena_reset_) {
+            arena_used_ = 0;
+            free_end_ = CACHE_ARENA_BYTES;
+            wrapped_ = false;
+            arena_reset_ = false;
+        }
+        if (arena_used_ + bytes > CACHE_ARENA_BYTES) {
+            // The end: start over at the front (everything behind the write position up to the
+            // end was taken back already, since a block is smaller than a segment)
+            arena_used_ = 0;
+            free_end_ = 0;
+            wrapped_ = true;
+            ++arena_wraps_;
+        }
+        while (arena_used_ + bytes > free_end_) {
+            Reclaim(free_end_, std::min(free_end_ + CACHE_ARENA_SEGMENT, CACHE_ARENA_BYTES));
+            free_end_ = std::min(free_end_ + CACHE_ARENA_SEGMENT, CACHE_ARENA_BYTES);
+        }
+
         const u32 pc = src.start_pc;
         const u32 set_idx = GetSetIndex(pc);
         const u32 base = set_idx * CACHE_WAYS;
@@ -153,24 +186,6 @@ public:
             Poison(blocks_[base + way]);
         }
 
-        const size_t bytes = BlockBytes(src.inst_count);
-        if (arena_reset_) {
-            arena_used_ = 0;
-            arena_reset_ = false;
-        }
-        if (arena_used_ + bytes > CACHE_ARENA_BYTES) {
-            // Full: everything goes (the chosen way is free again with the rest)
-            for (size_t i = 0; i < CACHE_SIZE; ++i) {
-                if (tags_[i] != INVALID_TAG) {
-                    tags_[i] = INVALID_TAG;
-                    Poison(blocks_[i]);
-                }
-            }
-            std::memset(lru_state_.data(), 0, lru_state_.size());
-            arena_used_ = 0;
-            ++arena_flushes_;
-        }
-
         auto* block = reinterpret_cast<BasicBlock*>(arena_ + arena_used_);
         arena_used_ += bytes;
         std::memcpy(static_cast<void*>(block), &src, CopyBytes(src.inst_count));
@@ -182,6 +197,15 @@ public:
         return block;
     }
 
+    /// Bytes of the arena never used since the cache started (or was cleared). Decoding ahead of
+    /// time stops while less than some is left, so it does not push out code the game runs.
+    size_t FreshBytes() const {
+        if (arena_reset_) {
+            return CACHE_ARENA_BYTES;
+        }
+        return wrapped_ ? 0 : CACHE_ARENA_BYTES - arena_used_;
+    }
+
     /// Blocks dropped because their set was full, since the last call.
     u64 TakeEvictions() {
         const u64 n = evictions_;
@@ -189,10 +213,17 @@ public:
         return n;
     }
 
-    /// Times the arena was full (and the whole cache flushed), since the last call.
-    u64 TakeArenaFlushes() {
-        const u64 n = arena_flushes_;
-        arena_flushes_ = 0;
+    /// Blocks dropped to take their arena memory back (the oldest), since the last call.
+    u64 TakeReclaimed() {
+        const u64 n = reclaimed_;
+        reclaimed_ = 0;
+        return n;
+    }
+
+    /// Times writing blocks started over at the front of the arena, since the last call.
+    u64 TakeArenaWraps() {
+        const u64 n = arena_wraps_;
+        arena_wraps_ = 0;
         return n;
     }
 
@@ -220,6 +251,32 @@ private:
         const u32 last = (std::max(block->end_pc, block->start_pc + 1) - 1) >> PAGE_BITS;
         for (u32 page = first; page <= last; ++page) {
             decoded_pages_[page >> 6] |= u64{1} << (page & 63);
+        }
+    }
+
+    /// Takes back the arena bytes [lo, hi): the blocks that start there leave the table, and
+    /// chain targets that point there are cleared (to blocks of the table, or to blocks evicted or
+    /// invalidated before; those still fizzle, but their memory is about to hold other blocks).
+    /// Pointers to blocks that left the table are only ever held by chain targets: a block is not
+    /// running, and the blocks left out of the table were poisoned (their own chain is cleared).
+    void Reclaim(size_t lo, size_t hi) {
+        const u8* const begin = arena_ + lo;
+        const u8* const end = arena_ + hi;
+        const auto inside = [begin, end](const void* p) {
+            const auto* b = static_cast<const u8*>(p);
+            return b >= begin && b < end;
+        };
+        for (size_t i = 0; i < CACHE_SIZE; ++i) {
+            if (tags_[i] == INVALID_TAG) {
+                continue;
+            }
+            BasicBlock* const block = blocks_[i];
+            if (inside(block)) {
+                tags_[i] = INVALID_TAG;
+                ++reclaimed_;
+            } else if (block->chain_target != nullptr && inside(block->chain_target)) {
+                block->chain_target = nullptr;
+            }
         }
     }
 
@@ -272,9 +329,12 @@ private:
 
     u8* arena_;
     size_t arena_used_ = 0;
+    size_t free_end_ = CACHE_ARENA_BYTES; ///< [arena_used_, free_end_) holds no block in use
+    bool wrapped_ = false;     ///< writing has started over at the front at least once
     bool arena_reset_ = false; ///< the arena is used from its start again at the next Insert
     u64 evictions_ = 0;
-    u64 arena_flushes_ = 0;
+    u64 reclaimed_ = 0;
+    u64 arena_wraps_ = 0;
 
     static constexpr u32 PAGE_BITS = 12;
     /// One bit per 4 KiB guest page: set when a block was decoded from it.

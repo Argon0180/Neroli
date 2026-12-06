@@ -107,18 +107,57 @@ void ARM_FastInterp::ReportCodeStats(u64 now_ns) {
                  "FastInterp core {}: new code in the last {:.1f} s: {} blocks decoded ({} "
                  "instructions) in {:.1f} ms (slowest {} us); {} invalidations ({} needed a scan) "
                  "in {:.1f} ms; {} cache flushes in {:.1f} ms; {} decoded blocks evicted from a full set, "
-                 "{} times the arena was full, {} decoded again for the other mode",
+                 "{} of the oldest dropped to use their memory again ({} times from the front), {} "
+                 "decoded again for the other mode; {} decoded ahead of time",
                  GetID(), static_cast<double>(now_ns - st.window_start_ns) / 1e9, st.decodes,
                  st.decoded_insts, static_cast<double>(st.decode_ns) / 1e6, st.decode_max_ns / 1000,
                  st.invalidates, st.invalidate_scans, static_cast<double>(st.invalidate_ns) / 1e6,
-                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.arena_flushes, st.mode_redecodes);
+                 st.clears, static_cast<double>(st.clear_ns) / 1e6, st.evictions, st.reclaimed, st.arena_wraps, st.mode_redecodes, st.ahead);
     }
     st = CodeStats{};
     st.window_start_ns = now_ns;
 }
 
+int ARM_FastInterp::Precompile(u64 descriptor, std::size_t keep_free) {
+    if (running_) {
+        return 2;
+    }
+    if (cache_.FreshBytes() < keep_free) {
+        return 1;
+    }
+    const u32 pc = static_cast<u32>(descriptor);
+    const bool thumb = (descriptor >> 32) & 1;
+    if (!state_.page_pointers[pc >> 12]) {
+        return 0;
+    }
+    if (const BasicBlock* block = cache_.Lookup(pc); block && block->IsThumb() == thumb) {
+        return 0; // there already
+    }
+    // The decoder reads the mode from the state: lend it the block's own
+    const bool thumb_mode = state_.thumb_mode;
+    state_.thumb_mode = thumb;
+    const u64 t0 = NowNs();
+    scratch_.start_pc = pc;
+    scratch_.end_pc = pc;
+    scratch_.exec_count = 0;
+    scratch_.flags = 0;
+    DecodeBlockInto(&scratch_, pc);
+    cache_.Insert(scratch_);
+    const u64 t1 = NowNs();
+    state_.thumb_mode = thumb_mode;
+    code_stats_.ahead++;
+    code_stats_.evictions += cache_.TakeEvictions();
+    code_stats_.reclaimed += cache_.TakeReclaimed();
+    code_stats_.arena_wraps += cache_.TakeArenaWraps();
+    if (g_block_decode_hook != nullptr) {
+        g_block_decode_hook(descriptor, t1 - t0);
+    }
+    return 0;
+}
+
 void ARM_FastInterp::Run() {
     halted_ = false;
+    running_ = true;
     const u64 run_t0 = NowNs();
     const s64 run_downcount0 = timer->GetDowncount();
 
@@ -161,7 +200,11 @@ void ARM_FastInterp::Run() {
             code_stats_.decode_ns += t1 - t0;
             code_stats_.decode_max_ns = std::max(code_stats_.decode_max_ns, t1 - t0);
             code_stats_.evictions += cache_.TakeEvictions();
-            code_stats_.arena_flushes += cache_.TakeArenaFlushes();
+            code_stats_.reclaimed += cache_.TakeReclaimed();
+            code_stats_.arena_wraps += cache_.TakeArenaWraps();
+            if (g_block_decode_hook != nullptr) {
+                g_block_decode_hook(Descriptor(pc, state_.thumb_mode), t1 - t0);
+            }
         }
 
         u64 executed = ExecuteBlock(block);
@@ -189,6 +232,7 @@ void ARM_FastInterp::Run() {
         }
     }
 
+    running_ = false;
     const u64 run_t1 = NowNs();
     const s64 run_downcount1 = timer->GetDowncount();
     code_stats_.run_ns += run_t1 - run_t0;

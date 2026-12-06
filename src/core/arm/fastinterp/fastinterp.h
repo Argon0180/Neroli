@@ -23,6 +23,10 @@ class SVCContext;
 
 namespace Core::FastInterp {
 
+/// Called for each block of game code decoded, with its descriptor (see ARM_FastInterp::Descriptor)
+/// and how long decoding it took. Set by the frontend (the code warm-up); null when unused.
+inline void (*g_block_decode_hook)(u64 descriptor, u64 nanoseconds) = nullptr;
+
 class ARM_FastInterp final : public ARM_Interface {
 public:
     ARM_FastInterp(Core::System& system, Memory::MemorySystem& memory, u32 id,
@@ -59,6 +63,17 @@ public:
     bool HasSingleInstructionBreakAccuracy() override {
         return false;
     }
+
+    /// What names a block of game code: its address, and bit 32 set for Thumb code.
+    static constexpr u64 Descriptor(u32 pc, bool thumb) {
+        return pc | (thumb ? u64{1} << 32 : 0);
+    }
+
+    /// Decodes the block a descriptor names into the cache ahead of time, from the memory as it is
+    /// now, unless it is there already. Returns 0 when done (or nothing to do), 1 when the cache
+    /// has less than `keep_free` bytes it never used (decoding more would push out code in use),
+    /// 2 while the core runs (only between runs, from the emulation thread).
+    int Precompile(u64 descriptor, std::size_t keep_free);
 
 protected:
     std::shared_ptr<Memory::PageTable> GetPageTable() const override;
@@ -137,6 +152,7 @@ private:
     std::unique_ptr<Kernel::SVCContext> svc_context_;
 
     bool halted_{false};
+    bool running_{false}; ///< inside Run (Precompile must not touch the cache then)
 
     // The tail-call interpreter (FASTINTERP_MUSTTAIL) keeps the block it is in and the number of
     // blocks chained so far here, since its handlers pass only the interpreter, the instruction,
@@ -161,7 +177,9 @@ private:
         u64 clears = 0;
         u64 clear_ns = 0;
         u64 evictions = 0;      ///< decoded blocks dropped to make room
-        u64 arena_flushes = 0;  ///< times the block arena was full and the cache flushed
+        u64 reclaimed = 0;   ///< blocks dropped to use their arena memory again (the oldest)
+        u64 arena_wraps = 0; ///< times writing blocks started over at the front of the arena
+        u64 ahead = 0;       ///< blocks decoded ahead of time (Precompile)
         u64 mode_redecodes = 0; ///< blocks decoded again because the mode (ARM/Thumb) differed
         u64 run_ns = 0;    ///< host time inside Run
         u64 run_ticks = 0; ///< guest cycles run in it (the timer's downcount used up)
