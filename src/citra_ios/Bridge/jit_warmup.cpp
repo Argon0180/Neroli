@@ -24,6 +24,12 @@
 #include "core/arm/dynarmic/arm_dynarmic.h"
 #define AZAHAR_JIT_WARMUP 1
 #endif
+#ifdef HAVE_FASTINTERP
+#include "core/arm/fastinterp/fastinterp.h"
+#endif
+#if defined(AZAHAR_JIT_WARMUP) || defined(HAVE_FASTINTERP)
+#define AZAHAR_CODE_WARMUP 1
+#endif
 
 namespace JitWarmup {
 
@@ -39,7 +45,10 @@ constexpr std::size_t MAX_ENTRIES = 400'000;
 /// The code cache of a core is 32 MiB (see ARM_Dynarmic::MakeJit). Compiling ahead of time stops
 /// while less than this is left, so it never fills the cache: a full cache is thrown away as a
 /// whole, which would cost far more than it saves.
-constexpr std::size_t KEEP_FREE = 12 * 1024 * 1024;
+[[maybe_unused]] constexpr std::size_t KEEP_FREE = 12 * 1024 * 1024;
+/// The same for the fast interpreter's block arena (24 MiB, see fastinterp_cache.h): once it is
+/// full its oldest blocks make room, which may be code the game runs.
+constexpr std::size_t KEEP_FREE_INTERP = 8 * 1024 * 1024;
 /// Compiling ahead of time stops this long before the frame limiter's deadline, so the next frame
 /// starts on time even when a block takes long.
 constexpr auto DEADLINE_MARGIN = std::chrono::microseconds{2000};
@@ -120,7 +129,7 @@ void Load() {
     }
     u32 header[2]{};
     if (file.ReadArray(header, 2) != 2 || header[0] != FILE_MAGIC || header[1] != FILE_VERSION) {
-        LOG_WARNING(Frontend, "JIT warm-up: {} is not a profile of this version, starting over",
+        LOG_WARNING(Frontend, "Code warm-up: {} is not a profile of this version, starting over",
                     g_state.path);
         file.Close();
         FileUtil::Delete(g_state.path);
@@ -150,7 +159,7 @@ void Save() {
     }
     FileUtil::IOFile file(g_state.path, exists ? "ab" : "wb");
     if (!file.IsOpen()) {
-        LOG_WARNING(Frontend, "JIT warm-up: could not write {}", g_state.path);
+        LOG_WARNING(Frontend, "Code warm-up: could not write {}", g_state.path);
         return;
     }
     if (!exists) {
@@ -161,20 +170,29 @@ void Save() {
     g_state.fresh.clear();
 }
 
-#ifdef AZAHAR_JIT_WARMUP
-Core::ARM_Dynarmic* AppCore() {
+#ifdef AZAHAR_CODE_WARMUP
+/// Prepares a block on the core the game runs on (core 0): compiled by the JIT, or decoded by the
+/// fast interpreter. Results as Precompile's: 0 done, 1 the cache is getting full, 2 not now.
+int PrecompileOnAppCore(u64 descriptor) {
     if (g_state.system == nullptr || g_state.system->GetNumCores() == 0) {
-        return nullptr;
+        return 2;
     }
-    return dynamic_cast<Core::ARM_Dynarmic*>(&g_state.system->GetCore(0));
+    Core::ARM_Interface& core = g_state.system->GetCore(0);
+#ifdef AZAHAR_JIT_WARMUP
+    if (auto* const jit = dynamic_cast<Core::ARM_Dynarmic*>(&core)) {
+        return jit->Precompile(descriptor, KEEP_FREE);
+    }
+#endif
+#ifdef HAVE_FASTINTERP
+    if (auto* const interp = dynamic_cast<Core::FastInterp::ARM_FastInterp*>(&core)) {
+        return interp->Precompile(descriptor, KEEP_FREE_INTERP);
+    }
+#endif
+    return 1; // A core that has nothing to prepare
 }
 
 void IdleWork(Clock::time_point deadline) {
     if (!g_state.enabled || g_state.queue.empty() || g_state.cache_low) {
-        return;
-    }
-    Core::ARM_Dynarmic* const core = AppCore();
-    if (core == nullptr) {
         return;
     }
     const Clock::time_point stop = deadline - DEADLINE_MARGIN;
@@ -188,14 +206,14 @@ void IdleWork(Clock::time_point deadline) {
             g_state.skipped++;
             continue;
         }
-        const int result = core->Precompile(entry.descriptor, KEEP_FREE);
+        const int result = PrecompileOnAppCore(entry.descriptor);
         if (result == 2) {
             break; // Executing, try again at the next frame
         }
         if (result == 1) {
             g_state.cache_low = true;
             LOG_INFO(Frontend,
-                     "JIT warm-up: the code cache is getting full, {} blocks of earlier runs are "
+                     "Code warm-up: the code cache is getting full, {} blocks of earlier runs are "
                      "left to be compiled when the game needs them",
                      g_state.queue.size());
             g_state.queue.clear();
@@ -231,7 +249,7 @@ void Start(Core::System& system, const std::string& path, bool enabled) {
     g_state.active = true;
     g_state.path = path;
     g_state.last_log = g_state.last_save = Clock::now();
-#ifdef AZAHAR_JIT_WARMUP
+#ifdef AZAHAR_CODE_WARMUP
     g_state.enabled = enabled;
 #else
     g_state.enabled = false;
@@ -240,12 +258,12 @@ void Start(Core::System& system, const std::string& path, bool enabled) {
         return;
     }
     Load();
-#ifdef AZAHAR_JIT_WARMUP
+#ifdef AZAHAR_CODE_WARMUP
     system.RegisterIdleWork(IdleWork);
     system.RegisterCodeInvalidated(CodeInvalidated);
 #endif
     LOG_INFO(Frontend,
-             "JIT warm-up: {} blocks of game code from earlier runs are compiled ahead of time "
+             "Code warm-up: {} blocks of game code from earlier runs are prepared ahead of time "
              "while the game waits for the next frame",
              g_state.queue.size());
 }
@@ -305,7 +323,7 @@ void Tick() {
         return count > 0 ? static_cast<double>(ns) / static_cast<double>(count) / 1000.0 : 0.0;
     };
     LOG_INFO(Frontend,
-             "JIT: {} blocks compiled while playing ({:.0f} us each, {:.1f} ms in all), {} ahead "
+             "Code: {} blocks prepared while playing ({:.0f} us each, {:.1f} ms in all), {} ahead "
              "of time ({:.0f} us each); warm-up: {} waiting, {} queued again after code loads, "
              "{} skipped (other code at their address now), {} blocks known",
              g_state.compiled, average_us(g_state.compiled_ns, g_state.compiled),

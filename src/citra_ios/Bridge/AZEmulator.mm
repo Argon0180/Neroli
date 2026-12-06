@@ -33,6 +33,9 @@
 #include "citra_ios/Bridge/emu_window_ios.h"
 #include "citra_ios/Bridge/input_ios.h"
 #include "citra_ios/Bridge/jit_warmup.h"
+#ifdef HAVE_FASTINTERP
+#include "core/arm/fastinterp/fastinterp.h"
+#endif
 #include "common/file_derived.h"
 #include "common/file_preload.h"
 #include "core/file_sys/ncch_container.h"
@@ -1336,12 +1339,27 @@ const char* ThermalStateName() {
         // The app already tells the user JIT is missing when it opens, the log notes it here.
         LOG_WARNING(Frontend, "JIT is not enabled: the game runs with the fast interpreter");
     }
-    // The blocks of game code compiled in earlier runs, compiled ahead of time in this one. Next
+    // The blocks of game code prepared in earlier runs (compiled by the JIT, or decoded by the
+    // fast interpreter, each with a profile of its own), prepared ahead of time in this one. Next
     // to the shader cache, so Clear Shader Cache clears it too.
-    JitWarmup::Start(system,
-                     fmt::format("{}metal/jit/{:016X}.bin",
-                                 FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir), program_id),
-                     _jitWarmup && Settings::values.use_cpu_jit.GetValue());
+    {
+        const bool cpu_jit = Settings::values.use_cpu_jit.GetValue();
+        JitWarmup::Start(system,
+                         fmt::format("{}metal/jit/{:016X}{}.bin",
+                                     FileUtil::GetUserPath(FileUtil::UserPath::ShaderDir),
+                                     program_id, cpu_jit ? "" : ".interp"),
+                         _jitWarmup && (cpu_jit || Settings::values.use_fastinterp.GetValue()));
+    }
+#ifdef HAVE_FASTINTERP
+    // The fast interpreter reports each new block of game code it decodes, the same way.
+    Core::FastInterp::g_block_decode_hook = [](std::uint64_t descriptor,
+                                               std::uint64_t nanoseconds) {
+        const bool ahead_of_time = JitWarmup::OnBlockCompiled(descriptor, nanoseconds);
+        if (!ahead_of_time && Common::FrameCost::t_emulation_thread) {
+            Common::FrameCost::Add(Common::FrameCost::Kind::JitCompile, nanoseconds);
+        }
+    };
+#endif
     // The JIT reports each new block of game code and how long compiling it took (a patch of
     // dynarmic): for the slow frame log and the warm-up's profile.
     Dynarmic::g_block_compile_hook = [](std::uint64_t descriptor, std::uint64_t nanoseconds) {

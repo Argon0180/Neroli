@@ -155,8 +155,7 @@ struct GeneralSettingsView: View {
                     .disabled(!AZEmulator.isJITAvailable)
                 Toggle("Fastmem (Experimental)", isOn: $settings.fastmem)
                     .disabled(!settings.cpuJIT)
-                Toggle("JIT Warm-Up", isOn: $settings.jitWarmup)
-                    .disabled(!settings.cpuJIT)
+                Toggle("Code Warm-Up", isOn: $settings.jitWarmup)
                 Stepper(value: $settings.cpuClockPercentage, in: 25...400, step: 25) {
                     LabeledContent("CPU Clock", value: "\(settings.cpuClockPercentage)%")
                 }
@@ -165,7 +164,7 @@ struct GeneralSettingsView: View {
                     HelpList([
                         HelpItem("CPU JIT", "Runs the game's code through the recompiler (much faster). Only available while JIT is enabled."),
                         HelpItem("Fastmem (Experimental)", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
-                        HelpItem("JIT Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame, so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
+                        HelpItem("Code Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame (compiled by the JIT, or decoded by the fast interpreter without JIT), so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
                         HelpItem("CPU Clock", "The speed of the emulated 3DS processor. Above 100% can smooth out games that slow down on a real 3DS, below 100% saves work; some games misbehave away from 100%."),
                     ])
                 }
@@ -744,7 +743,7 @@ struct GraphicsSettingsView: View {
                         HelpItem("Hold Frame While Shaders Build", "Keeps showing the previous frame (up to three in a row) while a shader of a screen-sized picture is still building, so nothing flickers; the picture repeats for a moment instead."),
                         HelpItem("Wait for Shaders", "Lets a draw wait a few milliseconds for its shader first (at most four times that per frame), which avoids most missing objects for a tiny hitch."),
                         HelpItem("Disk Shader Cache", "Remembers the shaders of each game and builds them while it boots, so they don't need to be built again during play."),
-                        HelpItem("Clear Shader Cache", "Deletes the shader caches (and the JIT warm-up lists) of all games; they are built up again as you play."),
+                        HelpItem("Clear Shader Cache", "Deletes the shader caches (and the code warm-up lists) of all games; they are built up again as you play."),
                     ])
                 }
             }
