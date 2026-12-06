@@ -25,6 +25,7 @@
 #include <pthread/qos.h>
 #include <unistd.h>
 
+#include "audio_core/dsp_interface.h"
 #include "audio_core/input_details.h"
 #include "citra_ios/Bridge/camera_ios.h"
 #include "common/hacks/hack_manager.h"
