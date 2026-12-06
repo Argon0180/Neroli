@@ -1438,10 +1438,13 @@ constant int proctex_noise_table2[16] = {10,2,15,8,0,7,4,5,5,13,2,6,13,9,3,14};
 
             // The multipliers are uniforms (FSUniformData::tev_scale), not in the config.
             const char* const scale = index % 2 == 0 ? "xy" : "zw";
+            // The uniform in the combiner's type: float, or half once ToHalfPrecision turned
+            // the code into half (a half times a float uniform has no clamp to call).
             out += fmt::format("        combiner_output = float4("
-                               "clamp(color_output_{0} * fs.tev_scale[{1}].{2}, float3(0.0f), "
-                               "float3(1.0f)), "
-                               "clamp(alpha_output_{0} * fs.tev_scale[{1}].{3}, 0.0f, 1.0f));\n",
+                               "clamp(color_output_{0} * float(fs.tev_scale[{1}].{2}), "
+                               "float3(0.0f), float3(1.0f)), "
+                               "clamp(alpha_output_{0} * float(fs.tev_scale[{1}].{3}), 0.0f, "
+                               "1.0f));\n",
                                index, index / 2, scale[0], scale[1]);
         }
 
