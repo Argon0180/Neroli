@@ -738,9 +738,6 @@ const char* ThermalStateName() {
     quality.vertex_depth = configuration.hiddenSurfaceRemoval;
     quality.early_discard = configuration.earlyDiscard;
     quality.conservative_w_depth = configuration.fastWBufferDepth;
-    // Depth only at the vertices of W-buffered draws: off, it made surfaces lying on others
-    // disappear or flicker in games.
-    quality.vertex_w_depth = false;
     quality.draw_optimizations = configuration.drawOptimizations;
     quality.defer_clears = configuration.deferClears;
     quality.wait_for_gpu = configuration.waitForGPU;

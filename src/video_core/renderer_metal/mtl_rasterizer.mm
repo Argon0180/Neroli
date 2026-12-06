@@ -896,9 +896,7 @@ bool RasterizerMetal::Draw(HardwareDraw* hw_draw) {
         !shadow_rendering &&
         (key.write_mask == static_cast<u8>(MTLColorWriteMaskNone) ||
          key.color_format == static_cast<u32>(MTLPixelFormatInvalid));
-    // With the W-buffer depth in the vertices only, the fragment shader writes none.
-    traits.writes_depth = has_depth && !shadow_rendering && !vertex_depth &&
-                          !(conservative_depth && GetQualityOptions().vertex_w_depth);
+    traits.writes_depth = has_depth && !shadow_rendering && !vertex_depth;
     traits.conservative_depth = traits.writes_depth && conservative_depth;
     traits.alpha_test =
         output_merger.alpha_test.enable.Value() != 0 &&
