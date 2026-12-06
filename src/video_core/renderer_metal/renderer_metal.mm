@@ -651,6 +651,7 @@ private:
     /// callbacks of the interpolation (one frame at a time, so the values stay in order).
     id<MTLEvent> fg_event = nil;
     std::atomic<u64> fg_event_value{0};
+    u32 fg_swaps_before{0}; ///< Refreshes the game's frame before lasted (UseFrameGeneration)
     f32 fg_cadence{1.0f}; ///< Swaps per new frame of the game, smoothed: 2 for a 30 FPS game
     bool fg_hz_warned{};  ///< Logged that a 60 FPS game needs a 120 Hz display
     // Adaptive frame generation and pausing (AdaptFrameGeneration), on the emulation thread.
@@ -2096,8 +2097,16 @@ bool RendererMetal::UseFrameGeneration(const Layout::FramebufferLayout& layout) 
     // Whether the game draws at 30 FPS is counted in emulated time (how many 60 Hz refreshes go
     // by per new frame), not in real time: a game slowed down by anything must not look like a
     // 30 FPS game, or frame generation would keep it slow.
-    const u32 swaps = fg_swaps - fg_last_swaps;
+    u32 swaps = fg_swaps - fg_last_swaps;
     fg_last_swaps = fg_swaps;
+    // A hitch of a 30 FPS game is a frame that lasts 3 or more refreshes, often followed by one
+    // that lasts a single refresh (the game catching up). That one counts as a 30 FPS frame: two
+    // short ones were enough to turn frame generation off for the moment after every hitch.
+    const u32 lasted = swaps;
+    if (swaps == 1 && fg_swaps_before >= 3) {
+        swaps = 2;
+    }
+    fg_swaps_before = lasted;
     fg_cadence = fg_cadence * 0.8f + static_cast<f32>(std::min(swaps, 4u)) * 0.2f;
     const bool thirty_fps = fg_cadence >= 1.7f;
     // Only games that draw at 30 FPS: making a frame takes over 10 ms on an A18 Pro, which does

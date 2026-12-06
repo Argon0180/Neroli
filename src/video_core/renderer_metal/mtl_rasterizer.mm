@@ -1810,18 +1810,20 @@ void RasterizerMetal::NoteDrawFingerprint(id<MTLTexture> color, u64 data_hash, b
     draw.seen = true;
     draw.hash = hash;
     draw.last_frame = overlay_frame;
-    if (changed) {
-        draw.stable_streak = 0;
-        draw.changed_streak = std::min(draw.changed_streak + 1, 1000u);
-    } else {
-        draw.changed_streak = 0;
-        ++draw.stable_streak;
-    }
-    // Three seconds of change in every frame is an animation (text appears for less, and stops
-    // at the end of each box); half a second unchanged and it counts again.
-    constexpr u32 ANIMATED_FRAMES = 90;
+    draw.history = (draw.history << 1) | (changed ? 1u : 0u);
+    draw.appearances = std::min(draw.appearances + 1, 1000u);
+    draw.stable_streak = changed ? 0 : draw.stable_streak + 1;
+    // A draw that changed in most of its last 32 frames (about a second at 30 FPS) is an
+    // animation (a minimap, a compass turning with the camera); half a second unchanged and it
+    // counts again. The letters of a text box are draws of their own that change once, when they
+    // appear, and a menu fades in for less. It took three seconds of change in every frame
+    // before: a HUD animated at an uneven rate (one unchanged frame started the count over) was
+    // learned only after 7 seconds whenever a new area brought new draws, with no frames made in
+    // between.
+    constexpr u32 WINDOW = 32;
+    constexpr int ANIMATED_CHANGES = 24;
     constexpr u32 STILL_FRAMES = 15;
-    if (draw.changed_streak >= ANIMATED_FRAMES) {
+    if (draw.appearances >= WINDOW && std::popcount(draw.history) >= ANIMATED_CHANGES) {
         draw.animated = true;
     } else if (draw.stable_streak >= STILL_FRAMES) {
         draw.animated = false;

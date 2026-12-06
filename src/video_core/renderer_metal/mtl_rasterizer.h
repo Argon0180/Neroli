@@ -305,8 +305,9 @@ private:
     struct OverlayDraw {
         u64 hash = 0;
         u64 last_frame = 0;
-        u32 changed_streak = 0; ///< Frames in a row it changed in
-        u32 stable_streak = 0;  ///< Frames in a row it stayed the same
+        u32 history = 0;       ///< Whether it changed, one bit per frame it was drawn in (newest lowest)
+        u32 appearances = 0;   ///< Frames it was drawn in (up to 1000)
+        u32 stable_streak = 0; ///< Frames in a row it stayed the same
         bool seen = false;
         bool animated = false;
     };
