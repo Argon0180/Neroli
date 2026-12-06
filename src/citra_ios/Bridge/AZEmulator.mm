@@ -738,7 +738,9 @@ const char* ThermalStateName() {
     quality.vertex_depth = configuration.hiddenSurfaceRemoval;
     quality.early_discard = configuration.earlyDiscard;
     quality.conservative_w_depth = configuration.fastWBufferDepth;
-    quality.vertex_w_depth = configuration.fastWBufferDepth && configuration.vertexWBufferDepth;
+    // Depth only at the vertices of W-buffered draws: off, it made surfaces lying on others
+    // disappear or flicker in games.
+    quality.vertex_w_depth = false;
     quality.draw_optimizations = configuration.drawOptimizations;
     quality.defer_clears = configuration.deferClears;
     quality.wait_for_gpu = configuration.waitForGPU;
@@ -787,10 +789,9 @@ const char* ThermalStateName() {
     LOG_INFO(Frontend,
              "Graphics: resolution {}x, MSAA setting {}, anisotropic filtering {}x (not for "
              "alpha-tested draws), hidden surface removal {}, early pixel discard {}, fast "
-             "W-buffer depth {} (in the vertices only: {})",
+             "W-buffer depth {}",
              configuration.resolutionFactor, configuration.antiAliasing, quality.max_anisotropy,
-             quality.vertex_depth, quality.early_discard, configuration.fastWBufferDepth,
-             quality.vertex_w_depth);
+             quality.vertex_depth, quality.early_discard, configuration.fastWBufferDepth);
     // Camera slots: 0 outer right, 1 inner, 2 outer left.
     const auto set_camera = [&](std::size_t slot, NSInteger choice) {
         values.camera_name[slot] = choice == 0 ? "blank" : Camera::IOS_CAMERA_NAME;

@@ -212,7 +212,7 @@ struct GameSettingsView: View {
 
             Section {
                 OverrideToggle("CPU JIT", value: $overrides.cpuJIT)
-                OverrideToggle("Fastmem (Experimental)", value: $overrides.fastmem)
+                OverrideToggle("Fastmem", value: $overrides.fastmem)
                 OverridePicker("CPU Clock Speed", value: $overrides.cpuClockPercentage,
                                options: [50, 75, 100, 150, 200, 300, 400]) { "\($0)%" }
                 OverrideToggle("Preload Game into Memory", value: $overrides.preloadGame)
@@ -378,10 +378,7 @@ private struct GameRenderingOptimizationsView: View {
             Section {
                 OverrideToggle("Hidden Surface Removal", value: $overrides.hiddenSurfaceRemoval)
                 OverrideToggle("Early Pixel Discard", value: $overrides.earlyDiscard)
-                OverrideToggle("Fast W-Buffer Depth (Experimental)",
-                               value: $overrides.fastWBufferDepth)
-                OverrideToggle("W-Buffer Depth: Vertices Only (Experimental)",
-                               value: $overrides.vertexWBufferDepth)
+                OverrideToggle("Fast W-Buffer Depth", value: $overrides.fastWBufferDepth)
             } header: {
                 Text("Depth")
             }
@@ -389,7 +386,7 @@ private struct GameRenderingOptimizationsView: View {
 
             Section {
                 OverrideToggle("Draw Optimizations", value: $overrides.drawOptimizations)
-                OverrideToggle("Defer Clears (Experimental)", value: $overrides.deferClears)
+                OverrideToggle("Defer Clears", value: $overrides.deferClears)
                 OverridePicker("Texture Compression", value: $overrides.textureCompression,
                                options: TextureCompressionOption.allCases.map(\.rawValue)) {
                     TextureCompressionOption(rawValue: $0)?.title ?? "\($0)"

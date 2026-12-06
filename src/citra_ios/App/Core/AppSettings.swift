@@ -351,10 +351,6 @@ final class AppSettings: ObservableObject {
     @Published var drawOptimizations: Bool { didSet { save(drawOptimizations, "drawOptimizations") } }
     @Published var deferClears: Bool { didSet { save(deferClears, "deferClears") } }
     @Published var fastWBufferDepth: Bool { didSet { save(fastWBufferDepth, "fastWBufferDepth") } }
-    /// With Fast W-Buffer Depth: the depth only at the vertices, no depth from the pixel shaders.
-    @Published var vertexWBufferDepth: Bool {
-        didSet { save(vertexWBufferDepth, "vertexWBufferDepth") }
-    }
     /// MSAA: 0 off, 1 2x, 2 4x, 3 8x.
     @Published var antiAliasing: Int { didSet { save(antiAliasing, "antiAliasing") } }
     @Published var waitForGPU: Bool { didSet { save(waitForGPU, "waitForGPU") } }
@@ -517,6 +513,14 @@ final class AppSettings: ObservableObject {
     init() {
         let d = UserDefaults.standard
         func value<T>(_ key: String, _ fallback: T) -> T { d.object(forKey: key) as? T ?? fallback }
+        // Once: settings that became on by default are turned on where they were saved off.
+        if !d.bool(forKey: "defaultsOnV2") {
+            for key in ["fastmem", "jitWarmup", "earlyDiscard", "deferClears"] {
+                d.set(true, forKey: key)
+            }
+            d.removeObject(forKey: "vertexWBufferDepth")
+            d.set(true, forKey: "defaultsOnV2")
+        }
 
         libraryStyle = LibraryStyle(rawValue: value("libraryStyle", LibraryStyle.grid.rawValue)) ?? .grid
         showPerformanceOverlay = value("showPerformanceOverlay", false)
@@ -536,7 +540,7 @@ final class AppSettings: ObservableObject {
         useMotion = value("useMotion", true)
 
         cpuJIT = value("cpuJIT", true)
-        fastmem = value("fastmem", false)
+        fastmem = value("fastmem", true)
         jitWarmup = value("jitWarmup", true)
         preloadGame = value("preloadGame", false)
         preloadGameCompressed = value("preloadGameCompressed", false)
@@ -596,9 +600,8 @@ final class AppSettings: ObservableObject {
         hiddenSurfaceRemoval = value("hiddenSurfaceRemoval", true)
         earlyDiscard = value("earlyDiscard", true)
         drawOptimizations = value("drawOptimizations", true)
-        deferClears = value("deferClears", false)
+        deferClears = value("deferClears", true)
         fastWBufferDepth = value("fastWBufferDepth", true)
-        vertexWBufferDepth = value("vertexWBufferDepth", false)
         antiAliasing = value("antiAliasing", 0)
         waitForGPU = value("waitForGPU", true)
         gpuPassTiming = value("gpuPassTiming", false)
@@ -793,7 +796,6 @@ final class AppSettings: ObservableObject {
         config.drawOptimizations = drawOptimizations
         config.deferClears = deferClears
         config.fastWBufferDepth = fastWBufferDepth
-        config.vertexWBufferDepth = vertexWBufferDepth
         config.antiAliasing = antiAliasing
         config.waitForGPU = waitForGPU
         config.gpuPassTiming = gpuPassTiming

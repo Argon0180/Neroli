@@ -153,7 +153,7 @@ struct GeneralSettingsView: View {
             Section {
                 Toggle("CPU JIT", isOn: $settings.cpuJIT)
                     .disabled(!AZEmulator.isJITAvailable)
-                Toggle("Fastmem (Experimental)", isOn: $settings.fastmem)
+                Toggle("Fastmem", isOn: $settings.fastmem)
                     .disabled(!settings.cpuJIT)
                 Toggle("Code Warm-Up", isOn: $settings.jitWarmup)
                 Stepper(value: $settings.cpuClockPercentage, in: 25...400, step: 25) {
@@ -163,7 +163,7 @@ struct GeneralSettingsView: View {
                 InfoHeader("CPU") {
                     HelpList([
                         HelpItem("CPU JIT", "Runs the game's code through the recompiler (much faster). Only available while JIT is enabled."),
-                        HelpItem("Fastmem (Experimental)", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
+                        HelpItem("Fastmem", "The recompiled code reads and writes the game's memory directly at the game's own addresses, instead of looking up every access, which saves CPU time in games that are limited by the CPU. Memory the GPU is working with, and pieces iOS can not map that way, still go through the lookup. Takes effect when a game starts; turn it off if a game crashes or misbehaves."),
                         HelpItem("Code Warm-Up", "Remembers which game code each game needed, and in later runs prepares it while the game waits for the next frame (compiled by the JIT, or decoded by the fast interpreter without JIT), so scenes you have been to before load without the stutter of new code. Kept with the shader cache."),
                         HelpItem("CPU Clock", "The speed of the emulated 3DS processor. Above 100% can smooth out games that slow down on a real 3DS, below 100% saves work; some games misbehave away from 100%."),
                     ])
@@ -834,17 +834,13 @@ struct RenderingOptimizationsView: View {
             Section {
                 Toggle("Hidden Surface Removal", isOn: $settings.hiddenSurfaceRemoval)
                 Toggle("Early Pixel Discard", isOn: $settings.earlyDiscard)
-                Toggle("Fast W-Buffer Depth (Experimental)", isOn: $settings.fastWBufferDepth)
-                Toggle("W-Buffer Depth: Vertices Only (Experimental)",
-                       isOn: $settings.vertexWBufferDepth)
-                    .disabled(!settings.fastWBufferDepth)
+                Toggle("Fast W-Buffer Depth", isOn: $settings.fastWBufferDepth)
             } header: {
                 InfoHeader("Depth") {
                     HelpList([
                         HelpItem("Hidden Surface Removal", "Lets the GPU skip pixels hidden behind others (not for games using W-buffering)."),
                         HelpItem("Early Pixel Discard", "Lit see-through surfaces (grass, leaves, fences, smoke) work out which of their pixels are invisible before doing the lighting, and skip the lighting for those. Saves GPU time where such surfaces fill the screen. On by default; if a game shows missing or flickering edges on leaves or effects, or runs slower with it, turn it off for that game. Shaders are rebuilt when it changes."),
-                        HelpItem("Fast W-Buffer Depth (Experimental)", "Helps games that use the 3DS's W-buffer depth mode (Dragon Quest VIII for most of its draws), which Hidden Surface Removal cannot: the depth stays exact, and the GPU can still skip pixels hidden behind ones already drawn. It relies on how games normally set up their 3D view; if parts of a scene go missing or flicker, turn it off for that game."),
-                        HelpItem("W-Buffer Depth: Vertices Only (Experimental)", "The fastest way to draw games that use W-buffering (Dragon Quest VIII and others): the depth is exact at the corners of each triangle and the GPU fills in the rest itself, instead of every pixel computing its own. That lets the GPU skip and order pixels on its own, which matters most for many see-through layers over each other (grass, foliage). Inside large triangles the depth can be off by a little, so things lying flat on other things (carpets on floors, details on walls) can disappear or flicker when the camera is close to them; if that happens, turn it off for that game. Needs Fast W-Buffer Depth on. Takes effect the next time a game starts."),
+                        HelpItem("Fast W-Buffer Depth", "Helps games that use the 3DS's W-buffer depth mode (Dragon Quest VIII for most of its draws), which Hidden Surface Removal cannot: the depth stays exact, and the GPU can still skip pixels hidden behind ones already drawn. It relies on how games normally set up their 3D view; if parts of a scene go missing or flicker, turn it off for that game."),
                         HelpItem(note: "These apply the next time a game starts."),
                     ])
                 }
@@ -853,7 +849,7 @@ struct RenderingOptimizationsView: View {
 
             Section {
                 Toggle("Draw Optimizations", isOn: $settings.drawOptimizations)
-                Toggle("Defer Clears (Experimental)", isOn: $settings.deferClears)
+                Toggle("Defer Clears", isOn: $settings.deferClears)
                 Picker("Texture Compression", selection: $settings.textureCompression) {
                     ForEach(TextureCompressionOption.allCases) { Text($0.title).tag($0) }
                 }
@@ -864,7 +860,7 @@ struct RenderingOptimizationsView: View {
                 InfoHeader("GPU Work and Memory") {
                     HelpList([
                         HelpItem("Draw Optimizations", "Draws depth-only geometry (like shadow volumes) without a pixel shader, does the scissor test with the GPU's own scissor, drops blending that changes nothing and draws partial clears inside the game's own render passes. Turn it off if a game shows glitches it did not have before."),
-                        HelpItem("Defer Clears (Experimental)", "When a game clears a buffer it is not drawing into right now, the clear waits for the next time the game draws into that buffer and is done as part of that, instead of costing a render pass of its own and interrupting the one in progress. Fewer passes means less memory traffic and less GPU heat. It is done earlier whenever anything reads the buffer. Turn it off for a game whose picture shows stale or wrong areas with it on."),
+                        HelpItem("Defer Clears", "When a game clears a buffer it is not drawing into right now, the clear waits for the next time the game draws into that buffer and is done as part of that, instead of costing a render pass of its own and interrupting the one in progress. Fewer passes means less memory traffic and less GPU heat. It is done earlier whenever anything reads the buffer. Turn it off for a game whose picture shows stale or wrong areas with it on."),
                         HelpItem("Texture Compression", "Saves GPU memory bandwidth: Lossless looks identical, Lossy (A15 and later) saves more with a tiny loss of quality."),
                         HelpItem("Texture Pool", "Keeps the textures of surfaces a game stopped using (up to 192 MB) and gives them to the next surface of the same size and format instead of creating new ones, which helps games that stream a lot. Turn it off if a game shows leftover pictures."),
                         HelpItem("Untracked Stream Buffers", "Stops Metal from tracking the buffers the emulator already keeps in order itself, which saves CPU time in games with many draws. Turn it off if a game flickers."),

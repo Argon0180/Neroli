@@ -9,7 +9,7 @@
 + (instancetype)defaultConfiguration {
     AZConfiguration* config = [[AZConfiguration alloc] init];
     config.useCPUJIT = YES;
-    config.fastmem = NO;
+    config.fastmem = YES;
     config.jitWarmup = YES;
     config.preloadGame = NO;
     config.preloadGameCompressed = NO;
@@ -54,9 +54,8 @@
     config.hiddenSurfaceRemoval = YES;
     config.earlyDiscard = YES;
     config.fastWBufferDepth = YES;
-    config.vertexWBufferDepth = NO;
     config.drawOptimizations = YES;
-    config.deferClears = NO;
+    config.deferClears = YES;
     config.antiAliasing = 0;
     config.waitForGPU = YES;
     config.gpuPassTiming = NO;

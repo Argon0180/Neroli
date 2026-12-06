@@ -82,7 +82,6 @@ struct GameOverrides: Codable, Equatable {
     var drawOptimizations: Bool?
     var deferClears: Bool?
     var fastWBufferDepth: Bool?
-    var vertexWBufferDepth: Bool?
     var antiAliasing: Int?
     var waitForGPU: Bool?
     var textureCompression: Int?
@@ -187,7 +186,6 @@ struct GameOverrides: Codable, Equatable {
         if let drawOptimizations { config.drawOptimizations = drawOptimizations }
         if let deferClears { config.deferClears = deferClears }
         if let fastWBufferDepth { config.fastWBufferDepth = fastWBufferDepth }
-        if let vertexWBufferDepth { config.vertexWBufferDepth = vertexWBufferDepth }
         if let antiAliasing { config.antiAliasing = antiAliasing }
         if let waitForGPU { config.waitForGPU = waitForGPU }
         if let textureCompression { config.textureCompression = textureCompression }
