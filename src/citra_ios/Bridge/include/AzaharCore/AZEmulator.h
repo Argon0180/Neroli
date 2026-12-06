@@ -222,6 +222,10 @@ typedef NS_ENUM(NSInteger, AZCompressStatus) {
 /// Spread (standard deviation) of the time between frames reaching the display, in ms. Smooth
 /// motion needs this to be small, at 60 fps about 0.5 ms or less.
 @property(nonatomic, readonly) double paceJitterMilliseconds;
+/// Memory the app uses (its footprint, what iOS counts against its limit) and what iOS still lets it
+/// use before it is closed, in MiB. Read when asked: a system call, about a microsecond.
+@property(nonatomic, readonly) double memoryUsedMegabytes;
+@property(nonatomic, readonly) double memoryAvailableMegabytes;
 
 /// Called on the main thread when the emulated software asks for text.
 @property(nonatomic, copy, nullable) void (^onKeyboardRequest)(AZKeyboardRequest* request);

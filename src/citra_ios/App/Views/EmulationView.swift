@@ -279,7 +279,8 @@ struct EmulationView: View {
                         PerformanceOverlay(fps: session.fps, displayFps: session.displayFps,
                                            speed: session.speed, gpuMs: session.gpuMs,
                                            stallMs: session.stallMs, draws: session.draws,
-                                           paceJitterMs: session.paceJitterMs)
+                                           paceJitterMs: session.paceJitterMs,
+                                           ramUsedMB: session.ramUsedMB, ramFreeMB: session.ramFreeMB)
                     }
                     Spacer()
                 }
@@ -477,6 +478,9 @@ private struct PerformanceOverlay: View {
     let stallMs: Double
     let draws: Double
     let paceJitterMs: Double
+    /// The app's memory footprint and what iOS still lets it use, in MiB
+    let ramUsedMB: Double
+    let ramFreeMB: Double
 
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
@@ -492,6 +496,7 @@ private struct PerformanceOverlay: View {
             Text(String(format: "Wait %.1f ms", stallMs))
             Text(String(format: "Pace ±%.1f ms", paceJitterMs))
             Text(String(format: "Draws %.0f", draws))
+            Text("RAM \(Self.megabytes(ramUsedMB)) (\(Self.megabytes(ramFreeMB)) free)")
         }
         .font(.system(size: 11, weight: .semibold, design: .monospaced))
         .foregroundStyle(.white)
@@ -499,5 +504,10 @@ private struct PerformanceOverlay: View {
         .background(Color.black.opacity(0.45), in: RoundedRectangle(cornerRadius: 6))
         .padding(.top, 8)
         .allowsHitTesting(false)
+    }
+
+    /// 850 MB, 1.42 GB
+    private static func megabytes(_ mb: Double) -> String {
+        mb >= 1000 ? String(format: "%.2f GB", mb / 1024) : String(format: "%.0f MB", mb)
     }
 }
