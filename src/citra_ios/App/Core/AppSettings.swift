@@ -309,6 +309,8 @@ final class AppSettings: ObservableObject {
     @Published var gameMotion: Bool { didSet { save(gameMotion, "gameMotion") } }
     /// Temporal anti-aliasing of the top screen with MetalFX (needs Game Motion Vectors).
     @Published var temporalAA: Bool { didSet { save(temporalAA, "temporalAA") } }
+    /// Sharpening of temporal anti-aliasing's output, in percent (0 off).
+    @Published var taaSharpness: Int { didSet { save(taaSharpness, "taaSharpness") } }
     /// Diagnostic: the game's motion vectors over the top screen.
     @Published var showGameMotion: Bool { didSet { save(showGameMotion, "showGameMotion") } }
     @Published var frameGenerationMetalFX: Bool {
@@ -567,6 +569,7 @@ final class AppSettings: ObservableObject {
         frameGenerationDepth = value("frameGenerationDepth", false)
         gameMotion = value("gameMotion", false)
         temporalAA = value("temporalAA", false)
+        taaSharpness = value("taaSharpness", 50)
         showGameMotion = value("showGameMotion", false)
         frameGenerationAllGames = value("frameGenerationAllGames", false)
         shaderWaitMs = value("shaderWaitMs", 2)
@@ -750,6 +753,7 @@ final class AppSettings: ObservableObject {
         config.frameGenerationDepth = frameGenerationDepth
         config.gameMotion = gameMotion
         config.temporalAA = temporalAA
+        config.taaSharpness = taaSharpness
         config.showGameMotion = showGameMotion
         // The rate the display really runs at: the one chosen in the settings (never above what the
         // screen can do), or the fastest the screen can do with Automatic. The renderer paces

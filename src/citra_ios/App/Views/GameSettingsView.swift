@@ -64,6 +64,10 @@ struct GameSettingsView: View {
                                options: [0, 50, 100, 150, 200, 250, 275, 300, 325, 350, 400, 450, 500]) {
                     $0 == 0 ? "Off" : "\($0)%"
                 }
+                OverridePicker("TAA Sharpening", value: $overrides.taaSharpness,
+                               options: [0, 25, 50, 75, 100]) {
+                    $0 == 0 ? "Off" : "\($0)%"
+                }
                 OverridePicker("Anisotropic Filtering", value: $overrides.anisotropy,
                                options: [1, 2, 4, 8, 16]) { $0 == 1 ? "Off" : "\($0)x" }
                 OverridePicker("Texture Sampling", value: $overrides.textureSampling,

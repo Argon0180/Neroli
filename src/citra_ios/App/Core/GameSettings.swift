@@ -55,6 +55,8 @@ struct GameOverrides: Codable, Equatable {
     var gameMotion: Bool?
     /// Test: the share of the jitter temporal anti-aliasing gives MetalFX, in percent.
     var taaJitterPercent: Int?
+    /// Sharpening of temporal anti-aliasing's output, in percent.
+    var taaSharpness: Int?
     var syncSpeedToDisplay: Bool?
     var pacingBufferMs: Int?
     var displaySync: Bool?
@@ -156,6 +158,7 @@ struct GameOverrides: Codable, Equatable {
         if let frameGenerationDepth { config.frameGenerationDepth = frameGenerationDepth }
         if let gameMotion { config.gameMotion = gameMotion }
         if let taaJitterPercent { config.taaJitterPercent = taaJitterPercent }
+        if let taaSharpness { config.taaSharpness = taaSharpness }
         if let syncSpeedToDisplay { config.syncSpeedToDisplay = syncSpeedToDisplay }
         if let pacingBufferMs { config.pacingBufferMs = pacingBufferMs }
         if let displaySync { config.displaySync = displaySync }

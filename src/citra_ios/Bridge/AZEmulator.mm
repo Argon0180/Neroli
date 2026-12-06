@@ -748,6 +748,8 @@ const char* ThermalStateName() {
     quality.temporal_aa = configuration.temporalAA && configuration.gameMotion;
     quality.temporal_jitter = configuration.temporalJitter || quality.temporal_aa;
     quality.temporal_aa_jitter_percent = static_cast<int>(configuration.taaJitterPercent);
+    quality.temporal_aa_sharpness =
+        static_cast<int>(std::clamp<NSInteger>(configuration.taaSharpness, 0, 100));
     quality.dump_shaders = configuration.dumpShaders;
     quality.texture_compression = static_cast<Metal::TextureCompression>(
         std::clamp<NSInteger>(configuration.textureCompression, 0, 2));

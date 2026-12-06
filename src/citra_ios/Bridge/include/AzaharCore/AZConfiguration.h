@@ -96,6 +96,9 @@ typedef NS_ENUM(NSInteger, AZPortraitLayoutOption) {
 @property(nonatomic) BOOL gameMotion;
 /// Temporal anti-aliasing of the top screen with MetalFX, see QualityOptions::temporal_aa.
 @property(nonatomic) BOOL temporalAA;
+/// Sharpening of temporal anti-aliasing's output in percent (0 off), see
+/// QualityOptions::temporal_aa_sharpness.
+@property(nonatomic) NSInteger taaSharpness;
 /// Diagnostic: the game's motion vectors drawn over the top screen.
 @property(nonatomic) BOOL showGameMotion;
 /// Highest refresh rate of the display (UIScreen.maximumFramesPerSecond).

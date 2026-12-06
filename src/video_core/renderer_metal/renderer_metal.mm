@@ -701,6 +701,9 @@ private:
     id<MTLRenderPipelineState> taa_overlay_pipeline = nil; ///< taa_overlay_fs, output format
     MTLPixelFormat taa_overlay_format = MTLPixelFormatInvalid;
     id<MTLTexture> taa_output = nil;
+    id<MTLTexture> taa_resolved = nil; ///< MetalFX's output before taa_sharpen_fs
+    id<MTLRenderPipelineState> taa_sharpen_pipeline = nil; ///< taa_sharpen_fs, output format
+    MTLPixelFormat taa_sharpen_format = MTLPixelFormatInvalid;
     id<MTLTexture> taa_depth = nil;
     id<MTLTexture> taa_motion = nil;
     id<MTLTexture> taa_mask = nil;
@@ -3331,7 +3334,7 @@ void RendererMetal::EncodeFrameGenerationDepth(const Layout::FramebufferLayout& 
 
 bool RendererMetal::CreateTemporalAA(id<MTLTexture> color) {
     taa_scaler = nil;
-    taa_output = taa_depth = taa_motion = taa_mask = nil;
+    taa_output = taa_resolved = taa_depth = taa_motion = taa_mask = nil;
     Class descriptor_class = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
     if (descriptor_class == Nil) {
         LOG_WARNING(Render, "Temporal anti-aliasing: MetalFX temporal scaling is not available");
@@ -3391,12 +3394,14 @@ bool RendererMetal::CreateTemporalAA(id<MTLTexture> color) {
     };
     taa_output = texture(color.pixelFormat,
                          usage_of(@"outputTextureUsage") | MTLTextureUsageRenderTarget);
+    taa_resolved = texture(color.pixelFormat, usage_of(@"outputTextureUsage"));
     taa_depth = texture(MTLPixelFormatR32Float,
                         usage_of(@"depthTextureUsage") | MTLTextureUsageRenderTarget);
     taa_motion = texture(MTLPixelFormatRG16Float,
                          usage_of(@"motionTextureUsage") | MTLTextureUsageRenderTarget);
     taa_mask = texture(MTLPixelFormatR8Unorm, MTLTextureUsageRenderTarget);
-    if (taa_output == nil || taa_depth == nil || taa_motion == nil || taa_mask == nil) {
+    if (taa_output == nil || taa_resolved == nil || taa_depth == nil || taa_motion == nil ||
+        taa_mask == nil) {
         return false;
     }
     taa_scaler = scaler;
@@ -3559,7 +3564,21 @@ void RendererMetal::ApplyTemporalAA() {
     SetFX(taa_scaler, @"colorTexture", color);
     SetFX(taa_scaler, @"depthTexture", taa_depth);
     SetFX(taa_scaler, @"motionTexture", taa_motion);
-    SetFX(taa_scaler, @"outputTexture", taa_output);
+    // Sharpened after MetalFX (taa_sharpen_fs): its temporal scaler at 1:1 has no sharpness of
+    // its own and comes out softer than the picture it was given.
+    if (taa_sharpen_format != taa_output.pixelFormat && present_library != nil) {
+        MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [present_library newFunctionWithName:@"present_vs"];
+        desc.fragmentFunction = [present_library newFunctionWithName:@"taa_sharpen_fs"];
+        desc.colorAttachments[0].pixelFormat = taa_output.pixelFormat;
+        taa_sharpen_pipeline = desc.fragmentFunction != nil
+                                   ? [instance.GetDevice() newRenderPipelineStateWithDescriptor:desc
+                                                                                          error:nil]
+                                   : nil;
+        taa_sharpen_format = taa_output.pixelFormat;
+    }
+    const bool sharpen = options.temporal_aa_sharpness > 0 && taa_sharpen_pipeline != nil;
+    SetFX(taa_scaler, @"outputTexture", sharpen ? taa_resolved : taa_output);
     if (taa_reactive) {
         SetFX(taa_scaler, @"reactiveMaskTexture", taa_mask);
     }
@@ -3586,6 +3605,34 @@ void RendererMetal::ApplyTemporalAA() {
     }
     ((void (*)(id, SEL, id))objc_msgSend)(taa_scaler, encode, buffer);
     taa_reset = false;
+    if (sharpen) {
+        MTLRenderPassDescriptor* pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = taa_output;
+        pass.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> encoder = [buffer renderCommandEncoderWithDescriptor:pass];
+        encoder.label = @"temporal anti-aliasing sharpening";
+        const std::array<ScreenRectVertex, 4> quad{{
+            ScreenRectVertex(0.0f, 0.0f, 0.0f, 0.0f),
+            ScreenRectVertex(width, 0.0f, 1.0f, 0.0f),
+            ScreenRectVertex(0.0f, height, 0.0f, 1.0f),
+            ScreenRectVertex(width, height, 1.0f, 1.0f),
+        }};
+        const PresentUniforms uniforms = {
+            .o_resolution = {width, height, 1.0f / width, 1.0f / height},
+            .sharpness = options.temporal_aa_sharpness,
+        };
+        [encoder setRenderPipelineState:taa_sharpen_pipeline];
+        [encoder setViewport:MTLViewport{0.0, 0.0, width, height, 0.0, 1.0}];
+        [encoder setVertexBytes:quad.data()
+                         length:sizeof(ScreenRectVertex) * quad.size()
+                        atIndex:0];
+        [encoder setVertexBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentBytes:&uniforms length:sizeof(uniforms) atIndex:1];
+        [encoder setFragmentTexture:taa_resolved atIndex:0];
+        [encoder drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        [encoder endEncoding];
+    }
     // 2D over the output as the game drew it (taa_overlay_fs).
     if (taa_overlay_format != taa_output.pixelFormat && present_library != nil) {
         MTLRenderPipelineDescriptor* desc = [MTLRenderPipelineDescriptor new];
@@ -3648,8 +3695,9 @@ void RendererMetal::ApplyTemporalAA() {
     }
     if (++taa_frames + taa_skipped >= 600) {
         LOG_INFO(Render, "Temporal anti-aliasing: {} of the last {} frames (the others had no "
-                         "depth or motion of the game)",
-                 taa_frames, taa_frames + taa_skipped);
+                         "depth or motion of the game), sharpened {}",
+                 taa_frames, taa_frames + taa_skipped,
+                 sharpen ? fmt::format("{}%", options.temporal_aa_sharpness) : "not");
         taa_frames = taa_skipped = 0;
     }
 }

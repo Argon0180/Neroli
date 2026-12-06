@@ -226,6 +226,41 @@ float3 present_lanczos(texture2d<float> tex, float2 uv) {
     return clamp(float3(sum) / max(total, 1e-4f), 0.0f, 1.0f);
 }
 
+// Contrast adaptive sharpening of a pixel from its four neighbours, strength 0 to 1: sharpens
+// where the picture is soft and leaves strong edges alone (fewer halos than an unsharp mask).
+//
+// After AMD FidelityFX CAS (https://github.com/GPUOpen-Effects/FidelityFX-CAS):
+// Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+static half3 cas_sharpen(half3 center, half3 left, half3 right, half3 up, half3 down,
+                         float strength) {
+    half3 mn = min(min(min(left, right), min(up, down)), center);
+    half3 mx = max(max(max(left, right), max(up, down)), center);
+    half3 amp = sqrt(clamp(min(mn, half(2.0f) - mx) / max(mx, half(0.001f)), half(0.0f),
+                           half(1.0f)));
+    half peak = half(-1.0f / mix(8.0f, 5.0f, strength));
+    half3 w = amp * peak;
+    return clamp((center + (left + right + up + down) * w) / (half(1.0f) + half(4.0f) * w),
+                 half(0.0f), half(1.0f));
+}
+
 fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen [[texture(0)]],
                            sampler s [[sampler(0)]], constant PresentUniforms& u [[buffer(1)]]) {
     if (u.use_fill != 0) {
@@ -265,39 +300,10 @@ fragment float4 present_fs(PresentVOut in [[stage_in]], texture2d<float> screen 
         half3 down = half3(screen.sample(s, uv + float2(0.0f, texel.y)).rgb);
         half3 up = half3(screen.sample(s, uv - float2(0.0f, texel.y)).rgb);
         if (u.sharpen_method == 1) {
-            // Contrast adaptive sharpening (AMD FidelityFX CAS, MIT): sharpens where the picture
-            // is soft and leaves strong edges alone, so there are fewer halos than with the
-            // unsharp mask. The amount (0.015 per percent) maps to its strength 0 to 1.
-            //
-            // After AMD FidelityFX CAS (https://github.com/GPUOpen-Effects/FidelityFX-CAS):
-            // Copyright (c) 2017-2019 Advanced Micro Devices, Inc. All rights reserved.
-            //
-            // Permission is hereby granted, free of charge, to any person obtaining a copy
-            // of this software and associated documentation files (the "Software"), to deal
-            // in the Software without restriction, including without limitation the rights
-            // to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-            // copies of the Software, and to permit persons to whom the Software is
-            // furnished to do so, subject to the following conditions:
-            //
-            // The above copyright notice and this permission notice shall be included in all
-            // copies or substantial portions of the Software.
-            //
-            // THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-            // IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-            // FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-            // AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-            // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-            // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-            // SOFTWARE.
-            half3 mn = min(min(min(left, right), min(up, down)), center);
-            half3 mx = max(max(max(left, right), max(up, down)), center);
-            half3 amp = sqrt(clamp(min(mn, half(2.0f) - mx) / max(mx, half(0.001f)), half(0.0f),
-                                   half(1.0f)));
-            float strength = clamp(amount / 1.2f, 0.0f, 1.0f);
-            half peak = half(-1.0f / mix(8.0f, 5.0f, strength));
-            half3 w = amp * peak;
-            center = clamp((center + (left + right + up + down) * w) / (half(1.0f) + half(4.0f) * w),
-                           half(0.0f), half(1.0f));
+            // Contrast adaptive sharpening (cas_sharpen): sharpens where the picture is soft and
+            // leaves strong edges alone, so there are fewer halos than with the unsharp mask. The
+            // amount (0.015 per percent) maps to its strength 0 to 1.
+            center = cas_sharpen(center, left, right, up, down, clamp(amount / 1.2f, 0.0f, 1.0f));
         } else {
             // Unsharp mask: add the difference to the average of the four neighbours.
             half3 around = right + left + down + up;
@@ -548,6 +554,22 @@ fragment float4 taa_overlay_fs(PresentVOut in [[stage_in]], texture2d<float> rea
         discard_fragment();
     }
     return float4(real.sample(nearest_sampler, in.tex_coord).rgb, 1.0f);
+}
+
+// Temporal anti-aliasing's output sharpened (cas_sharpen), pixel for pixel: MetalFX's temporal
+// scaler at 1:1 has no sharpness of its own and comes out softer than the picture it was given.
+// sharpness: 1-100 percent, the strength 0 to 1.
+fragment float4 taa_sharpen_fs(PresentVOut in [[stage_in]], texture2d<float> src [[texture(0)]],
+                               constant PresentUniforms& u [[buffer(1)]]) {
+    const int2 size = int2(src.get_width(), src.get_height());
+    const int2 p = clamp(int2(in.position.xy), int2(0), size - 1);
+    const float4 c = src.read(uint2(p));
+    const half3 left = half3(src.read(uint2(max(p.x - 1, 0), p.y)).rgb);
+    const half3 right = half3(src.read(uint2(min(p.x + 1, size.x - 1), p.y)).rgb);
+    const half3 up = half3(src.read(uint2(p.x, max(p.y - 1, 0))).rgb);
+    const half3 down = half3(src.read(uint2(p.x, min(p.y + 1, size.y - 1))).rgb);
+    const float strength = clamp(float(u.sharpness) / 100.0f, 0.0f, 1.0f);
+    return float4(float3(cas_sharpen(half3(c.rgb), left, right, up, down, strength)), c.a);
 }
 
 // The game's depth buffer of a screen drawn into the depth input of MetalFX frame interpolation

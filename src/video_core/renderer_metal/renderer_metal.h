@@ -246,6 +246,9 @@ struct QualityOptions {
     /// Diagnostic: the share of the jitter (how far the picture moved, in its pixels) temporal
     /// anti-aliasing gives MetalFX, in percent (100 as it is, negative turned around, 0 none).
     int temporal_aa_jitter_percent = 100;
+    /// Sharpening of temporal anti-aliasing's output (contrast adaptive, before the 2D is put
+    /// back), in percent: 0 off. MetalFX's temporal scaler at 1:1 comes out soft.
+    int temporal_aa_sharpness = 50;
     /// Frames of frame generation are shown by a display link at the display's refreshes.
     bool frame_generation_display_paced = false;
     /// Highest refresh rate of the display, frame generation for 60 FPS games needs 100 or more.

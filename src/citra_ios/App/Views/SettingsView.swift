@@ -439,6 +439,14 @@ struct GraphicsSettingsView: View {
             }
             Toggle("Temporal Anti-Aliasing (Experimental)", isOn: $settings.temporalAA)
                 .disabled(!settings.gameMotion)
+            VStack(alignment: .leading) {
+                Text("TAA Sharpening: " + (settings.taaSharpness == 0 ? "Off" : "\(settings.taaSharpness)%"))
+                Slider(value: Binding(
+                    get: { Double(settings.taaSharpness) },
+                    set: { settings.taaSharpness = Int(($0 / 5).rounded()) * 5 }),
+                    in: 0...100, step: 5)
+            }
+            .disabled(!settings.temporalAA || !settings.gameMotion)
             Picker("Anisotropic Filtering", selection: $settings.anisotropy) {
                 Text("Off").tag(1)
                 ForEach([2, 4, 8, 16], id: \.self) { Text("\($0)x").tag($0) }
@@ -457,6 +465,7 @@ struct GraphicsSettingsView: View {
                     HelpItem("Internal Resolution", "Renders the 3D at a multiple of the 3DS's resolution: sharper, more GPU work. With MetalFX, 1x or 2x often looks as good."),
                     HelpItem("Anti-Aliasing (MSAA)", "Smooths the jagged edges of the 3D: each pixel is drawn with several samples along the edges (2x, 4x or 8x, capped at what the device supports). Cheap on Apple GPUs for what it does, but it costs GPU time and memory, more at higher Internal Resolution; most useful at 1x or 2x."),
                     HelpItem("Temporal Anti-Aliasing (Experimental)", "Experimental, needs Game Motion Vectors (under Frame Generation; frame generation itself can stay off). Smooths jagged edges and shimmering thin lines of the top screen's 3D picture with MetalFX temporal scaling at the same size: the 3D picture shifts by less than a pixel each frame, and the scaler combines the frames with the game's depth and motion. Text and the HUD are left out. Costs some GPU time per frame; fast motion can leave a slight trail where the game's motion is not exact."),
+                    HelpItem("TAA Sharpening", "MetalFX's temporal anti-aliasing comes out softer than the picture it is given. This sharpens its output (contrast adaptive, so strong edges get no halos) before text and the HUD are put back, at the picture's own size. 50% by default; raise it if the 3D still looks soft, lower it if edges start to sparkle."),
                     HelpItem("Anisotropic Filtering", "Keeps textures seen at an angle sharp; lower values are faster. On, textures use the GPU's own choice of mipmap level (plus the game's bias), which it needs; Off keeps the 3DS's exact formula."),
                     HelpItem("Texture Sampling", "Game Controlled uses each texture's own filtering; the others force nearest or linear filtering on all textures."),
                     HelpItem("Texture Filter", "Smooths the games' textures when Internal Resolution is above 1x: xBRZ and MMPX suit pixel art, Bicubic and ScaleForce are gentler."),
