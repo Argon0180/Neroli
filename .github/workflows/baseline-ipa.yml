@@ -1,0 +1,87 @@
+name: Baseline IPA
+
+on:
+  push:
+    branches: [baseline-ci]
+    paths: ['.github/workflows/baseline-ipa.yml', 'tools/verify_ipa.py']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: baseline-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 90
+    env:
+      BUILD_DIR: build/ios
+      CITRA_USE_TAG_AS_VERSION: '1'
+    steps:
+      - name: Check out build verification tools
+        uses: actions/checkout@v6
+        with:
+          path: automation
+          persist-credentials: false
+      - name: Check out unmodified upstream source
+        uses: actions/checkout@v6
+        with:
+          repository: Argon0180/Neroli
+          ref: a34357469a1ebdca4a60588459c4831219488512
+          fetch-depth: 0
+          submodules: recursive
+          path: source
+          persist-credentials: false
+      - name: Select Xcode and record build inputs
+        working-directory: source
+        run: |
+          set -euo pipefail
+          sudo xcode-select -s "$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)"
+          command -v cmake >/dev/null || brew install cmake
+          mkdir -p ../evidence
+          {
+            sw_vers
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            cmake --version
+            git rev-parse HEAD
+            git describe --tags --exact-match
+            git submodule status --recursive
+          } > ../evidence/build-inputs.txt
+          test "$(git rev-parse HEAD)" = a34357469a1ebdca4a60588459c4831219488512
+          test -z "$(git status --porcelain --untracked-files=no)"
+      - name: Build upstream optional helper library
+        working-directory: source
+        run: ./.ci/build-idevice.sh build/idevice-out || echo '::warning::Upstream optional JIT helper library was not built'
+      - name: Configure unmodified app
+        working-directory: source
+        run: |
+          set -o pipefail
+          ./.ci/ios.sh configure 2>&1 | tee ../evidence/configure.log
+      - name: Build unmodified app
+        working-directory: source
+        run: ./.ci/ios.sh build
+      - name: Package and inspect IPA
+        working-directory: source
+        run: |
+          set -euo pipefail
+          ./.ci/ios.sh package
+          python3 ../automation/tools/verify_ipa.py artifacts/Neroli-unsigned.ipa --output ../evidence/ipa-inspection.json
+          cp artifacts/Neroli-unsigned.ipa ../evidence/
+          shasum -a 256 artifacts/Neroli-unsigned.ipa > ../evidence/SHA256SUMS.txt
+      - name: Preserve build logs
+        if: always()
+        run: |
+          mkdir -p evidence
+          if [ -f source/build.log ]; then cp source/build.log evidence/; fi
+      - name: Upload IPA and evidence
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: baseline-ipa-and-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 30

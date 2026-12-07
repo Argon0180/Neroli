@@ -1,0 +1,76 @@
+Neroli iPhone開発 初期調査（2026-12-08）
+
+作業場所
+E:\Codex\Neroli : 開発用Neroliチェックアウト
+E:\Codex\azahar-reference : 比較用Azahar（参照用）
+fork: https://github.com/Argon0180/Neroli
+Neroli固定コミット a34357469a1ebdca4a60588459c4831219488512
+Azahar調査コミット 1de79fa088ea986ee61227d4168fa8af777b7302
+
+最初の到達点
+未改変アプリのIPAビルド・取得と、実機での正常起動確認。
+この文書の作成時点では自分のforkのCIは待機中。実機テストは一切実施していない。
+上流成功ビルドのIPAを比較用に取得し、ZIP CRC、arm64 Mach-O、Info.plist、ライセンス文書を確認。
+その成果物は自分のforkで生成したIPAとは別物として扱う。
+日本語化・機能追加はまだ行っていない。上流機能も実機動作保証ではない。
+
+構造と依存関係
+src/citra_ios/App : SwiftUIフロントエンド（ライブラリ・設定・プレイ画面）
+src/citra_ios/Bridge : Objective-C++でSwiftとC++コアを接続（AzaharCoreモジュール）
+src/core : CPU、カーネル、サービス、ローダー等の既存エミュレーションコア
+src/core/arm/fastinterp : JITなしCPU実行のFastInterp
+src/video_core/renderer_metal : CAMetalLayerへ描画するネイティブMetalバックエンド
+src/audio_core、src/input_common : 音声・入力
+externals、.gitmodules : 固定コミットのC/C++依存ライブラリ
+.ci/ios.sh : CMake Xcodeジェネレーターでconfigure/build/package
+.ci/build-idevice.sh : 任意のJIT helper用Rustライブラリ（本来のJITなしプレイには不要）
+.github/workflows/ios.yml : 上流CI、Metal生成シェーダー検査→iOSビルド→IPA
+.circleci/config.yml : 上流の別CI経路
+Windows単体ではXcode/iOS SDKを実行できないため、IPA生成はGitHub ActionsのmacOS上で行う。
+
+要求別の確認結果（「既存コードあり」は実機検証済みを意味しない）
+パッケージ由来のゲーム : .cci/.3ds等のロード/インポート経路あり。暗号化状態等の条件あり、実機未検証。
+CIA : GameLibrary/DocumentImporter/AZEmulatorのインストール経路あり。実機未検証。
+完全オフライン : ローカルライブラリ経路あり。ネット接続不要の実機試験は未実施。
+JITなし : AZEmulator.mmでJIT不可ならCPU/shader JITをOFF、CPUはFastInterpを選択する既存経路。
+日本語UI : iOS用日本語ローカライズ資源は確認できず、英語リテラルが多数。未実装。
+ゲームライブラリ : GamesListView/GameLibraryに既存コードあり。
+Bluetooth/USB : GameController利用コードあり。接続方式・機種別の実機検証は未実施。
+2画面自由配置 : ScreenLayoutEditorに既存コードあり。実機未検証。
+タッチ : EmulationView/MetalView/入力ブリッジに既存経路あり。実機未検証。
+セーブimport/export : SaveManagerに既存コードあり。実機未検証。
+ステートセーブ : SaveStatesView/コアに既存コードあり。実機未検証。
+ソフト別設定 : GameSettings/GameSettingsViewに既存コードあり。実機未検証。
+広告・課金・アカウントなし : 上流の全通信経路や依存SDKを網羅する監査は未完了。
+利用者側Apple IDによる署名更新はAltStore側の要件で、アプリ内アカウントとは別。
+iPhone専用 : 上流はUIDeviceFamily=[1,2]でiPadも対象。専用化は未実装。
+
+AzaharのJITなし最適化
+Azahar 2127.0の公式リリースでFastInterp（PR #2376）導入を確認。
+https://github.com/azahar-emu/azahar/releases/tag/2127.0
+現在のAzaharにも4-wayブロックキャッシュとARM64命令/フラグ処理の高速化がある。
+Neroliには既に同じFastInterp基盤が入り、さらにClang musttailディスパッチ、
+圧縮ブロックキャッシュ、ARM64ハンドラー、比較用integration test等の差分がある。
+NeroliのFASTINTERP_MUSTTAILはClangで既定ON。use_fastinterpも既定true。
+上流性能の宣伝値を、このforkや任意ゲームの性能保証として転記しない。
+現段階でAzahar側のディレクトリを丸ごと上書きする必要はなく、未改変基準IPAを優先。
+必要な修正は今後、個別コミットと正当性テスト・実機測定を見て取り込む。
+
+ライセンス
+Neroli全体はGPL-3.0-or-later。古いファイルにはGPL-2.0-or-laterの表記が残る。
+LICENSE.txtおよび各ファイルヘッダーを保持する。
+src/citra_ios/CMakeLists.txtには依存元のライセンスからLicenses.txtを構成する処理がある。
+主な依存はBoost/Crypto++のBSL、dynarmicの0BSD、fmt/ENet/Teakra等のMIT、
+inih/nihstro/xxHashのBSD、FAAD2のGPL、OpenAL Soft/SoundTouchのLGPL、LibreSSLの混合ライセンス等。
+これは主要依存の要約であり、完全な依存ライセンス監査の完了を宣言するものではない。
+改変版を他者へ渡す場合、その版の完全な対応ソース、ビルドスクリプト、依存コミット、
+必要なライセンス・告知・LGPL等の適用条件を整理する。上流URLだけを改変版のソース提供に代えない。
+ゲーム・鍵・任天堂のシステムデータを同梱せず、リポジトリやActionsへアップロードしない。
+Rust helperを含める場合はそのcrate群のライセンス採取結果も保持する。
+
+次の順序
+1. forkのCI完了を確認、IPAとログを保存、署名・実機起動を確認。
+2. 無料署名で問題が出た場合のみentitlement/helper設定を分けた派生CIを作成。
+3. JITなし実機試験でCPU・shader設定と性能を記録。
+4. iPhone専用化、SwiftUIの日本語ローカライズ、オフライン向け既定設定を実装。
+5. 機能別の不足を実測してから追加。通常セーブとステートの検証を分離する。
